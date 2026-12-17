@@ -15,6 +15,35 @@ const REFLECTOR_TYPES = new Set([
 
 const FOCUS_OPTIC_TYPES = new Set(['lens', 'focusing_mirror', 'oap']);
 
+const STANDARD_EFL_MM = [
+  15, 20, 25, 30, 35, 40, 45, 50, 60, 75, 80,
+  100, 125, 150, 175, 200, 250, 300, 350, 400,
+  500, 600, 750, 1000, 1500, 2000,
+];
+
+function snapStandardEflLocal(fVal) {
+  const f = Number(fVal);
+  if (!Number.isFinite(f) || Math.abs(f) < 1e-6) return null;
+  const sign = f < 0 ? -1 : 1;
+  const mag = Math.abs(f);
+  let best = STANDARD_EFL_MM[0];
+  let bestD = Math.abs(best - mag);
+  for (const v of STANDARD_EFL_MM) {
+    const d = Math.abs(v - mag);
+    if (d < bestD) { best = v; bestD = d; }
+  }
+  const nearest = sign * best;
+  const delta = nearest - f;
+  const deltaPct = (100 * delta) / f;
+  return {
+    focal_length_mm: f,
+    nearest_mm: nearest,
+    delta_mm: delta,
+    delta_pct: deltaPct,
+    is_standard: Math.abs(delta) <= 0.25,
+  };
+}
+
 const TYPE_META = {
   laser_source:      { code: 'SRC',  name: 'Laser Source',      dia: 40.0,  ca: 25.0, thick: 60.0, f: null,  lidt: 99.0 },
   flat_mirror:       { code: 'FM',   name: 'Flat Mirror',       dia: 50.8,  ca: 45.0, thick: 9.0,  f: null,  lidt: 1.0  },
@@ -42,6 +71,8 @@ const STATE = {
   snapMm: 25,
   tool: 'select', // 'select' | 'measure'
   paperMode: false,
+  beamVisScale: 1, // 1 = true physical 1/e^2 width, 3 = 3x visual exaggeration
+  showClearance: true,
   dockTab: 'profile',
   dockCollapsed: false,
   // Viewport transform: screen = pan + world * zoom
@@ -762,18 +793,27 @@ function updateSummaryBar() {
   const s = (STATE.trace && STATE.trace.summary) || {};
   const warns = Number(s.warnings_count || 0);
   const dangers = Number(s.dangers_count || 0);
+  const blocked = Number(s.blocked_count || 0);
+  const mountColl = Number(s.mount_collision_count || 0);
+  const tightMount = Number(s.tight_mount_count || 0);
+  const beamClr = Number(s.beam_clearance_count || 0);
+  const mech = (STATE.trace && STATE.trace.mechanical_audit) || {};
+  const beamClips = (mech.beam_clearances || []).filter(b => b.severity === 'CLIP').length;
+  const totalDanger = dangers + blocked + mountColl + beamClips;
+  const totalWarn = warns + tightMount + Math.max(0, beamClr - beamClips);
+
   dom.hudOpl.textContent = `OPL: ${fmtNum(s.total_opl_mm, 1)} mm`;
   dom.sbWaist.textContent = `Min Waist: ${s.min_waist_um ? fmtNum(s.min_waist_um, 1) + ' µm' : '-'}`;
   dom.sbIntensity.textContent = `Peak I: ${s.max_intensity_w_cm2 ? fmtSci(s.max_intensity_w_cm2, 2) + ' W/cm²' : '-'}`;
   dom.sbA0.textContent = `Max a0: ${s.max_a0 ? fmtSci(s.max_a0, 2) : '-'}`;
-  dom.sbAlerts.textContent = `Warn: ${warns} · Danger: ${dangers}`;
+  dom.sbAlerts.textContent = `Warn: ${totalWarn} · Danger: ${totalDanger}${mountColl || beamClr ? ` · Clr: ${mountColl + beamClr}` : ''}`;
 
-  if (dangers > 0) {
+  if (totalDanger > 0) {
     dom.dockAlertBadge.className = 'dock-badge danger';
-    dom.dockAlertBadge.textContent = `${dangers} DANGER`;
-  } else if (warns > 0) {
+    dom.dockAlertBadge.textContent = `${totalDanger} DANGER`;
+  } else if (totalWarn > 0) {
     dom.dockAlertBadge.className = 'dock-badge warn';
-    dom.dockAlertBadge.textContent = `${warns} WARN`;
+    dom.dockAlertBadge.textContent = `${totalWarn} WARN`;
   } else {
     dom.dockAlertBadge.className = 'dock-badge ok';
     dom.dockAlertBadge.textContent = 'ALL OK';
@@ -885,6 +925,13 @@ function renderInspector() {
   }
 
   const angleTitle = el.type === 'laser_source' ? 'Beam Dir (°)' : (REFLECTOR_TYPES.has(el.type) ? 'Normal n̂ (°)' : 'Angle (°)');
+  const eflForSnap = el.focal_length_mm ?? (el.type === 'oap' ? p.efl_mm : null);
+  const eflSnap = FOCUS_OPTIC_TYPES.has(el.type) ? snapStandardEflLocal(eflForSnap) : null;
+  const eflSnapRowHtml = (eflSnap && !eflSnap.is_standard) ? `
+    <div class="efl-snap-row">
+      <span>Non-std EFL (${eflSnap.delta_pct >= 0 ? '+' : ''}${eflSnap.delta_pct.toFixed(1)}%)</span>
+      <button id="btnSnapEfl" type="button" class="efl-snap-btn" title="Snap to standard metric catalog EFL and preserve collimation">Snap → ${eflSnap.nearest_mm} mm</button>
+    </div>` : '';
 
   dom.inspectorBody.innerHTML = `
     <div class="insp-sec">
@@ -906,6 +953,7 @@ function renderInspector() {
         <input class="insp-inp" data-field="thickness_mm" type="number" step="0.5" min="1" value="${el.thickness_mm ?? 8.0}" />
         <label class="insp-lbl">Focal f (mm)</label>
         <input class="insp-inp" data-field="focal_length_mm" type="number" step="5" placeholder="null (flat)" value="${el.focal_length_mm ?? ''}" />
+        ${eflSnapRowHtml}
         <label class="insp-lbl">LIDT (J/cm²)</label>
         <input class="insp-inp" data-field="lidt_j_cm2" type="number" step="0.05" min="0.001" value="${el.lidt_j_cm2 ?? 1.0}" />
       </div>
@@ -974,6 +1022,15 @@ function renderInspector() {
   if (btnAim) {
     btnAim.addEventListener('click', () => autoAimSelectedTo($('aimTargetSel').value));
   }
+  const btnSnapEfl = $('btnSnapEfl');
+  if (btnSnapEfl) {
+    btnSnapEfl.addEventListener('click', () => {
+      runCopilotCommand(
+        `Snap '${el.id}' to standard catalog focal length`,
+        [{ op: 'snap_standard_efl', target: el.id, reposition: true }]
+      );
+    });
+  }
   $('btnInspDup').addEventListener('click', duplicateSelected);
   $('btnInspDel').addEventListener('click', deleteSelected);
 
@@ -987,16 +1044,37 @@ function renderInspectorDiagnosticsOnly() {
   if (!el || !diagBox) return;
 
   const hit = getWorstHitForElement(el.id);
+  const mech = (STATE.trace && STATE.trace.mechanical_audit) || {};
+  const elColls = (mech.mount_collisions || []).filter(c => c.a_id === el.id || c.b_id === el.id);
+  const elClrs = (mech.beam_clearances || []).filter(b => b.element_id === el.id);
+  const mechNotes = [
+    ...elColls.map(c => {
+      const other = c.a_id === el.id ? c.b_label : c.a_label;
+      return c.severity === 'COLLISION'
+        ? `MOUNT COLLISION with ${other} (overlap ${Math.abs(c.gap_mm).toFixed(1)} mm)`
+        : `Tight mount gap to ${other} (${c.gap_mm.toFixed(1)} mm < 8 mm)`;
+    }),
+    ...elClrs.map(b => (
+      b.severity === 'CLIP'
+        ? `Passing beam edge CLIP (${b.clearance_mm.toFixed(2)} mm, w=${b.beam_radius_mm.toFixed(2)} mm)`
+        : `Tight passing-beam clearance (${b.clearance_mm.toFixed(2)} mm < 5 mm)`
+    )),
+  ];
+
   if (!hit) {
-    if (stTag) stTag.textContent = 'NO HIT';
-    diagBox.innerHTML = '<div style="padding:7px;font-family:var(--mono);font-size:10.5px;color:var(--muted)">No ray intersection</div>';
+    if (stTag) {
+      stTag.textContent = elColls.some(c => c.severity === 'COLLISION') ? 'COLLIDE' : (mechNotes.length ? 'TIGHT' : 'NO HIT');
+      stTag.style.color = elColls.some(c => c.severity === 'COLLISION') ? 'var(--danger)' : (mechNotes.length ? 'var(--warn)' : 'var(--muted)');
+    }
+    const mHtml = mechNotes.map(n => `<div>• ${escHtml(n)}</div>`).join('');
+    diagBox.innerHTML = `<div style="padding:7px;font-family:var(--mono);font-size:10.5px;color:var(--muted)">No ray intersection</div>${mHtml ? `<div class="diag-notes">${mHtml}</div>` : ''}`;
     return;
   }
   if (stTag) {
     stTag.textContent = hit.status;
     stTag.style.color = hit.status === 'OK' ? 'var(--ok)' : (hit.status === 'WARN' ? 'var(--warn)' : 'var(--danger)');
   }
-  const notes = (hit.notes || []).map(n => `<div>• ${escHtml(n)}</div>`).join('');
+  const notes = [...(hit.notes || []), ...mechNotes].map(n => `<div>• ${escHtml(n)}</div>`).join('');
   diagBox.innerHTML = `
     <div class="diag-kv">
       <span class="diag-k">Incidence θi</span><span class="diag-v">${fmtNum(hit.inc_angle_deg, 2)}°</span>
@@ -1413,9 +1491,12 @@ function renderAll() {
     if (el.type !== 'chamber') drawElement(ctx, el, paper);
   }
 
-  // 5. Real-time Safety Badges on Canvas (WARN / DANGER / BLOCKED)
+  // 5. Real-time Safety Badges & Mechanical Clearance Overlay on Canvas
   if (STATE.trace && STATE.trace.hits) {
     drawSafetyBadges(ctx, STATE.trace.hits, paper);
+  }
+  if (STATE.showClearance && STATE.trace && STATE.trace.mechanical_audit) {
+    drawMechanicalClearanceOverlay(ctx, STATE.trace.mechanical_audit, paper);
   }
 
   // 6. Selected Element Normal n_hat + Rotation Handle
@@ -1449,9 +1530,10 @@ function drawBeamSegment(ctx, seg, paper) {
   const isSplit = seg.branch === 'split';
   const baseCol = isRef ? (paper ? '#0d9488' : '#00e699') : wavelengthColor(seg.wavelength_nm, paper);
 
+  const visScale = isRef ? 1 : (Number(STATE.beamVisScale) || 1);
   const minHalf = 0.7 / STATE.zoom;
-  const w1 = Math.max(minHalf, Number(seg.w1_mm) || 0);
-  const w2 = Math.max(minHalf, Number(seg.w2_mm) || 0);
+  const w1 = Math.max(minHalf, (Number(seg.w1_mm) || 0) * visScale);
+  const w2 = Math.max(minHalf, (Number(seg.w2_mm) || 0) * visScale);
 
   // Check if a focal waist exists inside this segment -> render smooth hyperbolic hourglass envelope!
   const hasWaist = seg.waist_x !== null && seg.waist_x !== undefined &&
@@ -1466,7 +1548,7 @@ function drawBeamSegment(ctx, seg, paper) {
   ctx.save();
   ctx.beginPath();
   if (hasWaist && tWaist > 0.02 && tWaist < 0.98) {
-    const ww = Math.max(minHalf * 0.7, Number(seg.waist_w_mm) || 0);
+    const ww = Math.max(minHalf * 0.7, (Number(seg.waist_w_mm) || 0) * visScale);
     const steps = 18;
     const upper = [];
     const lower = [];
@@ -1498,24 +1580,30 @@ function drawBeamSegment(ctx, seg, paper) {
     ctx.closePath();
   }
 
-  ctx.globalAlpha = isRef ? (paper ? 0.14 : 0.16) : (isSplit ? 0.18 : (paper ? 0.22 : 0.28));
+  // High-contrast Gaussian 1/e² envelope fill so true 1:1 physical beam widths stand out clearly
+  ctx.globalAlpha = isRef ? (paper ? 0.16 : 0.20) : (isSplit ? (paper ? 0.28 : 0.34) : (paper ? 0.36 : 0.46));
   ctx.fillStyle = baseCol;
   ctx.fill();
 
-  // Subtle beam envelope edges
-  ctx.globalAlpha = isRef ? 0.45 : (isSplit ? 0.45 : 0.6);
+  // Crisp 1/e² outer boundary strokes
+  ctx.globalAlpha = isRef ? 0.55 : (isSplit ? 0.65 : 0.86);
   ctx.strokeStyle = baseCol;
-  ctx.lineWidth = (isRef ? 0.65 : 0.85) / STATE.zoom;
+  ctx.lineWidth = (isRef ? 0.75 : 1.0) / STATE.zoom;
   ctx.stroke();
 
-  // Crisp centerline ray
-  ctx.globalAlpha = isRef ? 0.85 : (isSplit ? 0.78 : 0.95);
+  // Subtle thin optical centerline guide (never overpowers the real Gaussian envelope)
+  const avgPxDia = (w1 + w2) * STATE.zoom;
+  ctx.globalAlpha = isRef ? 0.75 : (isSplit ? 0.55 : (avgPxDia > 4.5 ? 0.52 : 0.80));
   ctx.strokeStyle = baseCol;
-  ctx.lineWidth = (isRef ? 1.0 : (isSplit ? 1.2 : 1.7)) / STATE.zoom;
+  ctx.lineWidth = (isRef ? 0.8 : 0.8) / STATE.zoom;
+  if (!isRef && avgPxDia > 6.0) {
+    ctx.setLineDash([5 / STATE.zoom, 4 / STATE.zoom]);
+  }
   ctx.beginPath();
   ctx.moveTo(seg.x1, seg.y1);
   ctx.lineTo(seg.x2, seg.y2);
   ctx.stroke();
+  ctx.setLineDash([]);
 
   // Midpoint directional arrow (for main / split beams longer than 28px on screen)
   if (!isRef && len * STATE.zoom > 28) {
@@ -1889,6 +1977,56 @@ function drawSafetyBadges(ctx, hits, paper) {
   }
 }
 
+function drawMechanicalClearanceOverlay(ctx, mech, paper) {
+  const drawCallout = (x1, y1, x2, y2, txt, isDanger) => {
+    ctx.save();
+    const col = isDanger ? '#eb4d55' : '#f0a500';
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.4 / STATE.zoom;
+    ctx.setLineDash([4 / STATE.zoom, 3 / STATE.zoom]);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const r = 3.0 / STATE.zoom;
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(x1, y1, r, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x2, y2, r, 0, Math.PI * 2); ctx.fill();
+
+    const mx = (x1 + x2) * 0.5;
+    const my = (y1 + y2) * 0.5 - 10 / STATE.zoom;
+    ctx.font = `bold ${9.5 / STATE.zoom}px Consolas, monospace`;
+    const tw = ctx.measureText(txt).width + 8 / STATE.zoom;
+    const th = 14 / STATE.zoom;
+    ctx.fillStyle = isDanger ? (paper ? '#fee2e2' : '#3a1418') : (paper ? '#fef3c7' : '#36270a');
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.1 / STATE.zoom;
+    ctx.fillRect(mx - tw * 0.5, my - th * 0.5, tw, th);
+    ctx.strokeRect(mx - tw * 0.5, my - th * 0.5, tw, th);
+    ctx.fillStyle = isDanger ? (paper ? '#b91c1c' : '#ff8a90') : (paper ? '#92400e' : '#ffd166');
+    ctx.textAlign = 'center';
+    ctx.fillText(txt, mx, my + 3.5 / STATE.zoom);
+    ctx.restore();
+  };
+
+  for (const c of (mech.mount_collisions || [])) {
+    const isDanger = c.severity === 'COLLISION';
+    const txt = isDanger
+      ? `COLLIDE ${c.gap_mm.toFixed(1)}mm`
+      : `GAP ${c.gap_mm.toFixed(1)}mm`;
+    drawCallout(c.ax, c.ay, c.bx, c.by, txt, isDanger);
+  }
+  for (const b of (mech.beam_clearances || [])) {
+    const isDanger = b.severity === 'CLIP';
+    const txt = isDanger
+      ? `EDGE CLIP ${b.clearance_mm.toFixed(1)}mm`
+      : `CLR ${b.clearance_mm.toFixed(1)}mm`;
+    drawCallout(b.x_beam, b.y_beam, b.x_elem, b.y_elem, txt, isDanger);
+  }
+}
+
 function drawMeasureOverlay(ctx, paper) {
   const p1 = STATE.measurePts[0];
   const p2 = STATE.measurePts.length >= 2 ? STATE.measurePts[1] : STATE.mouseWorld;
@@ -2207,10 +2345,10 @@ function bindKeyboardShortcuts() {
 function init() {
   [
     'cadShell', 'connLed', 'presetSelect', 'btnOpenJson', 'btnSaveJson', 'fileJsonInput',
-    'toolSelect', 'toolMeasure', 'btnFit', 'btnTheme', 'btnUndo', 'btnRedo',
+    'toolSelect', 'toolMeasure', 'btnBeamTrue', 'btnBeamVis3x', 'btnClearance', 'btnFit', 'btnTheme', 'btnUndo', 'btnRedo',
     'btnExpSvg', 'btnExpPng', 'btnExpDxf', 'btnExpBom',
     'elemCountTag', 'sceneTree', 'rulerTop', 'rulerLeft', 'canvasWrap', 'benchCanvas',
-    'hudCoord', 'hudHole', 'hudZoom', 'hudOpl', 'measureHud',
+    'hudCoord', 'hudHole', 'hudZoom', 'hudOpl', 'beamVisBadge', 'measureHud',
     'inspSelTag', 'inspectorBody', 'dockAlertBadge', 'dockFocusBadge', 'dockCopilotBadge', 'dockSummaryText', 'btnToggleDock',
     'profileCanvas', 'profileStats', 'bomTbody', 'psfImgBox', 'psfElemSelect', 'btnRefreshPsf', 'psfMetricsGrid',
     'copilotMode', 'copilotPrompt', 'btnRunCopilot', 'copilotLlmCfg', 'llmBaseUrl', 'llmModel', 'llmApiKey', 'copilotLog',
@@ -2230,6 +2368,26 @@ function init() {
       STATE.snapMm = Number(btn.dataset.snap) || 0;
       setStatus(`GRID SNAP: ${STATE.snapMm ? STATE.snapMm + ' mm' : 'FREE'}`);
     });
+  });
+
+  document.querySelectorAll('.beam-scale-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const sc = Number(btn.dataset.bscale) || 1;
+      STATE.beamVisScale = sc;
+      dom.btnBeamTrue.classList.toggle('active', sc === 1);
+      dom.btnBeamVis3x.classList.toggle('active', false);
+      dom.btnBeamVis3x.classList.toggle('warn-active', sc > 1);
+      dom.beamVisBadge.classList.toggle('show', sc > 1);
+      setStatus(sc > 1 ? 'BEAM DISPLAY: 3x VISUAL EXAGGERATION (NOT 1:1)' : 'BEAM DISPLAY: 1:1 TRUE PHYSICAL 1/e² SCALE');
+      renderAll();
+    });
+  });
+
+  dom.btnClearance.addEventListener('click', () => {
+    STATE.showClearance = !STATE.showClearance;
+    dom.btnClearance.classList.toggle('active', STATE.showClearance);
+    setStatus(`CLEARANCE OVERLAY: ${STATE.showClearance ? 'ON' : 'OFF'}`);
+    renderAll();
   });
 
   dom.btnFit.addEventListener('click', fitToView);

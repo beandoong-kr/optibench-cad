@@ -180,6 +180,37 @@ class TestCopilotAndMCP(unittest.TestCase):
         self.assertTrue(ver_ok["passed"])
         self.assertEqual(ver_ok["unhit_detectors"], [])
 
+    def test_snap_standard_efl_preserves_collimation_and_offers_option(self) -> None:
+        # Configure a 635 nm CW diode beam expander (2w0=2.9 mm -> target 10 mm using custom L2 f=172.414 mm)
+        sc, _ = ce.apply_actions(self.scene, [
+            {"op": "set_laser", "wavelength_nm": 635.0, "power_mw": 1.2, "w0_mm": 1.45, "m2": 1.1},
+            {"op": "update_element", "target": "l1_input", "x": 475.0, "y": 400.0, "focal_length_mm": 50.0},
+            {"op": "update_element", "target": "pinhole_sf", "x": 525.0, "y": 400.0},
+            {"op": "update_element", "target": "l2_collim", "x": 697.414, "y": 400.0, "focal_length_mm": 172.414, "label": "L2 Collimating Lens (f=172.414 mm)"},
+            {"op": "update_element", "target": "cam_exit", "x": 800.0, "y": 400.0},
+        ])
+        r_audit = ce.run_copilot("check clearance", sc, mode="local")
+        self.assertEqual(r_audit["verification"]["nonstandard_efl_count"], 1)
+        self.assertTrue(
+            any(
+                any(a.get("op") == "snap_standard_efl" for a in (o.get("actions") or []))
+                for o in r_audit["options"]
+            ),
+            f"Expected snap_standard_efl clickable option, got: {r_audit['options']}",
+        )
+
+        # Run built-in "snap efl" command -> must snap L2 to 175 mm, shift x to 700.0 mm, keep collimation (~10.15 mm)
+        r_snap = ce.run_copilot("snap efl", sc, mode="local")
+        self.assertTrue(r_snap["ok"])
+        self.assertTrue(r_snap["verification"]["passed"], msg=r_snap["verification"]["issues"])
+        self.assertEqual(r_snap["verification"]["nonstandard_efl_count"], 0)
+        l2 = next(e for e in r_snap["scene"]["elements"] if e["id"] == "l2_collim")
+        self.assertAlmostEqual(l2["focal_length_mm"], 175.0, places=3)
+        self.assertAlmostEqual(l2["x"], 700.0, places=2)
+        self.assertIn("175 mm", l2["label"])
+        cam_hit = next(h for h in r_snap["trace"]["hits"] if h["element_id"] == "cam_exit")
+        self.assertAlmostEqual(cam_hit["beam_dia_mm"], 2.9 * (175.0 / 50.0), delta=0.15)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -64,6 +64,305 @@ PART_HINTS = {
 }
 
 
+STANDARD_EFL_MM: Tuple[float, ...] = (
+    15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 60.0, 75.0, 80.0,
+    100.0, 125.0, 150.0, 175.0, 200.0, 250.0, 300.0, 350.0, 400.0,
+    500.0, 600.0, 750.0, 1000.0, 1500.0, 2000.0,
+)
+
+FOCUS_OPTIC_TYPES = {
+    "lens",
+    "focusing_mirror",
+    "oap",
+}
+
+
+def snap_standard_efl(focal_length_mm: float, tol_mm: float = 0.25) -> Dict[str, Any]:
+    """Find the nearest standard metric catalog focal length (preserving sign)."""
+    f = float(focal_length_mm)
+    sign = -1.0 if f < 0.0 else 1.0
+    mag = abs(f)
+    nearest_mag = min(STANDARD_EFL_MM, key=lambda v: abs(v - mag))
+    nearest = sign * nearest_mag
+    delta = nearest - f
+    delta_pct = (100.0 * delta / f) if abs(f) > 1e-9 else 0.0
+    return {
+        "focal_length_mm": round(f, 4),
+        "nearest_mm": round(nearest, 3),
+        "delta_mm": round(delta, 4),
+        "delta_pct": round(delta_pct, 2),
+        "is_standard": abs(delta) <= tol_mm,
+    }
+
+
+def _element_obb(el: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Build exact 2D oriented bounding box (OBB) matching optical body geometry in mm."""
+    etype = str(el.get("type", ""))
+    if etype in PASSIVE_OVERLAY_TYPES:
+        return None
+    pos = np.array([_f(el.get("x"), 0.0), _f(el.get("y"), 0.0)], dtype=np.float64)
+    ux = deg2vec(_f(el.get("angle_deg"), 0.0))
+    uy = np.array([-ux[1], ux[0]], dtype=np.float64)
+    dia = max(_f(el.get("diameter_mm"), 25.4), 1.0)
+    thick = max(_f(el.get("thickness_mm"), 8.0), 1.0)
+
+    if etype in REFLECTIVE_TYPES:
+        hx = 0.5 * thick
+        hy = 0.5 * dia
+        center = pos - hx * ux
+    elif etype in SENSOR_STOP_TYPES:
+        bw = max(14.0, thick)
+        hx = 0.5 * bw
+        hy = 0.5 * dia
+        center = pos - hx * ux
+    elif etype == "laser_source":
+        bw = max(36.0, thick)
+        bh = max(26.0, dia * 0.75)
+        hx = 0.5 * bw
+        hy = 0.5 * bh
+        center = pos - hx * ux
+    else:
+        hx = 0.5 * thick
+        hy = 0.5 * dia
+        center = pos
+
+    corners = np.array([
+        center + hx * ux + hy * uy,
+        center - hx * ux + hy * uy,
+        center - hx * ux - hy * uy,
+        center + hx * ux - hy * uy,
+    ], dtype=np.float64)
+    return {
+        "id": str(el.get("id", "")),
+        "label": str(el.get("label", el.get("id", ""))),
+        "type": etype,
+        "center": center,
+        "ux": ux,
+        "uy": uy,
+        "hx": hx,
+        "hy": hy,
+        "corners": corners,
+    }
+
+
+def _point_to_seg(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> Tuple[float, np.ndarray, float]:
+    ab = b - a
+    ab2 = float(np.dot(ab, ab))
+    if ab2 <= 1e-12:
+        return float(np.linalg.norm(p - a)), a.copy(), 0.0
+    t = float(np.clip(np.dot(p - a, ab) / ab2, 0.0, 1.0))
+    q = a + t * ab
+    return float(np.linalg.norm(p - q)), q, t
+
+
+def _seg_to_seg(a1: np.ndarray, a2: np.ndarray, b1: np.ndarray, b2: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray, float]:
+    """Exact 2D segment-to-segment distance and closest points (returns t along A)."""
+    da = a2 - a1
+    db = b2 - b1
+    cross_d = float(da[0] * db[1] - da[1] * db[0])
+    diff = b1 - a1
+    if abs(cross_d) > 1e-12:
+        t = float((diff[0] * db[1] - diff[1] * db[0]) / cross_d)
+        u = float((diff[0] * da[1] - diff[1] * da[0]) / cross_d)
+        if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0:
+            pt = a1 + t * da
+            return 0.0, pt, pt.copy(), t
+
+    best_d = 1e18
+    best_pa = a1.copy()
+    best_pb = b1.copy()
+    best_t = 0.0
+
+    for t_a, pa in ((0.0, a1), (1.0, a2)):
+        d, pb, _ = _point_to_seg(pa, b1, b2)
+        if d < best_d:
+            best_d, best_pa, best_pb, best_t = d, pa.copy(), pb, t_a
+    for pb in (b1, b2):
+        d, pa, t_a = _point_to_seg(pb, a1, a2)
+        if d < best_d:
+            best_d, best_pa, best_pb, best_t = d, pa, pb.copy(), t_a
+    return best_d, best_pa, best_pb, best_t
+
+
+def _point_in_obb(p: np.ndarray, obb: Dict[str, Any]) -> bool:
+    rel = p - obb["center"]
+    return (
+        abs(float(np.dot(rel, obb["ux"]))) <= obb["hx"] + 1e-9
+        and abs(float(np.dot(rel, obb["uy"]))) <= obb["hy"] + 1e-9
+    )
+
+
+def _obb_pair_gap(obb_a: Dict[str, Any], obb_b: Dict[str, Any]) -> Tuple[float, np.ndarray, np.ndarray]:
+    """Return signed gap (mm) between two 2D OBBs (<0 means physical overlap) and closest points."""
+    delta = obb_b["center"] - obb_a["center"]
+    axes = (obb_a["ux"], obb_a["uy"], obb_b["ux"], obb_b["uy"])
+    min_overlap = 1e18
+    separated = False
+    for axis in axes:
+        dist_c = abs(float(np.dot(delta, axis)))
+        ra = obb_a["hx"] * abs(float(np.dot(obb_a["ux"], axis))) + obb_a["hy"] * abs(float(np.dot(obb_a["uy"], axis)))
+        rb = obb_b["hx"] * abs(float(np.dot(obb_b["ux"], axis))) + obb_b["hy"] * abs(float(np.dot(obb_b["uy"], axis)))
+        overlap = (ra + rb) - dist_c
+        if overlap < 0.0:
+            separated = True
+            break
+        if overlap < min_overlap:
+            min_overlap = overlap
+
+    if not separated:
+        mid = 0.5 * (obb_a["center"] + obb_b["center"])
+        return -float(min_overlap), mid, mid.copy()
+
+    ca = obb_a["corners"]
+    cb = obb_b["corners"]
+    best_d = 1e18
+    best_pa = obb_a["center"].copy()
+    best_pb = obb_b["center"].copy()
+    for i in range(4):
+        a1, a2 = ca[i], ca[(i + 1) % 4]
+        for j in range(4):
+            b1, b2 = cb[j], cb[(j + 1) % 4]
+            d, pa, pb, _ = _seg_to_seg(a1, a2, b1, b2)
+            if d < best_d:
+                best_d, best_pa, best_pb = d, pa, pb
+    return float(best_d), best_pa, best_pb
+
+
+def _segment_to_obb_dist(
+    p1: np.ndarray,
+    p2: np.ndarray,
+    obb: Dict[str, Any],
+) -> Tuple[float, np.ndarray, np.ndarray, float]:
+    """Exact minimum distance from segment p1->p2 to 2D OBB (0 if intersecting)."""
+    if _point_in_obb(p1, obb):
+        return 0.0, p1.copy(), p1.copy(), 0.0
+    if _point_in_obb(p2, obb):
+        return 0.0, p2.copy(), p2.copy(), 1.0
+    corners = obb["corners"]
+    best_d = 1e18
+    best_pb = p1.copy()
+    best_pe = obb["center"].copy()
+    best_t = 0.0
+    for i in range(4):
+        e1, e2 = corners[i], corners[(i + 1) % 4]
+        d, pb, pe_pt, t_seg = _seg_to_seg(p1, p2, e1, e2)
+        if d < best_d:
+            best_d, best_pb, best_pe, best_t = d, pb, pe_pt, t_seg
+            if best_d <= 1e-9:
+                break
+    return float(best_d), best_pb, best_pe, float(best_t)
+
+
+def audit_mechanical_and_efl(
+    scene: Dict[str, Any],
+    segments: List[Dict[str, Any]],
+    mount_tight_mm: float = 8.0,
+    beam_tight_mm: float = 5.0,
+) -> Dict[str, Any]:
+    """
+    Audit optical bench layout for:
+      1. Optic-to-optic physical overlaps (gap < 0) and tight mount clearances (< mount_tight_mm).
+      2. Passing beam-to-adjacent-optic edge clearances (< beam_tight_mm, including side clips < 0).
+      3. Non-standard focusing optic focal lengths with nearest metric catalog EFL suggestions.
+    """
+    elements = scene.get("elements") or []
+    obbs = [o for o in (_element_obb(el) for el in elements) if o is not None]
+
+    # 1. Mount / optic physical collisions & tight spacing
+    mount_collisions: List[Dict[str, Any]] = []
+    for i in range(len(obbs)):
+        for j in range(i + 1, len(obbs)):
+            gap, pa, pb = _obb_pair_gap(obbs[i], obbs[j])
+            if gap < mount_tight_mm:
+                mid = 0.5 * (pa + pb)
+                mount_collisions.append({
+                    "a_id": obbs[i]["id"],
+                    "b_id": obbs[j]["id"],
+                    "a_label": obbs[i]["label"],
+                    "b_label": obbs[j]["label"],
+                    "gap_mm": round(gap, 2),
+                    "severity": "COLLISION" if gap < 0.0 else "TIGHT",
+                    "x": round(float(mid[0]), 2),
+                    "y": round(float(mid[1]), 2),
+                    "ax": round(float(pa[0]), 2),
+                    "ay": round(float(pa[1]), 2),
+                    "bx": round(float(pb[0]), 2),
+                    "by": round(float(pb[1]), 2),
+                })
+    mount_collisions.sort(key=lambda r: r["gap_mm"])
+
+    # 2. Passing beam-to-adjacent-optic edge clearance
+    worst_beam_clr: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for seg_idx, seg in enumerate(segments):
+        seg_len = _f(seg.get("length_mm"), 0.0)
+        if seg_len <= 1e-3:
+            continue
+        p1 = np.array([_f(seg.get("x1"), 0.0), _f(seg.get("y1"), 0.0)], dtype=np.float64)
+        p2 = np.array([_f(seg.get("x2"), 0.0), _f(seg.get("y2"), 0.0)], dtype=np.float64)
+        from_id = str(seg.get("from_id") or "")
+        to_id = str(seg.get("to_id") or "")
+        branch = str(seg.get("branch") or "main")
+        wl_nm = _f(seg.get("wavelength_nm"), 800.0)
+        m2 = _f(seg.get("m2"), 1.0)
+        q1 = complex(_f(seg.get("q1_re"), 0.0), _f(seg.get("q1_im"), 1.0))
+
+        for obb in obbs:
+            eid = obb["id"]
+            if eid == from_id or eid == to_id:
+                continue
+            dist, p_beam, p_elem, t_seg = _segment_to_obb_dist(p1, p2, obb)
+            s_mm = t_seg * seg_len
+            w_here = gaussian_radius_mm(q1 + s_mm, wl_nm, m2)
+            clearance = dist - w_here
+            if clearance < beam_tight_mm:
+                key = (eid, branch)
+                rec = {
+                    "segment_idx": seg_idx,
+                    "branch": branch,
+                    "from_id": from_id,
+                    "to_id": to_id,
+                    "element_id": eid,
+                    "element_label": obb["label"],
+                    "clearance_mm": round(clearance, 2),
+                    "beam_radius_mm": round(w_here, 3),
+                    "severity": "CLIP" if clearance < 0.0 else "TIGHT",
+                    "x_beam": round(float(p_beam[0]), 2),
+                    "y_beam": round(float(p_beam[1]), 2),
+                    "x_elem": round(float(p_elem[0]), 2),
+                    "y_elem": round(float(p_elem[1]), 2),
+                }
+                prev = worst_beam_clr.get(key)
+                if prev is None or rec["clearance_mm"] < prev["clearance_mm"]:
+                    worst_beam_clr[key] = rec
+    beam_clearances = sorted(worst_beam_clr.values(), key=lambda r: r["clearance_mm"])
+
+    # 3. Non-standard catalog focal lengths
+    nonstandard_efl: List[Dict[str, Any]] = []
+    for el in elements:
+        etype = str(el.get("type", ""))
+        if etype not in FOCUS_OPTIC_TYPES:
+            continue
+        f_val = el.get("focal_length_mm")
+        if f_val is None and etype == "oap":
+            f_val = (el.get("params") or {}).get("efl_mm")
+        if f_val is None or abs(_f(f_val, 0.0)) <= 1e-6:
+            continue
+        snap = snap_standard_efl(float(f_val))
+        if not snap["is_standard"]:
+            nonstandard_efl.append({
+                "id": str(el.get("id", "")),
+                "label": str(el.get("label", el.get("id", ""))),
+                "type": etype,
+                **snap,
+            })
+
+    return {
+        "mount_collisions": mount_collisions,
+        "beam_clearances": beam_clearances,
+        "nonstandard_efl": nonstandard_efl,
+    }
+
+
 # ==============================================================================
 # Low-Level Vector & Pure-Python Fast PNG Encoder (Zero Matplotlib Overhead!)
 # ==============================================================================
@@ -527,6 +826,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         )
 
         end_label = str(best_el.get("label", "")) if best_el is not None else "Free Boundary"
+        end_id = str(best_el.get("id", "")) if best_el is not None else ""
         segments.append({
             "x1": float(ray_o[0]),
             "y1": float(ray_o[1]),
@@ -541,8 +841,11 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             "length_mm": float(seg_len),
             "dir_deg": float(normalize_angle_deg(ray.dir_deg)),
             "wavelength_nm": float(ray.wavelength_nm),
+            "m2": float(ray.m2),
             "energy_mj": float(ray.energy_mj),
             "branch": ray.branch,
+            "from_id": str(ray.last_element_id or ""),
+            "to_id": end_id,
             "label": ray.label,
             "target_label": end_label,
             "waist_x": float(wx),
@@ -926,6 +1229,12 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
     danger_cnt = sum(1 for h in hits if h["status"] == "DANGER")
     blocked_cnt = sum(1 for h in hits if h["status"] == "BLOCKED")
 
+    mech_audit = audit_mechanical_and_efl(scene, segments)
+    mount_coll_cnt = sum(1 for c in mech_audit["mount_collisions"] if c["severity"] == "COLLISION")
+    tight_mount_cnt = sum(1 for c in mech_audit["mount_collisions"] if c["severity"] == "TIGHT")
+    beam_clr_cnt = len(mech_audit["beam_clearances"])
+    nonstd_efl_cnt = len(mech_audit["nonstandard_efl"])
+
     summary = {
         "total_opl_mm": round(total_main_opl, 3),
         "min_waist_um": round(float(min_waist_um), 4),
@@ -934,6 +1243,10 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         "warnings_count": int(warn_cnt),
         "dangers_count": int(danger_cnt),
         "blocked_count": int(blocked_cnt),
+        "mount_collision_count": int(mount_coll_cnt),
+        "tight_mount_count": int(tight_mount_cnt),
+        "beam_clearance_count": int(beam_clr_cnt),
+        "nonstandard_efl_count": int(nonstd_efl_cnt),
     }
 
     return {
@@ -942,6 +1255,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         "profile": profile,
         "summary": summary,
         "bom": bom,
+        "mechanical_audit": mech_audit,
     }
 
 

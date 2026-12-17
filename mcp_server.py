@@ -35,7 +35,7 @@ import presets as presets_mod
 
 OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.1.0"}
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.3.0"}
 
 
 class LiveBridge:
@@ -108,7 +108,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "apply_cad_actions",
-        "description": "Apply one or more structured optical CAD actions (set_table, set_laser, add_element, update_element, auto_aim, flip_normal, delete_element, fix_safety) and immediately run full Gaussian ABCD + LIDT verification.",
+        "description": "Apply one or more structured optical CAD actions (set_table, set_laser, add_element, update_element, auto_aim, flip_normal, delete_element, snap_standard_efl, fix_safety) and immediately run full Gaussian ABCD + mechanical clearance + LIDT verification.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -124,7 +124,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "trace_and_audit",
-        "description": "Run exact vector reflection, M^2 Gaussian q-parameter ABCD propagation, clear-aperture clipping, and LIDT safety audit on the current scene.",
+        "description": "Run exact vector reflection, M^2 Gaussian q-parameter ABCD propagation, clear-aperture clipping, mechanical mount/beam-edge clearance audit, standard catalog EFL check, and LIDT safety audit on the current scene.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {

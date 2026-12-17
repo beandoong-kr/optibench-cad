@@ -229,10 +229,46 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
                 unhit_optics.append(eid)
                 issues.append(f"MISSED optic '{lbl}' ({eid}) received 0 rays.")
 
+    # Mechanical mount collisions, passing beam-edge clearances, and non-standard catalog EFLs
+    mech = trace.get("mechanical_audit") or {}
+    mount_collisions = mech.get("mount_collisions") or []
+    beam_clearances = mech.get("beam_clearances") or []
+    nonstandard_efl = mech.get("nonstandard_efl") or []
+
+    mount_coll_cnt = 0
+    for c in mount_collisions:
+        if c.get("severity") == "COLLISION":
+            mount_coll_cnt += 1
+            issues.append(
+                f"MOUNT COLLISION between '{c['a_label']}' ({c['a_id']}) and '{c['b_label']}' ({c['b_id']}): "
+                f"physical overlap {-float(c['gap_mm']):.1f} mm."
+            )
+        else:
+            issues.append(
+                f"TIGHT MOUNT spacing between '{c['a_label']}' ({c['a_id']}) and '{c['b_label']}' ({c['b_id']}): "
+                f"{float(c['gap_mm']):.1f} mm gap (< 8 mm)."
+            )
+
+    beam_clip_cnt = 0
+    for b in beam_clearances:
+        if b.get("severity") == "CLIP":
+            beam_clip_cnt += 1
+            issues.append(
+                f"BEAM EDGE CLIP near '{b['element_label']}' ({b['element_id']}): "
+                f"clearance {float(b['clearance_mm']):.2f} mm (beam radius w={float(b['beam_radius_mm']):.2f} mm)."
+            )
+        else:
+            issues.append(
+                f"TIGHT BEAM CLEARANCE near '{b['element_label']}' ({b['element_id']}): "
+                f"{float(b['clearance_mm']):.2f} mm edge gap (< 5 mm)."
+            )
+
     passed = (
         int(summary.get("blocked_count", 0)) == 0
         and optical_dangers == 0
         and len(unhit_detectors) == 0
+        and mount_coll_cnt == 0
+        and beam_clip_cnt == 0
     )
     return {
         "passed": passed,
@@ -242,6 +278,13 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
         "unhit_detectors": unhit_detectors,
         "unhit_optics": unhit_optics,
         "retro_mirrors": retro_source_mirrors,
+        "mount_collision_count": mount_coll_cnt,
+        "tight_mount_count": int(summary.get("tight_mount_count", 0)),
+        "beam_clearance_count": len(beam_clearances),
+        "nonstandard_efl_count": len(nonstandard_efl),
+        "mount_collisions": mount_collisions,
+        "beam_clearances": beam_clearances,
+        "nonstandard_efl": nonstandard_efl,
         "total_opl_mm": summary.get("total_opl_mm", 0.0),
         "min_waist_um": summary.get("min_waist_um", 0.0),
         "max_intensity_w_cm2": summary.get("max_intensity_w_cm2", 0.0),
@@ -290,6 +333,27 @@ def _build_contextual_options(scene: Dict[str, Any], ver: Dict[str, Any]) -> Lis
         opts.append({
             "label": "Auto-fix safety / LIDT / blocked optics",
             "actions": [{"op": "fix_safety"}],
+        })
+
+    nonstd = ver.get("nonstandard_efl") or []
+    if nonstd:
+        first_ns = nonstd[0]
+        sign_p = "+" if float(first_ns["delta_pct"]) >= 0 else ""
+        if len(nonstd) == 1:
+            opts.append({
+                "label": f"Snap '{first_ns['id']}' to standard f={first_ns['nearest_mm']:g} mm ({sign_p}{first_ns['delta_pct']:.1f}%)",
+                "actions": [{"op": "snap_standard_efl", "target": first_ns["id"], "reposition": True}],
+            })
+        else:
+            opts.append({
+                "label": f"Snap all {len(nonstd)} non-standard lenses to catalog EFL",
+                "actions": [{"op": "snap_standard_efl", "target": "all", "reposition": True}],
+            })
+
+    if ver.get("mount_collision_count", 0) > 0 or ver.get("beam_clearance_count", 0) > 0:
+        opts.append({
+            "label": "Explain mechanical collisions / tight clearances & suggest fixes",
+            "prompt": "Explain all mechanical mount collisions or tight beam-edge clearances in this layout and propose 2-3 clickable spacing options.",
         })
 
     if not opts and any(e.get("type") in ("lens", "focusing_mirror", "oap") for e in elems):
@@ -510,6 +574,85 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
             if fixed == 0:
                 log.append("Safety check passed: no optical BLOCKED, clipping, or LIDT violations to fix")
 
+        elif op == "snap_standard_efl":
+            tgt_q = str(act.get("target") or act.get("id") or "all").strip()
+            reposition = bool(act.get("reposition", True))
+            if tgt_q.lower() in ("all", "*", ""):
+                targets = [e for e in elems if e.get("type") in pe.FOCUS_OPTIC_TYPES]
+            else:
+                one = _find_element(elems, tgt_q)
+                targets = [one] if one is not None else []
+            if not targets:
+                log.append(f"No focusing optic found for snap_standard_efl ('{tgt_q}')")
+                continue
+
+            tr_before = pe.trace_scene(sc)
+            segs_before = tr_before.get("segments") or []
+            tbl = sc["table"]
+            tw = _f(tbl.get("width_mm"), 1200.0)
+            th = _f(tbl.get("height_mm"), 600.0)
+            snapped_any = 0
+
+            for el in targets:
+                etype = str(el.get("type", ""))
+                f_raw = el.get("focal_length_mm")
+                if f_raw is None and etype == "oap":
+                    f_raw = (el.get("params") or {}).get("efl_mm")
+                if f_raw is None or abs(_f(f_raw, 0.0)) <= 1e-6:
+                    continue
+                f_old = float(f_raw)
+                info = pe.snap_standard_efl(f_old)
+                if info["is_standard"]:
+                    continue
+                f_new = float(info["nearest_mm"])
+                df = f_new - f_old
+
+                el["focal_length_mm"] = round(f_new, 3)
+                p = el.setdefault("params", {})
+                if etype == "oap" or "efl_mm" in p:
+                    p["efl_mm"] = round(f_new, 3)
+
+                # Update embedded focal length text in label if present (e.g. f=172.414 mm -> f=175 mm)
+                lbl = str(el.get("label") or "")
+                new_lbl = re.sub(
+                    r"(f\s*=\s*)[+-]?[0-9]+(?:\.[0-9]+)?(\s*mm)",
+                    rf"\g<1>{f_new:g}\g<2>",
+                    lbl,
+                    flags=re.IGNORECASE,
+                )
+                if new_lbl != lbl:
+                    el["label"] = new_lbl
+
+                shift_note = ""
+                if reposition and abs(df) > 1e-4:
+                    inc_seg = next((s for s in segs_before if s.get("to_id") == el.get("id")), None)
+                    if inc_seg is not None:
+                        ux = math.cos(math.radians(_f(inc_seg.get("dir_deg"), 0.0)))
+                        uy = math.sin(math.radians(_f(inc_seg.get("dir_deg"), 0.0)))
+                        # Check whether element sits ~1 focal length downstream of an internal waist or upstream aperture
+                        wx, wy = _f(inc_seg.get("waist_x"), 0.0), _f(inc_seg.get("waist_y"), 0.0)
+                        d_waist = math.hypot(_f(el.get("x"), 0.0) - wx, _f(el.get("y"), 0.0) - wy)
+                        d_seg = _f(inc_seg.get("length_mm"), 0.0)
+                        near_confocal = (
+                            abs(d_waist - abs(f_old)) <= max(15.0, 0.20 * abs(f_old))
+                            or abs(d_seg - abs(f_old)) <= max(15.0, 0.20 * abs(f_old))
+                        )
+                        if near_confocal:
+                            nx = round(min(max(_f(el.get("x"), 0.0) + df * ux, 20.0), tw - 20.0), 3)
+                            ny = round(min(max(_f(el.get("y"), 0.0) + df * uy, 20.0), th - 20.0), 3)
+                            el["x"] = nx
+                            el["y"] = ny
+                            shift_note = f", shifted along beam by {df:+.2f} mm to ({nx:g}, {ny:g}) to preserve collimation"
+
+                log.append(
+                    f"Snapped '{el['id']}' EFL {f_old:g} mm -> standard {f_new:g} mm "
+                    f"({info['delta_pct']:+.2f}%{shift_note})"
+                )
+                snapped_any += 1
+
+            if snapped_any == 0:
+                log.append("All focusing optics already use standard metric catalog focal lengths.")
+
     return sc, log
 
 
@@ -531,7 +674,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
             "• move <id/label> to <x>,<y> | rotate <id/label> to <deg> | flip <id/label>\n"
             "• set <id/label> f=<mm> / defocus=<rad> / astig=<rad> / coma=<rad> / spherical=<rad>\n"
             "• auto-aim <mirror> to <target> | delete <id/label>\n"
-            "• check safety | fix safety"
+            "• snap efl [id/all] | check safety | fix safety"
         )
 
     # 1. Preset switching
@@ -540,12 +683,17 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
         actions.append({"op": "load_preset", "preset": m_pre.group(1)})
         return actions, f"Switching to preset matching '{m_pre.group(1)}'."
 
-    # 2. Check / fix safety
+    # 2. Check / fix safety / snap standard EFL
+    if re.search(r"\bsnap\s+(?:standard\s+)?(?:efl|focal(?:\s+lengths?)?|lenses?)\b", low):
+        m_t = re.search(r"\bsnap\s+(?:standard\s+)?(?:efl|focal(?:\s+lengths?)?|lenses?)\s+([a-z0-9_\-]+)", low)
+        tgt = m_t.group(1) if m_t else "all"
+        actions.append({"op": "snap_standard_efl", "target": tgt, "reposition": True})
+        return actions, f"Snapping focusing optic focal length(s) ('{tgt}') to nearest standard metric catalog EFL."
     if re.search(r"\bfix\s+(?:safety|lidt|clipping|blocked|all)\b", low):
         actions.append({"op": "fix_safety"})
         return actions, "Running automated optical safety remediation."
-    if re.search(r"\b(?:check|audit|inspect)\s+(?:safety|lidt|beam|scene)\b", low):
-        return [], "Running live physics and LIDT safety audit on current scene."
+    if re.search(r"\b(?:check|audit|inspect)\s+(?:safety|lidt|beam|scene|clearance|collision|efl)\b", low):
+        return [], "Running live physics, mechanical clearance, and LIDT safety audit on current scene."
 
     # 3. Laser source parameters (can combine multiple in one prompt!)
     laser_act: Dict[str, Any] = {"op": "set_laser"}
@@ -661,6 +809,7 @@ Respond ONLY with a valid JSON object matching this exact schema (no markdown fe
     {"op": "auto_aim", "mirror": "m1_fold", "aim_at": "m2_fold"},
     {"op": "flip_normal", "target": "m1_fold"},
     {"op": "delete_element", "target": "pinhole_sf"},
+    {"op": "snap_standard_efl", "target": "all", "reposition": true},
     {"op": "fix_safety"}
   ],
   "options": [

@@ -419,6 +419,71 @@ html, body {
   display: block;
 }
 
+.beam-vis-badge {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  padding: 3px 8px;
+  background: rgba(54, 39, 10, 0.92);
+  border: 1px solid var(--warn);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: #ffd166;
+  pointer-events: none;
+  display: none;
+}
+
+.beam-vis-badge.show {
+  display: block;
+}
+
+.canvas-wrap.paper-mode .beam-vis-badge {
+  background: rgba(254, 243, 199, 0.96);
+  color: #92400e;
+  border-color: #d97706;
+}
+
+.tb-btn.warn-active {
+  background: var(--warn-dim);
+  border-color: var(--warn);
+  color: #ffd166;
+}
+
+.efl-snap-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  margin-top: 2px;
+  background: rgba(240, 165, 0, 0.08);
+  border: 1px solid rgba(240, 165, 0, 0.35);
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--warn);
+}
+
+.efl-snap-btn {
+  height: 20px;
+  padding: 0 7px;
+  background: var(--warn-dim);
+  border: 1px solid var(--warn);
+  color: #ffd166;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.efl-snap-btn:hover {
+  background: var(--warn);
+  color: #11151b;
+}
+
 /* Right Precision Inspector */
 .right-rail {
   display: flex;

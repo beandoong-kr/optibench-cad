@@ -207,6 +207,111 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertGreater(aberr["metrics"]["wfe_rms_waves"], 0.05)
         self.assertGreater(aberr["metrics"]["ee80_radius_um"], aberr["metrics"]["ee50_radius_um"])
 
+    def test_standard_efl_catalog_snap(self) -> None:
+        s_pos = pe.snap_standard_efl(172.414)
+        self.assertFalse(s_pos["is_standard"])
+        self.assertAlmostEqual(s_pos["nearest_mm"], 175.0, places=3)
+        self.assertAlmostEqual(s_pos["delta_pct"], 1.5, delta=0.05)
+
+        s_neg = pe.snap_standard_efl(-172.414)
+        self.assertFalse(s_neg["is_standard"])
+        self.assertAlmostEqual(s_neg["nearest_mm"], -175.0, places=3)
+
+        s_std = pe.snap_standard_efl(200.0)
+        self.assertTrue(s_std["is_standard"])
+
+    def test_mechanical_mount_collision_and_beam_edge_clearance(self) -> None:
+        # 1. All 4 textbook presets must have zero collisions and zero beam-edge grazes
+        for p in presets.list_presets():
+            res = pe.trace_scene(p)
+            ma = res["mechanical_audit"]
+            self.assertEqual(res["summary"]["mount_collision_count"], 0, msg=f"Preset {p['id']} had mount collisions: {ma['mount_collisions']}")
+            self.assertEqual(res["summary"]["beam_clearance_count"], 0, msg=f"Preset {p['id']} had tight beam clearances: {ma['beam_clearances']}")
+
+        # 2. Construct a scene with (a) overlapping lens pair and (b) passing beam grazing an adjacent mirror edge
+        scene = {
+            "table": {"width_mm": 600.0, "height_mm": 300.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src",
+                    "type": "laser_source",
+                    "label": "Laser",
+                    "x": 60.0,
+                    "y": 150.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 20.0,
+                    "clear_aperture_mm": 15.0,
+                    "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 635.0, "energy_mj": 0.001, "pulse_fs": 1e9, "w0_mm": 2.0, "m2": 1.0},
+                },
+                {
+                    "id": "l_a",
+                    "type": "lens",
+                    "label": "Lens A",
+                    "x": 200.0,
+                    "y": 150.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 25.4,
+                    "clear_aperture_mm": 22.0,
+                    "thickness_mm": 10.0,
+                    "focal_length_mm": 172.414,
+                    "lidt_j_cm2": 2.0,
+                    "params": {"transmission_pct": 99.0},
+                },
+                {
+                    "id": "l_b",
+                    "type": "lens",
+                    "label": "Lens B (Overlapping)",
+                    "x": 205.0,
+                    "y": 150.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 25.4,
+                    "clear_aperture_mm": 22.0,
+                    "thickness_mm": 10.0,
+                    "focal_length_mm": 100.0,
+                    "lidt_j_cm2": 2.0,
+                    "params": {"transmission_pct": 99.0},
+                },
+                {
+                    "id": "m_bystander",
+                    "type": "flat_mirror",
+                    "label": "Adjacent Mirror",
+                    "x": 130.0,
+                    "y": 166.5,  # half-dia=12.7 -> upper edge at y=153.8, beam at y=150 with w=2.0 -> clearance ~1.8 mm!
+                    "angle_deg": 180.0,
+                    "diameter_mm": 25.4,
+                    "clear_aperture_mm": 22.0,
+                    "thickness_mm": 6.0,
+                    "lidt_j_cm2": 1.0,
+                    "params": {},
+                },
+                {
+                    "id": "cam",
+                    "type": "camera",
+                    "label": "Exit Camera",
+                    "x": 450.0,
+                    "y": 150.0,
+                    "angle_deg": 180.0,
+                    "diameter_mm": 30.0,
+                    "clear_aperture_mm": 24.0,
+                    "thickness_mm": 18.0,
+                    "lidt_j_cm2": 1.0,
+                    "params": {},
+                },
+            ],
+        }
+        res = pe.trace_scene(scene)
+        ma = res["mechanical_audit"]
+        self.assertGreaterEqual(res["summary"]["mount_collision_count"], 1)
+        self.assertTrue(any(c["severity"] == "COLLISION" and {c["a_id"], c["b_id"]} == {"l_a", "l_b"} for c in ma["mount_collisions"]))
+        self.assertGreaterEqual(res["summary"]["beam_clearance_count"], 1)
+        b_hit = next((b for b in ma["beam_clearances"] if b["element_id"] == "m_bystander"), None)
+        self.assertIsNotNone(b_hit)
+        self.assertEqual(b_hit["severity"], "TIGHT")
+        self.assertAlmostEqual(b_hit["clearance_mm"], 1.8, delta=0.25)
+        self.assertEqual(res["summary"]["nonstandard_efl_count"], 1)
+        self.assertEqual(ma["nonstandard_efl"][0]["nearest_mm"], 175.0)
+
 
 if __name__ == "__main__":
     unittest.main()

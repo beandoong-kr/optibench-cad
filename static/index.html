@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>OptiBench CAD v1.1 // Open-Source Optical Table CAD &amp; AI Copilot</title>
+  <title>OptiBench CAD v1.3 // Open-Source Optical Table CAD &amp; AI Copilot</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -32,6 +32,12 @@
         <button class="tb-btn snap-btn" data-snap="5" title="5 mm fine snap">5</button>
         <button class="tb-btn snap-btn" data-snap="0" title="Free placement (no snap)">FREE</button>
       </div>
+      <div class="tb-sep"></div>
+      <div class="seg-group" title="Gaussian Beam Envelope Scale: 1:1 True Physical vs 3x Visual Exaggeration">
+        <button id="btnBeamTrue" class="tb-btn beam-scale-btn active" data-bscale="1" title="1:1 True physical 1/e² beam scale (mm)">1:1</button>
+        <button id="btnBeamVis3x" class="tb-btn beam-scale-btn" data-bscale="3" title="3x Visual beam-width exaggeration (for narrow diode beams)">3× VIS</button>
+      </div>
+      <button id="btnClearance" class="tb-btn active" title="Toggle Mechanical Mount &amp; Beam-Edge Clearance Audit Overlay">CLR</button>
       <div class="tb-sep"></div>
       <button id="btnFit" class="tb-btn" title="Fit Table to View [F]">FIT [F]</button>
       <button id="btnTheme" class="tb-btn" title="Toggle Dark / Publication White Canvas">PAPER</button>
@@ -106,6 +112,7 @@
           <span id="hudZoom">100%</span>
           <span id="hudOpl">OPL: 0.0 mm</span>
         </div>
+        <div id="beamVisBadge" class="beam-vis-badge">BEAM VIS 3× (EXAGGERATED — NOT 1:1 SCALE)</div>
         <div id="measureHud" class="measure-hud"></div>
       </div>
     </section>
@@ -228,6 +235,7 @@
               <button class="cp-chip" data-cmd="set wavelength 532 nm">λ = 532 nm</button>
               <button class="cp-chip" data-cmd="add lens at 850,400 f=250">+ Lens f=250</button>
               <button class="cp-chip" data-cmd="load preset oap">Preset: OAP</button>
+              <button class="cp-chip" data-cmd="snap efl">Snap Std EFL</button>
               <button class="cp-chip" data-cmd="check safety">Audit Safety</button>
               <button class="cp-chip" data-cmd="fix safety">Auto-Fix Safety</button>
               <button class="cp-chip" data-cmd="help">Help</button>
