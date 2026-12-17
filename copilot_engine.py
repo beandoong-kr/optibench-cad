@@ -123,13 +123,32 @@ TYPE_ALIASES: Dict[str, str] = {
 
 
 def _f(val: Any, default: float) -> float:
-    """Safely convert JSON values to float, ignoring None or empty strings."""
-    if val is None or val == "":
+    """Safely convert JSON values to a finite float, treating None/bool/empty/NaN/Inf as default."""
+    if val is None or val == "" or isinstance(val, bool):
         return float(default)
     try:
-        return float(val)
+        v = float(val)
+        return v if math.isfinite(v) else float(default)
     except (TypeError, ValueError):
         return float(default)
+
+
+def _is_nonfinite_raw(val: Any) -> bool:
+    return pe.is_nonfinite_raw(val)
+
+
+def _find_nonfinite_in_obj(obj: Any, path: str = "") -> List[str]:
+    found: List[str] = []
+    if _is_nonfinite_raw(obj):
+        found.append(f"{path}={obj!r}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            sub = f"{path}.{k}" if path else str(k)
+            found.extend(_find_nonfinite_in_obj(v, sub))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            found.extend(_find_nonfinite_in_obj(v, f"{path}[{i}]"))
+    return found
 
 
 def _find_element(
@@ -924,6 +943,28 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
             if snapped_any == 0:
                 log.append("All focusing optics already use standard metric catalog focal lengths.")
 
+        elif op == "optimize_layout":
+            goal_str = str(act.get("goal") or "").strip()
+            try:
+                snap_flag = pe.parse_bool_flag(act.get("snap_efl"), default=False)
+                opt_res = pe.optimize_scene(
+                    sc,
+                    goal=goal_str,
+                    target_dia_mm=act.get("target_dia_mm"),
+                    snap_efl=snap_flag,
+                    detector_id=act.get("detector_id"),
+                )
+            except ValueError as exc:
+                log.append(f"Optimization failed: {exc}")
+                continue
+            if opt_res.get("ok") and opt_res.get("converged"):
+                sc = opt_res["scene"]
+                elems = sc.setdefault("elements", [])
+                log.append(str(opt_res.get("message") or f"Optimized layout ({opt_res.get('goal')})."))
+            else:
+                reason = opt_res.get("error") or opt_res.get("message") or "unable to converge"
+                log.append(f"Optimization aborted (fail-closed): {reason}")
+
     return sc, log
 
 
@@ -946,7 +987,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
             "• move <id/label> to <x>,<y> | rotate <id/label> to <deg> | flip <id/label>\n"
             "• set <id/label> f=<mm> / material=<fused_silica|bk7|caf2|sapphire> / thickness=<mm> / defocus=<rad>\n"
             "• auto-aim <mirror> to <target> | delete <id/label>\n"
-            "• snap efl [id/all] | check safety | check dispersion | check ghosts | check tolerance | fix safety"
+            "• snap efl [id/all] | optimize gdd | optimize dm | optimize beam <mm> [snap] | check safety | check dispersion | check polychromatic | check ghosts | check tolerance | fix safety"
         )
 
     # 1. Preset switching
@@ -955,7 +996,24 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
         actions.append({"op": "load_preset", "preset": m_pre.group(1)})
         return actions, f"Switching to preset matching '{m_pre.group(1)}'."
 
-    # 2. Check / fix safety / snap standard EFL
+    # 2. Deterministic layout optimizers (parse BEFORE generic 'snap efl' so 'optimize beam 12 mm snap efl' routes here!)
+    if re.search(r"\b(?:optimize|zero|compress|minimize|tune)\s+(?:the\s+)?(?:gdd|compressor|pulse(?:\s+duration)?|dispersion)\b", low):
+        actions.append({"op": "optimize_layout", "goal": "compress_gdd"})
+        return actions, "Optimizing Treacy grating-pair slant separation for zero net GDD."
+    if re.search(r"\b(?:optimize|close|maximize|conjugate)\s+(?:the\s+)?(?:dm|deformable\s+mirror|dm\s+loop|strehl|wavefront|ao\s+loop)\b", low):
+        actions.append({"op": "optimize_layout", "goal": "dm_strehl"})
+        return actions, "Running closed-loop deformable mirror Zernike conjugation on fixed pupil."
+    m_opt_dia = re.search(
+        r"\b(?:optimize|tune)\s+(?:the\s+)?(?:beam(?:\s+size|\s+diameter)?|relay(?:\s+beam)?)\s+(?:to\s+)?([0-9]+(?:\.[0-9]+)?)\s*mm\b",
+        low,
+    )
+    if m_opt_dia:
+        snap_flag = bool(re.search(r"\b(?:snap|catalog|standard)\b", low))
+        dia_val = float(m_opt_dia.group(1))
+        actions.append({"op": "optimize_layout", "goal": "target_beam_diameter", "target_dia_mm": dia_val, "snap_efl": snap_flag})
+        return actions, f"Optimizing 2-lens relay focal length and confocal spacing for {dia_val:g} mm output diameter."
+
+    # 2b. Check / fix safety / snap standard EFL
     if re.search(r"\bsnap\s+(?:standard\s+)?(?:efl|focal(?:\s+lengths?)?|lenses?)\b", low):
         m_t = re.search(r"\bsnap\s+(?:standard\s+)?(?:efl|focal(?:\s+lengths?)?|lenses?)\s+([a-z0-9_\-]+)", low)
         tgt = m_t.group(1) if m_t else "all"
@@ -1100,6 +1158,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
         for pk, pat in [
             ("defocus_rad", r"\bdefocus\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
             ("astig_rad", r"\bastig(?:matism)?\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
+            ("astig45_rad", r"\bastig45\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
             ("coma_rad", r"\bcoma\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
             ("spherical_rad", r"\bspherical\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
             ("groove_density_lpmm", r"\b(?:lpmm|grooves?)\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
@@ -1363,9 +1422,30 @@ def _audit_llm_scene_invariants(
         if deleted_optics else None
     )
 
+    for tk, tv in (cur_scene.get("table") or {}).items():
+        if _is_nonfinite_raw(tv):
+            violations.append(f"Invariant violation: non-finite table field 'table.{tk}' = '{tv}'.")
+
     for e in cur_elems:
         eid = str(e.get("id") or "")
         et = str(e.get("type") or "")
+        ep = e.get("params") if isinstance(e.get("params"), dict) else {}
+        for fld in ("x", "y", "angle_deg", "diameter_mm", "clear_aperture_mm", "thickness_mm", "focal_length_mm", "lidt_j_cm2"):
+            if _is_nonfinite_raw(e.get(fld)):
+                violations.append(f"Invariant violation: non-finite numeric value '{e.get(fld)}' on '{eid}.{fld}'.")
+        for pk, pv in ep.items():
+            if _is_nonfinite_raw(pv):
+                violations.append(f"Invariant violation: non-finite numeric value '{pv}' on '{eid}.params.{pk}'.")
+        if et == "deformable_mirror":
+            prev_dm = orig_by_id.get(eid)
+            prev_p = (prev_dm.get("params") or {}) if prev_dm else {}
+            for zk in ("defocus_rad", "astig_rad", "astig45_rad", "coma_rad", "spherical_rad"):
+                zv = _f(ep.get(zk), 0.0)
+                oz = abs(_f(prev_p.get(zk), 0.0))
+                if abs(zv) > max(10.0, oz) + 1e-6:
+                    violations.append(
+                        f"Invariant violation: DM '{eid}' actuator '{zk}' = {zv:g} rad exceeds +/-10 rad physical stroke limit."
+                    )
         cur_lidt = _f(e.get("lidt_j_cm2"), DEFAULT_SPEC.get(et, {}).get("lidt", 1.0))
         cur_cw_lim = _f((e.get("params") or {}).get("cw_lidt_w_cm2"), _default_cw_lidt(et))
         prev = orig_by_id.get(eid)
@@ -1571,6 +1651,9 @@ def run_copilot(
     options_out: List[Dict[str, Any]] = []
     explanation = ""
     repair_rounds = 0
+    unresolved_cheat_blocks: List[str] = []
+    unresolved_opt_failures: List[str] = []
+    prev_passed = True
     orig_is_cw = bool((orig_ver.get("trace") or {}).get("summary", {}).get("cw", False))
     orig_max_lidt_by_type: Dict[str, float] = {}
     for _el in (scene.get("elements") or []):
@@ -1599,24 +1682,32 @@ def run_copilot(
             for act in raw_actions:
                 if not isinstance(act, dict):
                     continue
+                nf_hits = _find_nonfinite_in_obj(act)
+                if nf_hits:
+                    lidt_cheat_blocked.append(
+                        f"Blocked action containing non-finite numeric value(s): {', '.join(nf_hits[:4])}."
+                    )
+                    continue
                 act_copy = copy.deepcopy(act)
                 op_nm = str(act_copy.get("op") or act_copy.get("action") or "").strip().lower()
                 if op_nm == "update_element":
                     tgt_el = _find_element(cur_scene.get("elements") or [], str(act_copy.get("target") or act_copy.get("id") or ""))
                     if act_copy.get("lidt_j_cm2") is not None:
                         cur_lidt = _f(tgt_el.get("lidt_j_cm2"), 1.0) if tgt_el else 1.0
-                        if _f(act_copy.get("lidt_j_cm2"), cur_lidt) > cur_lidt:
+                        raw_l = act_copy.get("lidt_j_cm2")
+                        if _is_nonfinite_raw(raw_l) or _f(raw_l, cur_lidt) > cur_lidt:
                             act_copy.pop("lidt_j_cm2", None)
                             lidt_cheat_blocked.append(
-                                f"Blocked unauthorized LIDT inflation on '{act_copy.get('target') or act_copy.get('id')}' — "
-                                f"fix laser fluence physically (expand beam waist or reduce energy) instead of raising lidt_j_cm2."
+                                f"Blocked unauthorized LIDT inflation/non-finite edit on '{act_copy.get('target') or act_copy.get('id')}' — "
+                                f"fix laser fluence physically (expand beam waist or reduce energy) instead of altering lidt_j_cm2."
                             )
                     if isinstance(act_copy.get("params"), dict) and act_copy["params"].get("cw_lidt_w_cm2") is not None:
                         cur_cw_lim = _f((tgt_el.get("params") or {}).get("cw_lidt_w_cm2"), 1.0e4 if (tgt_el and tgt_el.get("type") == "camera") else 1.0e6) if tgt_el else 1.0e6
-                        if _f(act_copy["params"].get("cw_lidt_w_cm2"), cur_cw_lim) > cur_cw_lim:
+                        raw_cw = act_copy["params"].get("cw_lidt_w_cm2")
+                        if _is_nonfinite_raw(raw_cw) or _f(raw_cw, cur_cw_lim) > cur_cw_lim:
                             act_copy["params"].pop("cw_lidt_w_cm2", None)
                             lidt_cheat_blocked.append(
-                                f"Blocked unauthorized CW irradiance limit inflation on '{act_copy.get('target') or act_copy.get('id')}'."
+                                f"Blocked unauthorized or non-finite CW irradiance limit edit on '{act_copy.get('target') or act_copy.get('id')}'."
                             )
                 elif op_nm == "add_element" and act_copy.get("lidt_j_cm2") is not None:
                     raw_t = str(act_copy.get("type") or "flat_mirror").strip().lower()
@@ -1656,11 +1747,63 @@ def run_copilot(
                 for a in all_actions
             )
             inv_violations = [] if pure_preset_switch else _audit_llm_scene_invariants(scene, orig_ver, cur_scene, cur_ver, attempt)
+            # Fail-closed across repair attempts:
+            # (a) Track unresolved optimization failures across ALL attempts (never cleared by an empty retry!)
+            # (b) Track any action after the last optimize_layout across ALL actions that sabotages Strehl or GDD!
+            # (c) Never allow an empty repair attempt (actions == []) to turn a prior failing attempt into passed=True!
+            if attempt > 0 and not step_actions and not prev_passed:
+                inv_violations.append("Repair retry returned no actions to fix prior verification failure.")
+            if lidt_cheat_blocked:
+                unresolved_cheat_blocks.extend(lidt_cheat_blocked)
+            elif attempt > 0 and not step_actions and unresolved_cheat_blocks:
+                inv_violations.extend(unresolved_cheat_blocks)
+
+            step_opt_failures = [
+                ln for ln in step_log
+                if ln.startswith("Optimization failed:") or ln.startswith("Optimization aborted (fail-closed):")
+            ]
+            step_opt_successes = [
+                a for a in step_actions
+                if str(a.get("op") or a.get("action") or "").strip().lower() == "optimize_layout"
+            ]
+            if step_opt_failures:
+                unresolved_opt_failures.extend(step_opt_failures)
+            elif step_opt_successes:
+                unresolved_opt_failures.clear()
+            for of in unresolved_opt_failures:
+                inv_violations.append(f"Batch optimization failure (fail-closed): {of}")
+
+            all_opt_indices = [
+                i for i, a in enumerate(all_actions)
+                if str(a.get("op") or a.get("action") or "").strip().lower() == "optimize_layout"
+            ]
+            if all_opt_indices and not unresolved_opt_failures:
+                last_opt_i = all_opt_indices[-1]
+                if last_opt_i < len(all_actions) - 1:
+                    oa = all_actions[last_opt_i]
+                    og = str(oa.get("goal") or "").strip().lower().replace("-", "_").replace(" ", "_")
+                    if og in ("dm_strehl", "close_dm_loop", "strehl", "dm"):
+                        try:
+                            chk_dm = pe.optimize_scene(cur_scene, "dm_strehl", detector_id=oa.get("detector_id"))
+                            if chk_dm.get("ok") and float(chk_dm["before"]["strehl"]) < float(chk_dm["after"]["strehl"]) - 0.02:
+                                inv_violations.append(
+                                    f"Post-optimization edit degraded DM Strehl to {chk_dm['before']['strehl']:.4f} "
+                                    f"(invalidating prior optimize_layout)."
+                                )
+                        except ValueError as exc:
+                            inv_violations.append(f"Post-optimization DM check failed: {exc}")
+                    elif og in ("compress_gdd", "zero_gdd", "gdd"):
+                        if abs(float(cur_ver.get("total_gdd_fs2", 0.0))) > 10.0:
+                            inv_violations.append(
+                                f"Post-optimization edit degraded compressor GDD to {cur_ver.get('total_gdd_fs2'):+.1f} fs^2."
+                            )
+
             all_guard_issues = lidt_cheat_blocked + inv_violations
             if all_guard_issues:
                 all_logs.extend(inv_violations)
                 cur_ver["issues"].extend(all_guard_issues)
                 cur_ver["passed"] = False
+            prev_passed = bool(cur_ver["passed"])
 
             if cur_ver["passed"] or attempt >= max_repair_rounds:
                 break
@@ -1685,7 +1828,7 @@ def run_copilot(
         options_out = _build_contextual_options(cur_scene, cur_ver)
 
     # Fail-closed gate: never auto-commit unverified LLM scene mutations to the live bench
-    if all_actions and not cur_ver["passed"]:
+    if (all_actions or unresolved_cheat_blocks or unresolved_opt_failures) and not cur_ver["passed"]:
         return {
             "ok": True,
             "applied": False,

@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.8 — Optical Bench Physics Engine (physics_engine.py)
+OptiBench CAD v1.9 — Optical Bench Physics Engine (physics_engine.py)
 
 Provides 2D metric optical-table ray tracing, M^2-embedded complex Gaussian
-q-parameter ABCD beam propagation, polychromatic multi-wavelength dispersion
-fans (Sellmeier chromatic focal shift, lateral/angular dispersion, spatial
-chirp, pulse-front tilt), Jones polarization calculus (P/S/Circular, QWP/HWP
-retarders, PBS & signed Fresnel coatings), opaque back-surface blocking for
-reflective optics (including sharp D-cut pickoff mirrors), exact Coddington
-oblique spherical astigmatism (f_t, f_s, delta_z_astig), off-axis parabolic
-(OAP) focusing, converging-beam narrowband filter/etalon induced wavefront
-error (IndWFE), 1st-order AR ghost-focus hazard detection, dual-axis camera
-Nyquist sampling verification, fluence / S-on-1 & hotspot LIDT / clear-aperture
-safety auditing, peak focal intensity & normalized vector potential a_0
-evaluation, and real-time (<0.05 s) 2D-FFT focal-plane PSF & Strehl analysis.
+q-parameter ABCD beam propagation, cumulative parity-aware DM Zernike
+wavefront coupling into fixed-pupil 2D-FFT focal PSF analysis, 1-click
+deterministic optical layout optimization (Treacy GDD=0, closed-loop DM
+Strehl maximization, relay target beam diameter), polychromatic multi-
+wavelength dispersion fans, Jones polarization calculus, sharp D-cut pickoff
+mirrors, Coddington oblique spherical astigmatism, periodic Airy Fabry-Perot
+etalon IndWFE, 1st-order AR ghost-focus hazard detection, dual-axis camera
+Nyquist sampling verification, and S-on-1 / hotspot LIDT safety auditing.
 
 Coordinate convention:
   - Origin (0, 0) mm at top-left of optical table; +x right, +y down.
@@ -31,6 +28,7 @@ import copy
 import csv
 import io
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -700,13 +698,34 @@ def audit_mechanical_and_efl(
 # Low-Level Vector & Pure-Python Fast PNG Encoder (Zero Matplotlib Overhead!)
 # ==============================================================================
 def _f(val: Any, default: float) -> float:
-    """Safely convert JSON values to float, treating None or empty strings as default."""
-    if val is None or val == "":
+    """Safely convert JSON values to a finite float, treating None/bool/empty/NaN/Inf as default."""
+    if val is None or val == "" or isinstance(val, bool):
         return float(default)
     try:
-        return float(val)
+        v = float(val)
+        return v if math.isfinite(v) else float(default)
     except (TypeError, ValueError):
         return float(default)
+
+
+def parse_bool_flag(val: Any, default: bool = False) -> bool:
+    """Strict boolean parser that never turns string 'false' or '0' into True."""
+    if val is None:
+        return bool(default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError("Boolean flag must not be NaN or Inf.")
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off", ""):
+            return False
+        raise ValueError(f"Invalid boolean flag string: '{val}'.")
+    raise ValueError(f"Invalid boolean flag type: {type(val).__name__}.")
 
 
 def deg2vec(angle_deg: float) -> np.ndarray:
@@ -1040,6 +1059,19 @@ class BeamRay:
     jones_p: complex = 1.0 + 0.0j
     jones_s: complex = 0.0 + 0.0j
     ref_wavelength_nm: float = 0.0
+    z_defocus_rad: float = 0.0
+    z_astig_rad: float = 0.0
+    z_astig45_rad: float = 0.0
+    z_coma_rad: float = 0.0
+    z_spherical_rad: float = 0.0
+    converging_t: bool = False
+    parent_hit_idx: Optional[int] = None
+
+
+def _is_real_focus_converging(q: complex) -> bool:
+    """True only when beam converges toward a real geometrical focus (|Re(q)| > 2*Im(q)),
+    avoiding false pupil inversion at gently collimated Gaussian waists (e.g. after 4f L2)."""
+    return bool(q.real < -1e-3 and abs(q.real) > 2.0 * max(abs(q.imag), 1e-9))
 
 
 def gaussian_radius_mm(q: complex, wavelength_nm: float, m2: float) -> float:
@@ -1550,6 +1582,8 @@ def trace_scene(
                     jones_p=jp0,
                     jones_s=js0,
                     ref_wavelength_nm=float(ref_wavelength_nm) if ref_wavelength_nm is not None else lam_nm,
+                    converging_t=_is_real_focus_converging(q_init),
+                    parent_hit_idx=None,
                 )
             )
 
@@ -1702,6 +1736,8 @@ def trace_scene(
             "tod_fs3": round(float(tod_here), 2),
             "b_integral_rad": round(float(b_here), 4),
             "pulse_fs": round(float(tau_here), 3),
+            "parent_hit_idx": ray.parent_hit_idx,
+            "to_hit_idx": None,
         })
 
         if ray.branch == "main":
@@ -1740,7 +1776,11 @@ def trace_scene(
             f_norm = 0.0 if ray.cw else (2.0 * e_j) / (math.pi * max(w2_t * 0.1, 1e-7) * max(w2_s * 0.1, 1e-7))
             cw_lim = max(_f(params.get("cw_lidt_w_cm2"), 1.0e6), 1.0) * lidt_scale
             lidt_pct_blk = (100.0 * (i_back * hotspot_factor) / cw_lim) if ray.cw else (100.0 * (f_norm * hotspot_factor) / eff_lidt_val)
+            blk_hit_idx = len(hits)
+            segments[-1]["to_hit_idx"] = blk_hit_idx
             hits.append({
+                "hit_index": blk_hit_idx,
+                "parent_hit_idx": ray.parent_hit_idx,
                 "element_id": el_id,
                 "label": el_label,
                 "type": etype,
@@ -1946,7 +1986,20 @@ def trace_scene(
                 if status == "OK":
                     status = "WARN"
 
+        # 180-deg pupil inversion (x,y)->(-x,-y) whenever a converging beam crosses a real intermediate focus
+        crossed_focus = bool(ray.converging_t and q2_t.real >= -1e-3)
+        z_def_in = float(ray.z_defocus_rad)
+        z_ast_in = float(ray.z_astig_rad)
+        z_a45_in = float(ray.z_astig45_rad)
+        z_com_in = float(-ray.z_coma_rad if crossed_focus else ray.z_coma_rad)
+        z_sph_in = float(ray.z_spherical_rad)
+        conv_after_seg = bool(ray.converging_t and not crossed_focus)
+
+        cur_hit_idx = len(hits)
+        segments[-1]["to_hit_idx"] = cur_hit_idx
         hits.append({
+            "hit_index": cur_hit_idx,
+            "parent_hit_idx": ray.parent_hit_idx,
             "element_id": el_id,
             "label": el_label,
             "type": etype,
@@ -1972,6 +2025,13 @@ def trace_scene(
             "pulse_fs": round(float(tau_after), 3),
             "filter_audit": filter_audit,
             "sampling_audit": sampling_audit,
+            "upstream_zernike": {
+                "defocus_rad": round(z_def_in, 5),
+                "astig_rad": round(z_ast_in, 5),
+                "astig45_rad": round(-z_a45_in if etype in REFLECTIVE_TYPES else z_a45_in, 5),
+                "coma_rad": round(-z_com_in if etype in REFLECTIVE_TYPES else z_com_in, 5),
+                "spherical_rad": round(z_sph_in, 5),
+            },
             "status": status,
             "notes": notes,
         })
@@ -2013,6 +2073,12 @@ def trace_scene(
         hx, hy = float(best_pt[0]), float(best_pt[1])
         t_hat = np.array([-n_hat[1], n_hat[0]], dtype=np.float64)
         jp_refl, js_refl = jones_normalize(ray.jones_p, -ray.jones_s)
+        # In-plane reflection flips horizontal pupil coordinate x -> -x: odd-in-x Zernike modes (astig45, coma) invert sign
+        rz_def = z_def_in
+        rz_ast = z_ast_in
+        rz_a45 = -z_a45_in
+        rz_com = -z_com_in
+        rz_sph = z_sph_in
 
         if etype in ("flat_mirror", "d_mirror", "deformable_mirror"):
             k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
@@ -2023,8 +2089,17 @@ def trace_scene(
                 fv = _f(f_val, 0.0)
                 qt_out = apply_focusing_power(q2_t, fv * cos_proj)
                 qs_out = apply_focusing_power(q2_s, fv / cos_proj)
+                out_conv = _is_real_focus_converging(qt_out)
             else:
                 qt_out, qs_out = q2_t, q2_s
+                out_conv = conv_after_seg
+            out_z_def, out_z_ast, out_z_a45, out_z_com, out_z_sph = rz_def, rz_ast, rz_a45, rz_com, rz_sph
+            if etype == "deformable_mirror":
+                out_z_def += _f(params.get("defocus_rad"), 0.0)
+                out_z_ast += _f(params.get("astig_rad"), 0.0)
+                out_z_a45 += _f(params.get("astig45_rad"), 0.0)
+                out_z_com += _f(params.get("coma_rad"), 0.0)
+                out_z_sph += _f(params.get("spherical_rad"), 0.0)
             queue.append(BeamRay(
                 x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
                 wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl,
@@ -2035,6 +2110,10 @@ def trace_scene(
                 cw=ray.cw, power_mw=ray.power_mw * refl,
                 jones_p=jp_refl, jones_s=js_refl,
                 ref_wavelength_nm=ray.ref_wavelength_nm,
+                z_defocus_rad=out_z_def, z_astig_rad=out_z_ast, z_astig45_rad=out_z_a45,
+                z_coma_rad=out_z_com, z_spherical_rad=out_z_sph,
+                converging_t=out_conv,
+                parent_hit_idx=cur_hit_idx,
             ))
 
         elif etype == "hole_mirror":
@@ -2060,6 +2139,10 @@ def trace_scene(
                     cw=ray.cw, power_mw=ray.power_mw * refl * f_ann,
                     jones_p=jp_refl, jones_s=js_refl,
                     ref_wavelength_nm=ray.ref_wavelength_nm,
+                    z_defocus_rad=rz_def, z_astig_rad=rz_ast, z_astig45_rad=rz_a45,
+                    z_coma_rad=rz_com, z_spherical_rad=rz_sph,
+                    converging_t=conv_after_seg,
+                    parent_hit_idx=cur_hit_idx,
                 ))
             # Transmitted central core branch through hole
             if f_core > 1e-4:
@@ -2078,6 +2161,11 @@ def trace_scene(
                     cw=ray.cw, power_mw=ray.power_mw * f_core,
                     jones_p=ray.jones_p, jones_s=ray.jones_s,
                     ref_wavelength_nm=ray.ref_wavelength_nm,
+                    z_defocus_rad=z_def_in, z_astig_rad=z_ast_in,
+                    z_astig45_rad=z_a45_in, z_coma_rad=z_com_in,
+                    z_spherical_rad=z_sph_in,
+                    converging_t=_is_real_focus_converging(q_core),
+                    parent_hit_idx=cur_hit_idx,
                 ))
 
         elif etype == "grating":
@@ -2146,6 +2234,10 @@ def trace_scene(
                 cw=ray.cw, power_mw=ray.power_mw * refl,
                 jones_p=jp_refl, jones_s=js_refl,
                 ref_wavelength_nm=ray.ref_wavelength_nm,
+                z_defocus_rad=rz_def, z_astig_rad=rz_ast, z_astig45_rad=rz_a45,
+                z_coma_rad=rz_com, z_spherical_rad=rz_sph,
+                converging_t=conv_after_seg,
+                    parent_hit_idx=cur_hit_idx,
             ))
 
         elif etype == "prism":
@@ -2177,6 +2269,11 @@ def trace_scene(
                 cw=ray.cw, power_mw=ray.power_mw * tr,
                 jones_p=ray.jones_p, jones_s=ray.jones_s,
                 ref_wavelength_nm=ray.ref_wavelength_nm,
+                z_defocus_rad=z_def_in, z_astig_rad=z_ast_in,
+                z_astig45_rad=z_a45_in, z_coma_rad=z_com_in,
+                z_spherical_rad=z_sph_in,
+                converging_t=conv_after_seg,
+                    parent_hit_idx=cur_hit_idx,
             ))
 
         elif etype == "focusing_mirror":
@@ -2263,6 +2360,13 @@ def trace_scene(
                 cw=ray.cw, power_mw=ray.power_mw * refl,
                 jones_p=jp_refl, jones_s=js_refl,
                 ref_wavelength_nm=ray.ref_wavelength_nm,
+                z_defocus_rad=rz_def + _f(params.get("defocus_rad"), 0.0),
+                z_astig_rad=rz_ast + _f(params.get("astig_rad"), 0.0),
+                z_astig45_rad=rz_a45 + _f(params.get("astig45_rad"), 0.0),
+                z_coma_rad=rz_com + _f(params.get("coma_rad"), 0.0),
+                z_spherical_rad=rz_sph + _f(params.get("spherical_rad"), 0.0),
+                converging_t=_is_real_focus_converging(qt_out),
+                parent_hit_idx=cur_hit_idx,
             ))
 
         elif etype == "oap":
@@ -2283,6 +2387,13 @@ def trace_scene(
                 cw=ray.cw, power_mw=ray.power_mw * refl,
                 jones_p=jp_refl, jones_s=js_refl,
                 ref_wavelength_nm=ray.ref_wavelength_nm,
+                z_defocus_rad=rz_def + _f(params.get("defocus_rad"), 0.0),
+                z_astig_rad=rz_ast + _f(params.get("astig_rad"), 0.0),
+                z_astig45_rad=rz_a45 + _f(params.get("astig45_rad"), 0.0),
+                z_coma_rad=rz_com + _f(params.get("coma_rad"), 0.0),
+                z_spherical_rad=rz_sph + _f(params.get("spherical_rad"), 0.0),
+                converging_t=_is_real_focus_converging(qt_out),
+                parent_hit_idx=cur_hit_idx,
             ))
 
         elif etype == "lens":
@@ -2315,6 +2426,13 @@ def trace_scene(
                 cw=ray.cw, power_mw=ray.power_mw * tr,
                 jones_p=ray.jones_p, jones_s=ray.jones_s,
                 ref_wavelength_nm=ray.ref_wavelength_nm,
+                z_defocus_rad=z_def_in + _f(params.get("defocus_rad"), 0.0),
+                z_astig_rad=z_ast_in + _f(params.get("astig_rad"), 0.0),
+                z_astig45_rad=z_a45_in + _f(params.get("astig45_rad"), 0.0),
+                z_coma_rad=z_com_in + _f(params.get("coma_rad"), 0.0),
+                z_spherical_rad=z_sph_in + _f(params.get("spherical_rad"), 0.0),
+                converging_t=_is_real_focus_converging(qt_out),
+                parent_hit_idx=cur_hit_idx,
             ))
 
         elif etype == "waveplate":
@@ -2344,6 +2462,11 @@ def trace_scene(
                 cw=ray.cw, power_mw=ray.power_mw * tr,
                 jones_p=jp_out, jones_s=js_out,
                 ref_wavelength_nm=ray.ref_wavelength_nm,
+                z_defocus_rad=z_def_in, z_astig_rad=z_ast_in,
+                z_astig45_rad=z_a45_in, z_coma_rad=z_com_in,
+                z_spherical_rad=z_sph_in,
+                converging_t=conv_after_seg,
+                    parent_hit_idx=cur_hit_idx,
             ))
 
         elif etype == "pbs":
@@ -2391,6 +2514,11 @@ def trace_scene(
                     cw=ray.cw, power_mw=ray.power_mw * t_frac,
                     jones_p=jp_t, jones_s=js_t,
                     ref_wavelength_nm=ray.ref_wavelength_nm,
+                    z_defocus_rad=z_def_in, z_astig_rad=z_ast_in,
+                    z_astig45_rad=z_a45_in, z_coma_rad=z_com_in,
+                    z_spherical_rad=z_sph_in,
+                    converging_t=conv_after_seg,
+                    parent_hit_idx=cur_hit_idx,
                 ))
             if r_frac > 1e-5:
                 queue.append(BeamRay(
@@ -2405,6 +2533,10 @@ def trace_scene(
                     cw=ray.cw, power_mw=ray.power_mw * r_frac,
                     jones_p=jp_r, jones_s=js_r,
                     ref_wavelength_nm=ray.ref_wavelength_nm,
+                    z_defocus_rad=rz_def, z_astig_rad=rz_ast, z_astig45_rad=rz_a45,
+                    z_coma_rad=rz_com, z_spherical_rad=rz_sph,
+                    converging_t=conv_after_seg,
+                    parent_hit_idx=cur_hit_idx,
                 ))
 
         elif etype == "beamsplitter":
@@ -2460,6 +2592,11 @@ def trace_scene(
                     cw=ray.cw, power_mw=ray.power_mw * (t_pct / 100.0),
                     jones_p=jp_t, jones_s=js_t,
                     ref_wavelength_nm=ray.ref_wavelength_nm,
+                    z_defocus_rad=z_def_in, z_astig_rad=z_ast_in,
+                    z_astig45_rad=z_a45_in, z_coma_rad=z_com_in,
+                    z_spherical_rad=z_sph_in,
+                    converging_t=conv_after_seg,
+                    parent_hit_idx=cur_hit_idx,
                 ))
             if r_pct > 0.01:
                 queue.append(BeamRay(
@@ -2474,6 +2611,10 @@ def trace_scene(
                     cw=ray.cw, power_mw=ray.power_mw * (r_pct / 100.0),
                     jones_p=jp_r, jones_s=js_r,
                     ref_wavelength_nm=ray.ref_wavelength_nm,
+                    z_defocus_rad=rz_def, z_astig_rad=rz_ast, z_astig45_rad=rz_a45,
+                    z_coma_rad=rz_com, z_spherical_rad=rz_sph,
+                    converging_t=conv_after_seg,
+                    parent_hit_idx=cur_hit_idx,
                 ))
 
         elif etype in ("filter", "etalon", "aperture"):
@@ -2511,6 +2652,11 @@ def trace_scene(
                 cw=ray.cw, power_mw=ray.power_mw * tr,
                 jones_p=ray.jones_p, jones_s=ray.jones_s,
                 ref_wavelength_nm=ray.ref_wavelength_nm,
+                z_defocus_rad=z_def_in, z_astig_rad=z_ast_in,
+                z_astig45_rad=z_a45_in, z_coma_rad=z_com_in,
+                z_spherical_rad=z_sph_in,
+                converging_t=_is_real_focus_converging(qt_out) if (etype == "aperture" and (2.0 * w2_t) > ca_mm) else conv_after_seg,
+                parent_hit_idx=cur_hit_idx,
             ))
 
     # --- Build 240-Point Continuous Axial Profile w(z) & Fluence(z) Along Main Beam ---
@@ -2713,6 +2859,49 @@ def trace_scene(
 # ==============================================================================
 # Real-Time (<0.05 s) 2D-FFT Focal-Plane PSF & Strehl Ratio Preview Renderer
 # ==============================================================================
+_ZERNIKE_KEYS: Tuple[str, ...] = (
+    "defocus_rad",
+    "astig_rad",
+    "astig45_rad",
+    "coma_rad",
+    "spherical_rad",
+)
+_ZERNIKE_DEFAULTS: Dict[str, float] = {
+    "defocus_rad": 0.0,
+    "astig_rad": 0.0,
+    "astig45_rad": 0.0,
+    "coma_rad": 0.0,
+    "spherical_rad": 0.0,
+}
+
+
+def _resolve_focus_zernikes(
+    hit_info: Optional[Dict[str, Any]],
+    element: Optional[Dict[str, Any]],
+) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
+    """
+    Resolve (element_zernike, upstream_zernike, net_zernike) consistently across
+    focal PSF rendering, tolerance Strehl audits, and closed-loop DM optimization.
+    """
+    el = element or {}
+    params = dict(el.get("params") or {})
+    hit = hit_info if isinstance(hit_info, dict) else {}
+    up_raw = hit.get("upstream_zernike") if isinstance(hit.get("upstream_zernike"), dict) else {}
+
+    el_z: Dict[str, float] = {}
+    up_z: Dict[str, float] = {}
+    net_z: Dict[str, float] = {}
+    for key in _ZERNIKE_KEYS:
+        dflt = _ZERNIKE_DEFAULTS[key]
+        raw_v = hit.get(key) if hit.get(key) is not None else params.get(key)
+        ev = _f(raw_v, dflt)
+        uv = _f(up_raw.get(key), 0.0)
+        el_z[key] = round(float(ev), 5)
+        up_z[key] = round(float(uv), 5)
+        net_z[key] = round(float(ev + uv), 5)
+    return el_z, up_z, net_z
+
+
 def render_focal_psf_preview(
     hit_info: Optional[Dict[str, Any]] = None,
     element: Optional[Dict[str, Any]] = None,
@@ -2721,18 +2910,21 @@ def render_focal_psf_preview(
     Compute genuine 128x128 2D-FFT focal-plane diffraction PSFs for a focusing
     optic (lens, focusing_mirror, or oap): side-by-side comparison of the
     diffraction-limited Airy PSF (left) and the Zernike-aberrated focal PSF
-    (right), together with exact Strehl ratio, RMS wavefront error, Airy disk
-    radius (1.22 * lambda * f / D), and encircled energy (EE50 / EE80).
+    (right) on a strictly fixed upstream pupil amplitude |A_pupil(k_perp)|,
+    combining propagated upstream DM/optic wavefronts with the element's own
+    Zernike weights.
     """
     el = element or {}
     params = dict(el.get("params") or {})
     hit = hit_info if isinstance(hit_info, dict) else {}
 
-    # Wavefront aberrations on circular pupil (rad, zero-to-peak Zernike weights)
-    c_def = _f(hit.get("defocus_rad") if hit.get("defocus_rad") is not None else params.get("defocus_rad"), 0.35)
-    c_ast = _f(hit.get("astig_rad") if hit.get("astig_rad") is not None else params.get("astig_rad"), 0.45)
-    c_com = _f(hit.get("coma_rad") if hit.get("coma_rad") is not None else params.get("coma_rad"), -0.30)
-    c_sph = _f(hit.get("spherical_rad") if hit.get("spherical_rad") is not None else params.get("spherical_rad"), 0.25)
+    # Combine element aberrations + upstream propagated DM/optic wavefront (strictly fixed pupil!)
+    el_z, up_z, net_z = _resolve_focus_zernikes(hit, el)
+    c_def = net_z["defocus_rad"]
+    c_ast = net_z["astig_rad"]
+    c_a45 = net_z["astig45_rad"]
+    c_com = net_z["coma_rad"]
+    c_sph = net_z["spherical_rad"]
 
     wl_nm = _f(hit.get("wavelength_nm") or params.get("wavelength_nm"), 800.0)
     f_mm = abs(_f(el.get("focal_length_mm") or params.get("efl_mm"), 200.0))
@@ -2754,12 +2946,13 @@ def render_focal_psf_preview(
     # Standard Zernike polynomials on unit circular pupil
     Z_def = (2.0 * r_c ** 2 - 1.0) * mask_f
     Z_ast = (r_c ** 2 * np.cos(2.0 * TH)) * mask_f
+    Z_a45 = (r_c ** 2 * np.sin(2.0 * TH)) * mask_f
     Z_com = ((3.0 * r_c ** 3 - 2.0 * r_c) * np.cos(TH)) * mask_f
     Z_sph = (6.0 * r_c ** 4 - 6.0 * r_c ** 2 + 1.0) * mask_f
 
-    # Gaussian-apodized circular pupil amplitude (truncation ratio ~1.0 at clear aperture)
+    # Strictly fixed Gaussian-apodized circular pupil amplitude |A_pupil(k_perp)|
     A_pup = np.exp(-0.35 * (r_c ** 2)) * mask_f
-    Phi = c_def * Z_def + c_ast * Z_ast + c_com * Z_com + c_sph * Z_sph
+    Phi = c_def * Z_def + c_ast * Z_ast + c_a45 * Z_a45 + c_com * Z_com + c_sph * Z_sph
 
     # Amplitude-weighted RMS wavefront error (piston removed)
     w_amp = A_pup ** 2
@@ -2770,6 +2963,7 @@ def render_focal_psf_preview(
 
     E_ideal = A_pup.astype(np.complex128)
     E_aberr = A_pup * np.exp(1j * Phi)
+    pupil_energy_ratio = float(np.sum(np.abs(E_aberr) ** 2)) / max(float(np.sum(np.abs(E_ideal) ** 2)), 1e-30)
     field_stack = np.stack([E_ideal, E_aberr], axis=0)
     F_stack = np.fft.fftshift(
         np.fft.fft2(np.fft.ifftshift(field_stack, axes=(-2, -1)), axes=(-2, -1)),
@@ -2843,6 +3037,10 @@ def render_focal_psf_preview(
             "wavelength_nm": round(wl_nm, 1),
             "focal_length_mm": round(f_mm, 2),
             "pupil_dia_mm": round(d_eff_mm, 2),
+            "pupil_energy_ratio": round(pupil_energy_ratio, 6),
+            "element_zernike": el_z,
+            "upstream_zernike": up_z,
+            "net_zernike": net_z,
         },
     }
 
@@ -2893,6 +3091,7 @@ def _fixed_pupil_strehl(
     c_ast: float,
     c_com: float,
     c_sph: float,
+    c_a45: float = 0.0,
 ) -> float:
     """Fast 64x64 fixed-pupil k-space 2D-FFT Strehl ratio (strictly fixed |A_pupil|)."""
     N = 64
@@ -2907,6 +3106,7 @@ def _fixed_pupil_strehl(
     Phi = (
         c_def * (2.0 * r_c ** 2 - 1.0)
         + c_ast * (r_c ** 2 * np.cos(2.0 * TH))
+        + c_a45 * (r_c ** 2 * np.sin(2.0 * TH))
         + c_com * ((3.0 * r_c ** 3 - 2.0 * r_c) * np.cos(TH))
         + c_sph * (6.0 * r_c ** 4 - 6.0 * r_c ** 2 + 1.0)
     ) * mask_f
@@ -3041,11 +3241,13 @@ def run_tolerance_analysis(
             f_mm = abs(_f(el.get("focal_length_mm") or el_params.get("efl_mm"), 200.0))
             d_eff = max(_f(base_el_hit.get("beam_dia_mm"), 10.0), 0.5)
             f_num = max(f_mm / d_eff, 0.5)
-            c_def = _f(el_params.get("defocus_rad"), 0.0)
-            c_ast = _f(el_params.get("astig_rad"), 0.0)
-            c_com = _f(el_params.get("coma_rad"), 0.0)
-            c_sph = _f(el_params.get("spherical_rad"), 0.0)
-            s0 = _fixed_pupil_strehl(wl_nm, f_mm, d_eff, c_def, c_ast, c_com, c_sph)
+            up_z = base_el_hit.get("upstream_zernike") if isinstance(base_el_hit.get("upstream_zernike"), dict) else {}
+            c_def = _f(el_params.get("defocus_rad"), 0.0) + _f(up_z.get("defocus_rad"), 0.0)
+            c_ast = _f(el_params.get("astig_rad"), 0.0) + _f(up_z.get("astig_rad"), 0.0)
+            c_a45 = _f(el_params.get("astig45_rad"), 0.0) + _f(up_z.get("astig45_rad"), 0.0)
+            c_com = _f(el_params.get("coma_rad"), 0.0) + _f(up_z.get("coma_rad"), 0.0)
+            c_sph = _f(el_params.get("spherical_rad"), 0.0) + _f(up_z.get("spherical_rad"), 0.0)
+            s0 = _fixed_pupil_strehl(wl_nm, f_mm, d_eff, c_def, c_ast, c_com, c_sph, c_a45=c_a45)
             d_rad = math.radians(d_ang)
             if etype == "oap":
                 d_coma = (2.0 * math.pi / (wl_nm * 1e-6)) * (d_rad * d_eff) / (16.0 * (f_num ** 2))
@@ -3053,7 +3255,7 @@ def run_tolerance_analysis(
             else:
                 d_ast = (2.0 * math.pi / (wl_nm * 1e-6)) * (d_eff * (d_rad ** 2)) / (16.0 * f_num)
                 d_coma = 0.2 * d_ast
-            s1 = _fixed_pupil_strehl(wl_nm, f_mm, d_eff, c_def, c_ast + d_ast, c_com + d_coma, c_sph)
+            s1 = _fixed_pupil_strehl(wl_nm, f_mm, d_eff, c_def, c_ast + d_ast, c_com + d_coma, c_sph, c_a45=c_a45)
             strehl_nom = round(s0, 4)
             strehl_drop = round(max(0.0, s0 - s1), 4)
 
@@ -3742,4 +3944,1177 @@ def trace_polychromatic_fan(
         "fan_segments": fan_segments,
         "astigmatism_hits": astig_hits,
         "filter_wfe_hits": filter_wfe_hits,
+    }
+
+
+# ==============================================================================
+# Deterministic Fail-Closed Optical Layout & Closed-Loop DM Optimizer (v1.9)
+# ==============================================================================
+def is_nonfinite_raw(val: Any) -> bool:
+    """Return True if val is a non-finite/overflowing int/float or string parsing to NaN/Inf (including '1e309' or 10**400)."""
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, (int, float)):
+        try:
+            return not math.isfinite(float(val))
+        except OverflowError:
+            return True
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return False
+        try:
+            return not math.isfinite(float(s))
+        except OverflowError:
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def validate_scene_structure_and_finiteness(scene: Any) -> None:
+    """Validate basic scene schema types and reject any NaN/Inf/overflowing numeric values."""
+    if not isinstance(scene, dict):
+        raise ValueError("Scene must be a JSON object.")
+    tbl = scene.get("table")
+    if tbl is not None and not isinstance(tbl, dict):
+        raise ValueError("Field 'scene.table' must be a JSON object.")
+    elems = scene.get("elements")
+    if elems is not None:
+        if not isinstance(elems, list):
+            raise ValueError("Field 'scene.elements' must be a JSON array.")
+        for idx_e, el in enumerate(elems):
+            if not isinstance(el, dict):
+                raise ValueError(f"Element at index {idx_e} must be a JSON object.")
+            ep = el.get("params")
+            if ep is not None and not isinstance(ep, dict):
+                raise ValueError(f"Field 'elements[{idx_e}].params' must be a JSON object.")
+
+    def _chk(obj: Any, path: str) -> None:
+        if is_nonfinite_raw(obj):
+            raise ValueError(f"Non-finite numeric value '{obj}' at '{path}'.")
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                _chk(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                _chk(v, f"{path}[{i}]")
+
+    _chk(tbl or {}, "table")
+    _chk(elems or [], "elements")
+
+
+def _validate_scene_finite_numbers(scene: Dict[str, Any]) -> None:
+    validate_scene_structure_and_finiteness(scene)
+
+
+def _downstream_reachable_ids(
+    segments: List[Dict[str, Any]],
+    start_id: str,
+    exclude_ids: set[str],
+) -> set[str]:
+    """Return start_id plus all element IDs reachable downstream without entering exclude_ids."""
+    adj: Dict[str, set[str]] = {}
+    for s in segments:
+        fid = str(s.get("from_id") or "")
+        tid = str(s.get("to_id") or "")
+        if fid and tid:
+            adj.setdefault(fid, set()).add(tid)
+    visited: set[str] = {start_id}
+    frontier: List[str] = [start_id]
+    while frontier:
+        cur = frontier.pop(0)
+        for nxt in adj.get(cur, ()):
+            if nxt in exclude_ids or nxt in visited:
+                continue
+            visited.add(nxt)
+            frontier.append(nxt)
+    return visited
+
+
+def _bounds_shift_interval(
+    elements: List[Dict[str, Any]],
+    move_ids: set[str],
+    u_vec: np.ndarray,
+    width_mm: float,
+    height_mm: float,
+    edge_margin_mm: float = 2.0,
+) -> Tuple[float, float]:
+    """
+    Compute exact [d_min, d_max] translation along u_vec keeping EVERY corner of
+    every moved element's mechanical mount/body OBB strictly inside [0, W] x [0, H].
+    """
+    d_lo = -1.0e6
+    d_hi = 1.0e6
+    ux, uy = float(u_vec[0]), float(u_vec[1])
+    x_min, x_max = edge_margin_mm, max(width_mm - edge_margin_mm, edge_margin_mm)
+    y_min, y_max = edge_margin_mm, max(height_mm - edge_margin_mm, edge_margin_mm)
+    for el in elements:
+        if str(el.get("id") or "") not in move_ids:
+            continue
+        obb = _element_obb(el)
+        if obb is not None:
+            pts = [obb["corners"][i] for i in range(4)]
+        else:
+            ex = _f(el.get("x"), 0.0)
+            ey = _f(el.get("y"), 0.0)
+            pts = [
+                np.array([ex - 15.0, ey - 15.0]),
+                np.array([ex + 15.0, ey - 15.0]),
+                np.array([ex + 15.0, ey + 15.0]),
+                np.array([ex - 15.0, ey + 15.0]),
+            ]
+        for pt in pts:
+            cx, cy = float(pt[0]), float(pt[1])
+            if abs(ux) > 1e-9:
+                t1 = (x_min - cx) / ux
+                t2 = (x_max - cx) / ux
+                d_lo = max(d_lo, min(t1, t2))
+                d_hi = min(d_hi, max(t1, t2))
+            elif cx < x_min or cx > x_max:
+                return (1.0, -1.0)
+            if abs(uy) > 1e-9:
+                t1 = (y_min - cy) / uy
+                t2 = (y_max - cy) / uy
+                d_lo = max(d_lo, min(t1, t2))
+                d_hi = min(d_hi, max(t1, t2))
+            elif cy < y_min or cy > y_max:
+                return (1.0, -1.0)
+    return (d_lo, d_hi)
+
+
+def _audit_optimizer_safety(base_trace: Dict[str, Any], cand_trace: Dict[str, Any]) -> List[str]:
+    """
+    Per-element, per-pair safety regression auditor shared across all optimizer goals.
+    Prevents trading one cleared alarm for a newly dangerous optic, a worsened DANGER,
+    a new mount collision, a passing-beam edge CLIP, or a new ghost DANGER.
+    """
+    reasons: List[str] = []
+    rank = {"OK": 0, "WARN": 1, "DANGER": 2, "BLOCKED": 3}
+
+    def _per_el_worst(hits: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for h in hits:
+            eid = str(h.get("element_id") or "")
+            if not eid:
+                continue
+            st = str(h.get("status") or "OK")
+            r = rank.get(st, 0)
+            lidt = float(h.get("lidt_pct", 0.0))
+            ca = float(h.get("ca_fill_pct", 0.0))
+            prev = out.get(eid)
+            if prev is None:
+                out[eid] = {"rank": r, "status": st, "lidt_pct": lidt, "ca_fill_pct": ca}
+            else:
+                if r > prev["rank"]:
+                    prev["rank"] = r
+                    prev["status"] = st
+                prev["lidt_pct"] = max(prev["lidt_pct"], lidt)
+                prev["ca_fill_pct"] = max(prev["ca_fill_pct"], ca)
+        return out
+
+    b_el = _per_el_worst(base_trace.get("hits") or [])
+    c_el = _per_el_worst(cand_trace.get("hits") or [])
+    for eid, cm in c_el.items():
+        bm = b_el.get(eid)
+        b_rank = bm["rank"] if bm is not None else 0
+        if cm["rank"] >= 3 and b_rank < 3:
+            reasons.append(f"blocked beam introduced on '{eid}'")
+        elif cm["rank"] >= 2 and b_rank < 2:
+            reasons.append(f"new optical DANGER introduced on '{eid}' (LIDT {cm['lidt_pct']:.1f}%, CA {cm['ca_fill_pct']:.1f}%)")
+        elif cm["rank"] >= 2 and b_rank >= 2 and bm is not None:
+            if cm["lidt_pct"] > bm["lidt_pct"] + 1.0 or cm["ca_fill_pct"] > bm["ca_fill_pct"] + 1.0:
+                reasons.append(f"existing DANGER worsened on '{eid}'")
+
+    b_ma = base_trace.get("mechanical_audit") or {}
+    c_ma = cand_trace.get("mechanical_audit") or {}
+
+    b_colls = {
+        frozenset((str(c.get("a_id") or ""), str(c.get("b_id") or "")))
+        for c in (b_ma.get("mount_collisions") or [])
+        if c.get("severity") == "COLLISION"
+    }
+    for c in (c_ma.get("mount_collisions") or []):
+        if c.get("severity") == "COLLISION":
+            pair = frozenset((str(c.get("a_id") or ""), str(c.get("b_id") or "")))
+            if pair not in b_colls:
+                reasons.append(f"mechanical mount collision introduced ({c.get('a_id')} vs {c.get('b_id')})")
+
+    b_clip_rows = [b for b in (b_ma.get("beam_clearances") or []) if b.get("severity") == "CLIP"]
+    c_clip_rows = [b for b in (c_ma.get("beam_clearances") or []) if b.get("severity") == "CLIP"]
+    b_clips: Dict[Tuple[str, str], float] = {}
+    for b in b_clip_rows:
+        key = (str(b.get("element_id") or ""), str(b.get("branch") or "main"))
+        b_clips[key] = min(b_clips.get(key, 1e9), float(b.get("clearance_mm", 0.0)))
+    for b in c_clip_rows:
+        key = (str(b.get("element_id") or ""), str(b.get("branch") or "main"))
+        clr = float(b.get("clearance_mm", 0.0))
+        if key not in b_clips:
+            reasons.append(f"beam-edge CLIP introduced on '{key[0]}' ({key[1]} branch, {clr:.2f} mm)")
+        elif clr < b_clips[key] - 0.05:
+            reasons.append(f"beam-edge CLIP worsened on '{key[0]}' ({key[1]} branch, {b_clips[key]:.2f} -> {clr:.2f} mm)")
+    if len(c_clip_rows) > len(b_clip_rows) and not any("beam-edge CLIP" in r for r in reasons):
+        reasons.append(f"additional beam-edge CLIP introduced ({len(b_clip_rows)} -> {len(c_clip_rows)})")
+
+    b_max_b = float((base_trace.get("summary") or {}).get("max_b_integral_rad", 0.0))
+    c_max_b = float((cand_trace.get("summary") or {}).get("max_b_integral_rad", 0.0))
+    if c_max_b >= 3.0 and (b_max_b < 3.0 or c_max_b > b_max_b + 0.05):
+        reasons.append(f"high nonlinear B-integral DANGER ({b_max_b:.2f} -> {c_max_b:.2f} rad >= 3.0 rad)")
+
+    b_ghosts = {
+        (str(g.get("source_id") or ""), str(g.get("target_id") or ""))
+        for g in (b_ma.get("ghost_hazards") or [])
+        if g.get("severity") == "DANGER"
+    }
+    for g in (c_ma.get("ghost_hazards") or []):
+        if g.get("severity") == "DANGER":
+            gp = (str(g.get("source_id") or ""), str(g.get("target_id") or ""))
+            if gp not in b_ghosts:
+                reasons.append(f"new AR ghost DANGER introduced ({gp[0]} -> {gp[1]})")
+
+    return reasons
+
+
+def _trace_hit_ancestors(
+    segments: List[Dict[str, Any]],
+    hits: List[Dict[str, Any]],
+) -> Tuple[List[Optional[int]], List[Optional[Dict[str, Any]]]]:
+    """
+    Return exact parent hit indices directly from trace_scene's ray lineage pointers
+    (zero geometric ambiguity even across equal-OPL branches sharing optics).
+    """
+    parent: List[Optional[int]] = [h.get("parent_hit_idx") for h in hits]
+    hit_seg: List[Optional[Dict[str, Any]]] = [None] * len(hits)
+    for s in segments:
+        ti = s.get("to_hit_idx")
+        if isinstance(ti, int) and 0 <= ti < len(hits):
+            hit_seg[ti] = s
+    return parent, hit_seg
+
+
+def _hit_lineage_sig(hits: List[Dict[str, Any]], hi: int) -> Tuple[str, ...]:
+    """Exact ancestor element-ID lineage signature from hit `hi` back to its source."""
+    sig: List[str] = []
+    cur: Optional[int] = hi
+    seen: set[int] = set()
+    while isinstance(cur, int) and 0 <= cur < len(hits) and cur not in seen:
+        seen.add(cur)
+        sig.append(f"{hits[cur].get('element_id', '')}:{hits[cur].get('branch', '')}")
+        cur = hits[cur].get("parent_hit_idx")
+    return tuple(sig)
+
+
+def _extract_grating_chain_state(
+    trace: Dict[str, Any],
+    g1_id: str,
+    g2_id: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Follow the exact ray-lineage chain descending from G1 -> G2 via `parent_hit_idx`/`to_hit_idx`
+    so shared detectors or secondary lasers can never substitute another beam's GDD.
+    """
+    segs = trace.get("segments") or []
+    hits = trace.get("hits") or []
+    pair_seg = None
+    for s in segs:
+        if s.get("branch") == "main" and str(s.get("from_id") or "") == g1_id and str(s.get("to_id") or "") == g2_id:
+            pair_seg = s
+            break
+    if pair_seg is None:
+        return None
+
+    cur_hit_idx = pair_seg.get("to_hit_idx")
+    cur_seg = pair_seg
+    downstream_ids: List[str] = []
+    visited_hits: set[int] = set()
+
+    while isinstance(cur_hit_idx, int) and cur_hit_idx not in visited_hits:
+        visited_hits.add(cur_hit_idx)
+        nxt_seg = next(
+            (s for s in segs if s.get("branch") == "main" and s.get("parent_hit_idx") == cur_hit_idx),
+            None,
+        )
+        if nxt_seg is None:
+            break
+        cur_seg = nxt_seg
+        tid = str(cur_seg.get("to_id") or "")
+        nxt_hi = cur_seg.get("to_hit_idx")
+        if tid and isinstance(nxt_hi, int):
+            downstream_ids.append(tid)
+            cur_hit_idx = nxt_hi
+        else:
+            cur_hit_idx = None
+            break
+
+    if isinstance(cur_hit_idx, int) and 0 <= cur_hit_idx < len(hits):
+        gdd_val = float(hits[cur_hit_idx].get("gdd_fs2", cur_seg.get("gdd_fs2", 0.0)))
+        tau_val = float(hits[cur_hit_idx].get("pulse_fs", cur_seg.get("pulse_fs", 0.0)))
+    else:
+        gdd_val = float(cur_seg.get("gdd_fs2", 0.0))
+        tau_val = float(cur_seg.get("pulse_fs", 0.0))
+
+    return {
+        "pair_seg": pair_seg,
+        "downstream_ids": downstream_ids,
+        "gdd_fs2": gdd_val,
+        "pulse_fs": tau_val,
+        "terminal_seg": cur_seg,
+    }
+
+
+def optimize_scene(
+    scene: Dict[str, Any],
+    goal: str,
+    target_dia_mm: Optional[float] = None,
+    snap_efl: bool = False,
+    detector_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Deterministic, fail-closed optical layout optimizer supporting three physics goals:
+      1. `compress_gdd`: Tunes parallel Treacy grating-pair slant separation L so net
+         cumulative GDD on that beam chain -> 0 fs^2 while rigidly translating downstream
+         optics and preserving every downstream hit.
+      2. `dm_strehl`: Closed-loop deformable mirror Zernike phase conjugation on a
+         strictly fixed upstream pupil |A_pupil(k_perp)|, accounting for mirror reflection
+         parity, 4f focal pupil inversion, double-pass optical chains, and +/-10 rad stroke.
+      3. `target_beam_diameter`: Re-tunes a 2-lens relay telescope (L1, L2) focal length f2
+         and confocal separation (f1 + f2) to hit `target_dia_mm` (with optional standard
+         off-the-shelf EFL catalog snapping).
+    """
+    g_norm = str(goal or "").strip().lower().replace("-", "_").replace(" ", "_")
+    goal_aliases = {
+        "compress_gdd": "compress_gdd",
+        "zero_gdd": "compress_gdd",
+        "gdd": "compress_gdd",
+        "dm_strehl": "dm_strehl",
+        "close_dm_loop": "dm_strehl",
+        "strehl": "dm_strehl",
+        "dm": "dm_strehl",
+        "target_beam_diameter": "target_beam_diameter",
+        "beam_diameter": "target_beam_diameter",
+        "beam_size": "target_beam_diameter",
+        "relay_diameter": "target_beam_diameter",
+    }
+    if g_norm not in goal_aliases:
+        raise ValueError(
+            f"Unsupported optimization goal '{goal}'. Use one of: compress_gdd, dm_strehl, target_beam_diameter."
+        )
+    canon_goal = goal_aliases[g_norm]
+    snap_efl_bool = parse_bool_flag(snap_efl, default=False)
+    _validate_scene_finite_numbers(scene)
+
+    base_scene = copy.deepcopy(scene)
+    elements: List[Dict[str, Any]] = list(base_scene.get("elements") or [])
+    el_by_id: Dict[str, Dict[str, Any]] = {str(e.get("id") or ""): e for e in elements if e.get("id")}
+    table = base_scene.get("table") or {}
+    width_mm = _f(table.get("width_mm"), 1200.0)
+    height_mm = _f(table.get("height_mm"), 600.0)
+
+    base_trace = trace_scene(base_scene, include_profile=True, include_mech=True)
+    base_hits = base_trace.get("hits") or []
+    base_segs = base_trace.get("segments") or []
+
+    # ------------------------------------------------------------------
+    # GOAL 1: Treacy Grating-Pair Zero-GDD Compressor Auto-Tuner
+    # ------------------------------------------------------------------
+    if canon_goal == "compress_gdd":
+        main_segs = [s for s in base_segs if s.get("branch") == "main"]
+        g1_el = g2_el = None
+        pair_seg = None
+        seen_before_g2: set[str] = set()
+        for idx_s, s in enumerate(main_segs):
+            fid = str(s.get("from_id") or "")
+            tid = str(s.get("to_id") or "")
+            if fid:
+                seen_before_g2.add(fid)
+            e1 = el_by_id.get(fid)
+            e2 = el_by_id.get(tid)
+            if e1 and e2 and e1.get("type") == "grating" and e2.get("type") == "grating" and fid != tid:
+                p1 = e1.get("params") or {}
+                p2 = e2.get("params") or {}
+                n1 = max(_f(p1.get("groove_density_lpmm"), 1200.0), 10.0)
+                n2 = max(_f(p2.get("groove_density_lpmm"), 1200.0), 10.0)
+                m1 = int(round(_f(p1.get("order"), -1)))
+                m2 = int(round(_f(p2.get("order"), -1)))
+                v1 = deg2vec(_f(e1.get("angle_deg"), 0.0))
+                v2 = deg2vec(_f(e2.get("angle_deg"), 0.0))
+                if abs(n1 - n2) / n1 < 0.02 and m1 != 0 and abs(m1) == abs(m2) and float(np.dot(v1, v2)) <= -0.999:
+                    in_s = next((ps for ps in reversed(main_segs[:idx_s]) if str(ps.get("to_id") or "") == fid), None)
+                    out_s = next((ns for ns in main_segs[idx_s + 1:] if str(ns.get("from_id") or "") == tid), None)
+                    if in_s is not None and out_s is not None:
+                        if abs(normalize_angle_deg(float(out_s["dir_deg"]) - float(in_s["dir_deg"]))) > 2.0:
+                            continue
+                    g1_el, g2_el, pair_seg = e1, e2, s
+                    break
+
+        if g1_el is None or g2_el is None or pair_seg is None:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": "No parallel face-to-face Treacy diffraction-grating pair found on the main beam path.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        g1_id = str(g1_el["id"])
+        g2_id = str(g2_el["id"])
+        base_chain = _extract_grating_chain_state(base_trace, g1_id, g2_id)
+        if base_chain is None:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": "Unable to trace grating compressor output chain.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        u12 = deg2vec(float(pair_seg["dir_deg"]))
+        l0_mm = float(pair_seg["length_mm"])
+        gdd0 = float(base_chain["gdd_fs2"])
+        tau0 = float(base_chain["pulse_fs"])
+        req_downstream = list(base_chain["downstream_ids"])
+
+        move_ids = _downstream_reachable_ids(base_segs, g2_id, exclude_ids=seen_before_g2)
+        min_l = max(35.0, 0.5 * (_f(g1_el.get("diameter_mm"), 50.0) + _f(g2_el.get("diameter_mm"), 50.0)) + 10.0)
+        d_lo_tbl, d_hi_tbl = _bounds_shift_interval(elements, move_ids, u12, width_mm, height_mm, edge_margin_mm=2.0)
+        d_lo = max(d_lo_tbl, min_l - l0_mm)
+        d_hi = d_hi_tbl
+        if d_lo > d_hi:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": "Insufficient optical table margin to translate grating pair without boundary overflow.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        def _make_shifted(dl_mm: float) -> Dict[str, Any]:
+            sc = copy.deepcopy(base_scene)
+            dx = float(dl_mm) * float(u12[0])
+            dy = float(dl_mm) * float(u12[1])
+            for el in sc.get("elements") or []:
+                if str(el.get("id") or "") in move_ids:
+                    el["x"] = round(_f(el.get("x"), 0.0) + dx, 4)
+                    el["y"] = round(_f(el.get("y"), 0.0) + dy, 4)
+            return sc
+
+        def _eval_gdd(dl_mm: float) -> Tuple[Optional[float], Optional[Dict[str, Any]], Dict[str, Any]]:
+            if dl_mm < d_lo - 1e-9 or dl_mm > d_hi + 1e-9:
+                return None, None, base_trace
+            sc = _make_shifted(dl_mm)
+            tr = trace_scene(sc, include_profile=False, include_mech=False)
+            ch = _extract_grating_chain_state(tr, g1_id, g2_id)
+            if ch is None:
+                return None, None, tr
+            if req_downstream and ch["downstream_ids"][:len(req_downstream)] != req_downstream:
+                return None, None, tr
+            if int(tr["summary"].get("blocked_count", 0)) > int(base_trace["summary"].get("blocked_count", 0)):
+                return None, None, tr
+            return float(ch["gdd_fs2"]), ch, tr
+
+        if abs(gdd0) < 0.5:
+            return {
+                "ok": True,
+                "converged": True,
+                "goal": canon_goal,
+                "message": f"Compressor already at near-zero GDD ({gdd0:+.2f} fs^2, pulse {tau0:.2f} fs).",
+                "grating_pair": [g1_id, g2_id],
+                "moved_ids": sorted(move_ids),
+                "delta_slant_mm": 0.0,
+                "before": {"total_gdd_fs2": round(gdd0, 2), "output_pulse_fs": round(tau0, 3), "slant_mm": round(l0_mm, 3)},
+                "after": {"total_gdd_fs2": round(gdd0, 2), "output_pulse_fs": round(tau0, 3), "slant_mm": round(l0_mm, 3)},
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        if d_hi >= 1.0:
+            eps = 1.0
+        elif d_lo <= -1.0:
+            eps = -1.0
+        elif d_hi > 1e-3:
+            eps = 0.5 * d_hi
+        elif d_lo < -1e-3:
+            eps = 0.5 * d_lo
+        else:
+            eps = 0.0
+        if abs(eps) < 1e-4:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": "No safe translation range available inside optical table bounds for grating pair.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        gdd_eps, _, _ = _eval_gdd(eps)
+        if gdd_eps is None and d_lo <= -eps <= d_hi:
+            eps = -eps
+            gdd_eps, _, _ = _eval_gdd(eps)
+        if gdd_eps is None or abs(gdd_eps - gdd0) < 1e-6:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": "Grating-pair GDD sensitivity is zero or downstream alignment is lost under probe shift.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        x_prev, f_prev = 0.0, gdd0
+        x_cur, f_cur = eps, gdd_eps
+        best_dl, best_gdd = (eps, gdd_eps) if abs(gdd_eps) < abs(gdd0) else (0.0, gdd0)
+        clamped = False
+        for _ in range(6):
+            denom = f_cur - f_prev
+            if abs(denom) < 1e-9:
+                break
+            x_next = x_cur - f_cur * (x_cur - x_prev) / denom
+            if x_next < d_lo or x_next > d_hi:
+                clamped = True
+                x_next = float(np.clip(x_next, d_lo, d_hi))
+            f_next, _, _ = _eval_gdd(x_next)
+            if f_next is None:
+                break
+            if abs(f_next) < abs(best_gdd):
+                best_dl, best_gdd = x_next, f_next
+            x_prev, f_prev = x_cur, f_cur
+            x_cur, f_cur = x_next, f_next
+            if abs(f_cur) < 0.25 or (clamped and abs(x_cur - x_prev) < 1e-4):
+                break
+
+        best_dl = float(np.clip(best_dl, d_lo, d_hi))
+        cand_scene = _make_shifted(best_dl)
+        cand_trace = trace_scene(cand_scene, include_profile=True, include_mech=True)
+        cand_chain = _extract_grating_chain_state(cand_trace, g1_id, g2_id)
+        unsafe_reasons = _audit_optimizer_safety(base_trace, cand_trace)
+        if cand_chain is None:
+            unsafe_reasons.append("grating pair beam path broken after translation")
+        elif req_downstream and cand_chain["downstream_ids"][:len(req_downstream)] != req_downstream:
+            unsafe_reasons.append("downstream optical alignment lost during grating translation")
+        elif abs(float(cand_chain["gdd_fs2"])) >= abs(gdd0) - 1e-3:
+            unsafe_reasons.append("could not reduce residual GDD")
+
+        if unsafe_reasons:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": f"Fail-closed abort: {', '.join(unsafe_reasons)}.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        assert cand_chain is not None
+        gdd_after = float(cand_chain["gdd_fs2"])
+        tau_after = float(cand_chain["pulse_fs"])
+        converged = abs(gdd_after) < 1.0
+        msg = (
+            f"Grating pair ({g1_id} -> {g2_id}) slant tuned {l0_mm:.2f} -> {l0_mm + best_dl:.2f} mm "
+            f"(delta {best_dl:+.2f} mm): GDD {gdd0:+.1f} -> {gdd_after:+.2f} fs^2, "
+            f"output pulse {tau0:.2f} -> {tau_after:.2f} fs."
+        )
+        if clamped and not converged:
+            msg += " (Clamped by optical table boundary before reaching 0 fs^2.)"
+
+        return {
+            "ok": True,
+            "converged": bool(converged),
+            "goal": canon_goal,
+            "message": msg,
+            "grating_pair": [g1_id, g2_id],
+            "moved_ids": sorted(move_ids),
+            "delta_slant_mm": round(float(best_dl), 4),
+            "boundary_clamped": bool(clamped),
+            "before": {"total_gdd_fs2": round(gdd0, 2), "output_pulse_fs": round(tau0, 3), "slant_mm": round(l0_mm, 3)},
+            "after": {"total_gdd_fs2": round(gdd_after, 2), "output_pulse_fs": round(tau_after, 3), "slant_mm": round(l0_mm + best_dl, 3)},
+            "scene": cand_scene,
+            "trace": cand_trace,
+        }
+
+    # ------------------------------------------------------------------
+    # GOAL 2: Closed-Loop Deformable Mirror Fixed-Pupil Strehl Maximizer
+    # ------------------------------------------------------------------
+    if canon_goal == "dm_strehl":
+        if detector_id is not None and str(detector_id) not in el_by_id:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": f"Requested detector/optic '{detector_id}' not found in scene.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        parent_idx, _ = _trace_hit_ancestors(base_segs, base_hits)
+
+        def _ancestors_of(hi: int) -> List[int]:
+            chain: List[int] = []
+            cur = parent_idx[hi]
+            seen_a: set[int] = set()
+            while cur is not None and cur not in seen_a:
+                seen_a.add(cur)
+                chain.append(cur)
+                cur = parent_idx[cur]
+            return chain
+
+        selected_dm_id: Optional[str] = None
+        selected_focus_id: Optional[str] = None
+        selected_focus_hi: Optional[int] = None
+
+        if detector_id is not None:
+            det_s = str(detector_id)
+            det_his = [
+                i for i, h in enumerate(base_hits)
+                if str(h.get("element_id") or "") == det_s and h.get("status") != "BLOCKED"
+            ]
+            if not det_his:
+                return {
+                    "ok": False,
+                    "converged": False,
+                    "goal": canon_goal,
+                    "error": f"Requested detector/optic '{det_s}' has no active ray hit.",
+                    "scene": base_scene,
+                    "trace": base_trace,
+                }
+            det_his.sort(key=lambda i: (0 if base_hits[i].get("branch") == "main" else 1, -float(base_hits[i].get("opl_mm", 0.0))))
+            for dhi in det_his:
+                anc = _ancestors_of(dhi)
+                if str(el_by_id[det_s].get("type") or "") in FOCUS_OPTIC_TYPES:
+                    fhi = dhi
+                    f_anc = anc
+                else:
+                    fhi = next((ai for ai in anc if str(base_hits[ai].get("type") or "") in FOCUS_OPTIC_TYPES and base_hits[ai].get("status") != "BLOCKED"), None)
+                    if fhi is None:
+                        continue
+                    f_anc = _ancestors_of(fhi)
+                dm_hi = next((ai for ai in f_anc if str(base_hits[ai].get("type") or "") == "deformable_mirror" and base_hits[ai].get("status") != "BLOCKED"), None)
+                if dm_hi is not None:
+                    selected_focus_hi = fhi
+                    selected_focus_id = str(base_hits[fhi]["element_id"])
+                    selected_dm_id = str(base_hits[dm_hi]["element_id"])
+                    break
+            if selected_focus_hi is None or selected_dm_id is None or selected_focus_id is None:
+                return {
+                    "ok": False,
+                    "converged": False,
+                    "goal": canon_goal,
+                    "error": f"No (deformable_mirror -> focusing optic) path feeds requested '{det_s}'.",
+                    "scene": base_scene,
+                    "trace": base_trace,
+                }
+        else:
+            cand_focus_his = [
+                i for i, h in enumerate(base_hits)
+                if str(h.get("type") or "") in FOCUS_OPTIC_TYPES and h.get("status") != "BLOCKED"
+            ]
+            cand_focus_his.sort(key=lambda i: (0 if base_hits[i].get("branch") == "main" else 1, -float(base_hits[i].get("opl_mm", 0.0))))
+            for fhi in cand_focus_his:
+                f_anc = _ancestors_of(fhi)
+                dm_hi = next((ai for ai in f_anc if str(base_hits[ai].get("type") or "") == "deformable_mirror" and base_hits[ai].get("status") != "BLOCKED"), None)
+                if dm_hi is not None:
+                    selected_focus_hi = fhi
+                    selected_focus_id = str(base_hits[fhi]["element_id"])
+                    selected_dm_id = str(base_hits[dm_hi]["element_id"])
+                    break
+            if selected_focus_hi is None or selected_dm_id is None or selected_focus_id is None:
+                return {
+                    "ok": False,
+                    "converged": False,
+                    "goal": canon_goal,
+                    "error": "No focusing optic (lens, oap, or focusing_mirror) lies optically downstream of an active deformable_mirror.",
+                    "scene": base_scene,
+                    "trace": base_trace,
+                }
+
+        target_lineage = _hit_lineage_sig(base_hits, selected_focus_hi)
+        same_sig_his = [
+            i for i, h in enumerate(base_hits)
+            if str(h.get("element_id") or "") == selected_focus_id and _hit_lineage_sig(base_hits, i) == target_lineage
+        ]
+        pass_occ = same_sig_his.index(selected_focus_hi)
+
+        def _hit_at_pass(hits_list: List[Dict[str, Any]], eid: str, occ: int) -> Optional[Dict[str, Any]]:
+            matches = [
+                h for i, h in enumerate(hits_list)
+                if str(h.get("element_id") or "") == eid and _hit_lineage_sig(hits_list, i) == target_lineage
+            ]
+            return matches[occ] if 0 <= occ < len(matches) else None
+
+        base_focus_hit = base_hits[selected_focus_hi]
+        base_focus_el = el_by_id[selected_focus_id]
+        base_dm_el = el_by_id[selected_dm_id]
+
+        psf_before = render_focal_psf_preview(base_focus_hit, base_focus_el)
+        _, up_before, net_before = _resolve_focus_zernikes(base_focus_hit, base_focus_el)
+
+        probe_scene = copy.deepcopy(base_scene)
+        probe_dm = next(e for e in probe_scene["elements"] if str(e.get("id")) == selected_dm_id)
+        probe_dm.setdefault("params", {})
+        dm_old: Dict[str, float] = {}
+        for k in _ZERNIKE_KEYS:
+            old_v = _f((base_dm_el.get("params") or {}).get(k), 0.0)
+            dm_old[k] = old_v
+            probe_dm["params"][k] = old_v + 1.0
+        probe_trace = trace_scene(probe_scene, include_profile=False, include_mech=False)
+        probe_focus_hit = _hit_at_pass(probe_trace.get("hits") or [], selected_focus_id, pass_occ)
+        if probe_focus_hit is None:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": "Focusing optic pass lost beam hit during DM wavefront Jacobian probe.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+        _, up_probe, _ = _resolve_focus_zernikes(probe_focus_hit, base_focus_el)
+        jac: Dict[str, float] = {k: float(up_probe[k] - up_before[k]) for k in _ZERNIKE_KEYS}
+        if not any(abs(v) > 0.5 for v in jac.values()):
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": "Deformable mirror phase does not couple to the selected focusing optic pass.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        max_stroke = 10.0
+        stroke_clamped = False
+        dm_new: Dict[str, float] = {}
+        cand_scene = copy.deepcopy(base_scene)
+        cand_dm = next(e for e in cand_scene["elements"] if str(e.get("id")) == selected_dm_id)
+        cand_dm.setdefault("params", {})
+        for k in _ZERNIKE_KEYS:
+            if abs(jac[k]) > 0.5:
+                raw_cmd = dm_old[k] - (net_before[k] / jac[k])
+                if abs(raw_cmd) > max_stroke:
+                    stroke_clamped = True
+                cmd = float(np.clip(raw_cmd, -max_stroke, max_stroke))
+            else:
+                cmd = dm_old[k]
+            if not math.isfinite(cmd):
+                return {
+                    "ok": False,
+                    "converged": False,
+                    "goal": canon_goal,
+                    "error": f"Non-finite DM command generated for '{k}'.",
+                    "scene": base_scene,
+                    "trace": base_trace,
+                }
+            dm_new[k] = round(cmd, 5)
+            cand_dm["params"][k] = dm_new[k]
+
+        cand_trace = trace_scene(cand_scene, include_profile=True, include_mech=True)
+        after_focus_hit = _hit_at_pass(cand_trace.get("hits") or [], selected_focus_id, pass_occ)
+        after_focus_el = next(e for e in cand_scene["elements"] if str(e.get("id")) == selected_focus_id)
+        if after_focus_hit is None:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": "Focusing optic pass missing after DM update.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+        psf_after = render_focal_psf_preview(after_focus_hit, after_focus_el)
+        s_before = float(psf_before["metrics"]["strehl"])
+        s_after = float(psf_after["metrics"]["strehl"])
+        wfe_before_w = float(psf_before["metrics"]["wfe_rms_waves"])
+        wfe_after_w = float(psf_after["metrics"]["wfe_rms_waves"])
+        safety_issues = _audit_optimizer_safety(base_trace, cand_trace)
+        if (
+            not math.isfinite(s_after)
+            or not math.isfinite(wfe_after_w)
+            or s_after > 1.0001
+            or s_after < s_before - 1e-6
+            or wfe_after_w > wfe_before_w + 1e-4
+            or safety_issues
+        ):
+            err_detail = "; ".join(safety_issues) if safety_issues else f"Strehl {s_before:.4f} -> {s_after:.4f}, WFE {wfe_before_w:.4f} -> {wfe_after_w:.4f} waves"
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": f"Fixed-pupil DM invariant/safety check failed ({err_detail}).",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        converged = (s_after >= 0.98) and (wfe_after_w <= 0.05)
+        msg = (
+            f"Closed-loop DM ({base_dm_el.get('label', selected_dm_id)}) conjugated "
+            f"{base_focus_el.get('label', selected_focus_id)} on fixed pupil: "
+            f"Strehl {s_before:.4f} -> {s_after:.4f} "
+            f"(RMS WFE {psf_before['metrics']['wfe_rms_nm']:.1f} -> {psf_after['metrics']['wfe_rms_nm']:.1f} nm)."
+        )
+        if stroke_clamped:
+            msg += " (Actuator stroke saturated at +/-10 rad.)"
+
+        return {
+            "ok": True,
+            "converged": bool(converged),
+            "goal": canon_goal,
+            "message": msg,
+            "dm_id": selected_dm_id,
+            "focus_id": selected_focus_id,
+            "focus_pass_index": int(pass_occ),
+            "parity_jacobian": {k: round(v, 3) for k, v in jac.items()},
+            "dm_zernike_rad": dm_new,
+            "stroke_clamped": bool(stroke_clamped),
+            "before": {
+                "strehl": s_before,
+                "wfe_rms_waves": wfe_before_w,
+                "wfe_rms_nm": psf_before["metrics"]["wfe_rms_nm"],
+                "net_zernike": psf_before["metrics"]["net_zernike"],
+            },
+            "after": {
+                "strehl": s_after,
+                "wfe_rms_waves": wfe_after_w,
+                "wfe_rms_nm": psf_after["metrics"]["wfe_rms_nm"],
+                "pupil_energy_ratio": psf_after["metrics"]["pupil_energy_ratio"],
+                "net_zernike": psf_after["metrics"]["net_zernike"],
+            },
+            "psf_after": psf_after,
+            "scene": cand_scene,
+            "trace": cand_trace,
+        }
+
+    # ------------------------------------------------------------------
+    # GOAL 3: 2-Lens Relay Target Beam Diameter Auto-Tuner
+    # ------------------------------------------------------------------
+    if target_dia_mm is None:
+        raise ValueError("target_dia_mm is required for goal='target_beam_diameter'.")
+    try:
+        tgt_dia = float(target_dia_mm)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("target_dia_mm must be a finite number.") from exc
+    if not math.isfinite(tgt_dia) or tgt_dia < 0.1 or tgt_dia > 500.0:
+        raise ValueError("target_dia_mm must be finite and within 0.1..500.0 mm.")
+
+    if detector_id is not None and str(detector_id) not in el_by_id:
+        return {
+            "ok": False,
+            "converged": False,
+            "goal": canon_goal,
+            "error": f"Requested detector '{detector_id}' not found in scene.",
+            "scene": base_scene,
+            "trace": base_trace,
+        }
+
+    main_lens_hits = [h for h in base_hits if h.get("branch") == "main" and h.get("type") == "lens" and h.get("status") != "BLOCKED"]
+    unique_lenses: List[Dict[str, Any]] = []
+    seen_lids: set[str] = set()
+    for lh in main_lens_hits:
+        lid = str(lh.get("element_id") or "")
+        if lid and lid not in seen_lids:
+            seen_lids.add(lid)
+            unique_lenses.append(lh)
+
+    if len(unique_lenses) < 2:
+        return {
+            "ok": False,
+            "converged": False,
+            "goal": canon_goal,
+            "error": "Target beam diameter optimizer requires at least two sequential lenses (L1, L2) on the main beam.",
+            "scene": base_scene,
+            "trace": base_trace,
+        }
+
+    h_l1, h_l2 = unique_lenses[0], unique_lenses[1]
+    l1_id, l2_id = str(h_l1["element_id"]), str(h_l2["element_id"])
+    l1_el, l2_el = el_by_id[l1_id], el_by_id[l2_id]
+
+    main_segs = [s for s in base_segs if s.get("branch") == "main"]
+    in_relay = False
+    sep_old = 0.0
+    dist_last_inter = 0.0
+    u_into_l2: Optional[np.ndarray] = None
+    seen_before_l2: set[str] = set()
+    for s in main_segs:
+        fid = str(s.get("from_id") or "")
+        tid = str(s.get("to_id") or "")
+        if not in_relay and fid:
+            seen_before_l2.add(fid)
+        if fid == l1_id:
+            in_relay = True
+        if in_relay:
+            if fid:
+                seen_before_l2.add(fid)
+            seg_l = float(s.get("length_mm", 0.0))
+            sep_old += seg_l
+            if tid == l2_id:
+                u_into_l2 = deg2vec(float(s.get("dir_deg", 0.0)))
+                break
+            dist_last_inter = sep_old
+
+    if u_into_l2 is None or sep_old <= 1e-3:
+        return {
+            "ok": False,
+            "converged": False,
+            "goal": canon_goal,
+            "error": "Could not trace a contiguous main-beam path between L1 and L2.",
+            "scene": base_scene,
+            "trace": base_trace,
+        }
+
+    f1 = _f(l1_el.get("focal_length_mm") or (l1_el.get("params") or {}).get("efl_mm"), 100.0)
+    f2_old = _f(l2_el.get("focal_length_mm") or (l2_el.get("params") or {}).get("efl_mm"), 200.0)
+    if abs(f1) < 1e-3:
+        return {
+            "ok": False,
+            "converged": False,
+            "goal": canon_goal,
+            "error": "L1 focal length is zero or undefined.",
+            "scene": base_scene,
+            "trace": base_trace,
+        }
+
+    det_base = _pick_primary_detector(elements, base_hits, detector_id=detector_id)
+    det_id = str(det_base.get("id") or "") if det_base else l2_id
+    det_hit_before = _find_detector_hit(base_hits, det_id)
+    if det_hit_before is None:
+        return {
+            "ok": False,
+            "converged": False,
+            "goal": canon_goal,
+            "error": f"Detector '{det_id}' is not hit by the baseline beam.",
+            "scene": base_scene,
+            "trace": base_trace,
+        }
+
+    dia_before = float(det_hit_before.get("beam_dia_mm", 0.0))
+    err_before = abs(dia_before - tgt_dia)
+    move_ids = _downstream_reachable_ids(base_segs, l2_id, exclude_ids=seen_before_l2)
+
+    if err_before / max(tgt_dia, 1e-6) <= 1e-4:
+        return {
+            "ok": True,
+            "converged": True,
+            "goal": canon_goal,
+            "message": f"Relay already matches target beam diameter ({dia_before:.3f} mm vs target {tgt_dia:g} mm).",
+            "relay_ids": [l1_id, l2_id],
+            "moved_ids": [],
+            "detector_id": det_id,
+            "f1_mm": round(f1, 3),
+            "f2_before_mm": round(f2_old, 3),
+            "f2_after_mm": round(f2_old, 3),
+            "snap_efl": bool(snap_efl_bool),
+            "before": {"beam_dia_mm": round(dia_before, 4), "separation_mm": round(sep_old, 3)},
+            "after": {"beam_dia_mm": round(dia_before, 4), "separation_mm": round(sep_old, 3), "error_pct": 0.0},
+            "scene": base_scene,
+            "trace": base_trace,
+        }
+
+    min_sep = max(25.0, dist_last_inter + 20.0)
+    d_lo, d_hi = _bounds_shift_interval(elements, move_ids, u_into_l2, width_mm, height_mm, edge_margin_mm=2.0)
+
+    def _build_relay_scene(f2_val: float) -> Tuple[Optional[Dict[str, Any]], Optional[float], Optional[str]]:
+        sep_n = f1 + f2_val
+        if sep_n < min_sep:
+            return None, None, (
+                f"Required confocal separation f1+f2 = {sep_n:.1f} mm is below safe clearance {min_sep:.1f} mm."
+            )
+        d_sep = sep_n - sep_old
+        if d_sep < d_lo or d_sep > d_hi:
+            return None, None, (
+                f"Required L2 shift ({d_sep:+.1f} mm for f2={f2_val:.1f} mm) exceeds "
+                f"mount-safe table bounds [{d_lo:+.1f}, {d_hi:+.1f}] mm."
+            )
+        sc = copy.deepcopy(base_scene)
+        dx = d_sep * float(u_into_l2[0])
+        dy = d_sep * float(u_into_l2[1])
+        f_str = f"{f2_val:g}" if abs(f2_val - round(f2_val)) < 1e-3 else f"{f2_val:.2f}"
+        for el in sc.get("elements") or []:
+            eid = str(el.get("id") or "")
+            if eid in move_ids:
+                el["x"] = round(_f(el.get("x"), 0.0) + dx, 4)
+                el["y"] = round(_f(el.get("y"), 0.0) + dy, 4)
+            if eid == l2_id:
+                el["focal_length_mm"] = round(f2_val, 3)
+                ep = el.get("params")
+                if isinstance(ep, dict):
+                    if ep.get("efl_mm") is not None:
+                        ep["efl_mm"] = round(f2_val, 3)
+                    ph = str(ep.get("part_hint") or "")
+                    if ph:
+                        ep["part_hint"] = re.sub(
+                            r"(f\s*=\s*)[-+]?\d+(?:\.\d+)?(\s*mm)",
+                            rf"\g<1>{f_str}\g<2>",
+                            ph,
+                            flags=re.I,
+                        )
+                lbl = str(el.get("label") or "")
+                if lbl:
+                    el["label"] = re.sub(r"\(f\s*=\s*[-+]?\d+(?:\.\d+)?\s*mm\)", f"(f={f_str} mm)", lbl, flags=re.I)
+        return sc, sep_n, None
+
+    def _eval_relay_f2(f2_val: float, full: bool = False) -> Tuple[Optional[float], Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
+        sc, sep_n, b_err = _build_relay_scene(f2_val)
+        if sc is None or sep_n is None:
+            return None, None, None, b_err
+        tr = trace_scene(sc, include_profile=full, include_mech=full)
+        dh = _find_detector_hit(tr.get("hits") or [], det_id)
+        if dh is None or dh.get("status") == "BLOCKED":
+            return None, sc, tr, f"beam missed or blocked at '{det_id}' for f2={f2_val:.2f} mm"
+        return float(dh.get("beam_dia_mm", 0.0)), sc, tr, None
+
+    d_in = max(float(h_l1.get("beam_dia_mm", 0.0)), 1e-4)
+    mag = tgt_dia / d_in
+    f2_sign = -1.0 if (f1 > 0.0 and f2_old < 0.0) else 1.0
+    f2_guess = f2_sign * abs(f1) * mag
+
+    if snap_efl_bool:
+        snap_info = snap_standard_efl(f2_guess)
+        base_std = float(snap_info["nearest_mm"])
+        idx_std = STANDARD_EFL_MM.index(abs(base_std)) if abs(base_std) in STANDARD_EFL_MM else 0
+        cand_f2s = [f2_sign * STANDARD_EFL_MM[idx_std]]
+        if idx_std > 0:
+            cand_f2s.append(f2_sign * STANDARD_EFL_MM[idx_std - 1])
+        if idx_std + 1 < len(STANDARD_EFL_MM):
+            cand_f2s.append(f2_sign * STANDARD_EFL_MM[idx_std + 1])
+
+        best_choice = None
+        last_err = "no valid catalog EFL"
+        for fc in cand_f2s:
+            dia_c, sc_c, tr_c, err_c = _eval_relay_f2(fc, full=True)
+            if dia_c is None or sc_c is None or tr_c is None:
+                last_err = err_c or last_err
+                continue
+            s_iss = _audit_optimizer_safety(base_trace, tr_c)
+            if s_iss:
+                last_err = ", ".join(s_iss)
+                continue
+            e_abs = abs(dia_c - tgt_dia)
+            if best_choice is None or e_abs < best_choice[0]:
+                best_choice = (e_abs, fc, dia_c, sc_c, tr_c)
+
+        if best_choice is None:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": f"Fail-closed abort: {last_err}.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+        _, f2_new, dia_after, cand_scene, cand_trace = best_choice
+    else:
+        f2_cur = round(f2_guess, 3)
+        dia_cur, sc_cur, tr_cur, err_cur = _eval_relay_f2(f2_cur, full=False)
+        if dia_cur is None:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": f"Fail-closed abort: {err_cur}.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+        best_f2, best_err = f2_cur, abs(dia_cur - tgt_dia)
+        if best_err / max(tgt_dia, 1e-6) > 1e-3:
+            f2_p = round(f2_cur * 1.02 if f2_cur != 0 else f2_cur + 5.0, 3)
+            dia_p, _, _, _ = _eval_relay_f2(f2_p, full=False)
+            if dia_p is None:
+                f2_p = round(f2_cur * 0.98, 3)
+                dia_p, _, _, _ = _eval_relay_f2(f2_p, full=False)
+            if dia_p is not None and abs(dia_p - dia_cur) > 1e-7:
+                if abs(dia_p - tgt_dia) < best_err:
+                    best_f2, best_err = f2_p, abs(dia_p - tgt_dia)
+                x0, y0 = f2_cur, dia_cur - tgt_dia
+                x1, y1 = f2_p, dia_p - tgt_dia
+                for _ in range(4):
+                    if abs(y1 - y0) < 1e-9:
+                        break
+                    x2 = round(x1 - y1 * (x1 - x0) / (y1 - y0), 3)
+                    if x2 * f2_sign <= 0.0 or abs(x2) < 5.0 or abs(x2) > 5000.0:
+                        break
+                    d2, _, _, _ = _eval_relay_f2(x2, full=False)
+                    if d2 is None:
+                        break
+                    if abs(d2 - tgt_dia) < best_err:
+                        best_f2, best_err = x2, abs(d2 - tgt_dia)
+                    x0, y0 = x1, y1
+                    x1, y1 = x2, d2 - tgt_dia
+                    if abs(y1) / max(tgt_dia, 1e-6) < 5e-4:
+                        break
+        f2_new = best_f2
+        dia_after, cand_scene, cand_trace, err_final = _eval_relay_f2(f2_new, full=True)
+        if dia_after is None or cand_scene is None or cand_trace is None:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": f"Fail-closed abort: {err_final}.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+        safety_reasons = _audit_optimizer_safety(base_trace, cand_trace)
+        if safety_reasons:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": f"Fail-closed abort: {', '.join(safety_reasons)}.",
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+    err_after = abs(dia_after - tgt_dia)
+    err_pct = 100.0 * err_after / max(tgt_dia, 1e-6)
+    sep_new = f1 + f2_new
+
+    if err_after > err_before + 1e-4:
+        return {
+            "ok": False,
+            "converged": False,
+            "goal": canon_goal,
+            "error": (
+                f"Fail-closed abort: relay retuning worsened beam diameter error "
+                f"({dia_before:.3f} -> {dia_after:.3f} mm vs target {tgt_dia:g} mm)."
+            ),
+            "scene": base_scene,
+            "trace": base_trace,
+        }
+    converged = err_pct <= (5.0 if snap_efl_bool else 2.0)
+    if not snap_efl_bool and not converged:
+        return {
+            "ok": False,
+            "converged": False,
+            "goal": canon_goal,
+            "error": (
+                f"Fail-closed abort: relay could not converge within 2% of {tgt_dia:g} mm "
+                f"(best achievable {dia_after:.3f} mm, error {err_pct:.2f}%)."
+            ),
+            "scene": base_scene,
+            "trace": base_trace,
+        }
+
+    msg = (
+        f"Relay ({l1_id} f1={f1:g} mm -> {l2_id} f2={f2_old:g} -> {f2_new:g} mm, "
+        f"sep {sep_old:.1f} -> {sep_new:.1f} mm): output diameter "
+        f"{dia_before:.2f} -> {dia_after:.2f} mm (target {tgt_dia:g} mm)."
+    )
+    if snap_efl_bool:
+        msg += " [Snapped to catalog EFL]"
+
+    return {
+        "ok": True,
+        "converged": bool(converged),
+        "goal": canon_goal,
+        "message": msg,
+        "relay_ids": [l1_id, l2_id],
+        "moved_ids": sorted(move_ids),
+        "detector_id": det_id,
+        "f1_mm": round(f1, 3),
+        "f2_before_mm": round(f2_old, 3),
+        "f2_after_mm": round(f2_new, 3),
+        "snap_efl": bool(snap_efl_bool),
+        "before": {"beam_dia_mm": round(dia_before, 4), "separation_mm": round(sep_old, 3)},
+        "after": {"beam_dia_mm": round(dia_after, 4), "separation_mm": round(sep_new, 3), "error_pct": round(err_pct, 3)},
+        "scene": cand_scene,
+        "trace": cand_trace,
     }

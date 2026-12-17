@@ -105,6 +105,8 @@ const STATE = {
   // Async trace debounce
   traceTimer: null,
   traceSeq: 0,
+  sceneRev: 0,
+  psfSeq: 0,
   psfCacheKey: '',
   psfLoading: false,
   liveVersion: 0,
@@ -549,7 +551,7 @@ async function refreshFocalPsf(force = false) {
   const el = focusElems.find(e => e.id === targetId);
   const key = JSON.stringify({ el, hits: (STATE.trace && STATE.trace.hits) ? STATE.trace.hits.filter(h => h.element_id === targetId) : [] });
   if (!force && key === STATE.psfCacheKey) return;
-  if (STATE.psfLoading) return;
+  const reqSeq = ++STATE.psfSeq;
   STATE.psfLoading = true;
   dom.btnRefreshPsf.disabled = true;
   dom.btnRefreshPsf.textContent = 'Computing FFT...';
@@ -560,6 +562,8 @@ async function refreshFocalPsf(force = false) {
       body: JSON.stringify({ scene: STATE.scene, element_id: targetId }),
     });
     const data = await res.json();
+    const stillExists = (STATE.scene.elements || []).some(e => e.id === targetId);
+    if (reqSeq !== STATE.psfSeq || !stillExists) return;
     if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
     STATE.psfCacheKey = key;
     if (data.png_base64) {
@@ -568,11 +572,14 @@ async function refreshFocalPsf(force = false) {
     }
     renderPsfMetrics(el, data.metrics || {}, data.hit || {});
   } catch (err) {
+    if (reqSeq !== STATE.psfSeq) return;
     dom.psfImgBox.innerHTML = `<span style="font-family:var(--mono);font-size:11px;color:var(--danger)">PSF ERROR: ${escHtml(err.message)}</span>`;
   } finally {
-    STATE.psfLoading = false;
-    dom.btnRefreshPsf.disabled = false;
-    dom.btnRefreshPsf.textContent = 'Refresh FFT';
+    if (reqSeq === STATE.psfSeq) {
+      STATE.psfLoading = false;
+      dom.btnRefreshPsf.disabled = false;
+      dom.btnRefreshPsf.textContent = 'Refresh FFT';
+    }
   }
 }
 
@@ -615,6 +622,74 @@ function renderPsfMetrics(el, m, hit) {
   dom.psfMetricsGrid.innerHTML = cards.map(([k, v]) =>
     `<div class="psf-mcard"><div class="mk">${escHtml(k)}</div><div class="mv">${escHtml(v)}</div></div>`
   ).join('');
+  if (dom.psfFootnote) {
+    const up = m.upstream_zernike || {};
+    const hasUp = Object.values(up).some(v => Math.abs(Number(v) || 0) > 1e-4);
+    const hasDm = (STATE.scene.elements || []).some(e => e.type === 'deformable_mirror');
+    if (hasUp) {
+      const srcTag = hasDm ? 'Fixed-pupil DM coupling active' : 'Fixed-pupil upstream wavefront active';
+      dom.psfFootnote.textContent =
+        `${srcTag} | Upstream Zernike (rad): def=${fmtNum(up.defocus_rad, 2)}, ast=${fmtNum(up.astig_rad, 2)}, ` +
+        `ast45=${fmtNum(up.astig45_rad, 2)}, coma=${fmtNum(up.coma_rad, 2)}, sph=${fmtNum(up.spherical_rad, 2)} | ` +
+        `Pupil energy ratio=${fmtNum(m.pupil_energy_ratio ?? 1, 4)}`;
+    } else {
+      dom.psfFootnote.textContent =
+        'Left: Diffraction-limited Airy PSF. Right: Zernike-aberrated PSF on fixed upstream pupil (click Close DM Loop or adjust Zernike weights in Inspector).';
+    }
+  }
+}
+
+async function runOptimizeLayout(goal, extraParams = {}) {
+  const btn = goal === 'dm_strehl' ? dom.btnCloseDmLoop : null;
+  const startRev = STATE.sceneRev;
+  if (btn) { btn.disabled = true; btn.textContent = 'Optimizing...'; }
+  setStatus(`OPTIMIZING LAYOUT (${goal})...`);
+  try {
+    const res = await fetch('/api/optimize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scene: STATE.scene, goal, ...extraParams }),
+    });
+    const data = await res.json();
+    if (STATE.sceneRev !== startRev) {
+      setStatus('OPTIMIZER RESULT DISCARDED (SCENE CHANGED IN FLIGHT)');
+      return;
+    }
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!data.ok) {
+      setStatus(`OPTIMIZER ABORTED: ${data.error || 'Unable to converge'}`);
+      appendCopilotLog(`[OPTIMIZER | ${goal}] Aborted: ${data.error || 'Unable to converge'}`, 'warn');
+      return;
+    }
+    pushUndoSnapshot();
+    STATE.scene = data.scene;
+    if (data.trace) STATE.trace = data.trace;
+    STATE.psfCacheKey = '';
+    onSceneChanged(false, false);
+    updateDerivedUI();
+    if (data.psf_after && dom.psfImgBox) {
+      const psf = data.psf_after;
+      if (psf.png_base64) {
+        const src = psf.png_base64.startsWith('data:') ? psf.png_base64 : `data:image/png;base64,${psf.png_base64}`;
+        dom.psfImgBox.innerHTML = `<img src="${src}" alt="2D FFT Focal PSF (Airy vs Conjugated)" />`;
+      }
+      const focusEl = (STATE.scene.elements || []).find(e => e.id === data.focus_id);
+      const focusHit = (STATE.trace && STATE.trace.hits) ? STATE.trace.hits.find(h => h.element_id === data.focus_id) : {};
+      if (focusEl && dom.psfElemSelect) dom.psfElemSelect.value = focusEl.id;
+      renderPsfMetrics(focusEl || {}, psf.metrics || {}, focusHit || {});
+    }
+    const msg = data.message || `Optimized (${goal})`;
+    setStatus(`OPTIMIZER OK // ${msg}`);
+    appendCopilotLog(`[OPTIMIZER | ${goal}] ${msg}`, 'ok');
+  } catch (err) {
+    setStatus(`OPTIMIZER ERROR: ${err.message}`);
+    appendCopilotLog(`[OPTIMIZER ERROR] ${err.message}`, 'err');
+  } finally {
+    if (btn) {
+      btn.textContent = 'Close DM Loop';
+      updatePsfSelector();
+    }
+  }
 }
 
 async function triggerExport(endpoint, payload, fallbackName) {
@@ -652,6 +727,7 @@ async function triggerExport(endpoint, payload, fallbackName) {
 // UI UPDATES (SCENE TREE, INSPECTOR, BOM TABLE, PROFILE CHART)
 // =========================================================================
 function onSceneChanged(immediateTrace = false, skipLivePush = false) {
+  STATE.sceneRev++;
   renderSceneTree();
   renderInspector();
   updatePsfSelector();
@@ -856,6 +932,13 @@ function updatePsfSelector() {
   } else if (focusElems.some(e => e.id === cur)) {
     dom.psfElemSelect.value = cur;
   }
+  if (dom.btnCloseDmLoop) {
+    const hasDm = (STATE.scene.elements || []).some(e => e.type === 'deformable_mirror');
+    dom.btnCloseDmLoop.disabled = !hasDm || !focusElems.length;
+    dom.btnCloseDmLoop.title = hasDm
+      ? 'Closed-loop DM Zernike conjugation on fixed pupil'
+      : 'Add a Deformable Mirror (DM) upstream of a focusing optic to close the AO loop';
+  }
   updateDetectorSelectors();
 }
 
@@ -932,13 +1015,13 @@ function renderInspector() {
           <label class="insp-lbl">Scene Name</label>
           <input class="insp-inp" id="tblName" type="text" value="${escHtml(STATE.scene.name || '')}" />
           <label class="insp-lbl">Width (mm)</label>
-          <input class="insp-inp" id="tblW" type="number" step="25" min="200" max="6000" value="${t.width_mm}" />
+          <input class="insp-inp" id="tblW" type="number" step="25" min="200" max="6000" value="${escHtml(t.width_mm)}" />
           <label class="insp-lbl">Height (mm)</label>
-          <input class="insp-inp" id="tblH" type="number" step="25" min="200" max="4000" value="${t.height_mm}" />
+          <input class="insp-inp" id="tblH" type="number" step="25" min="200" max="4000" value="${escHtml(t.height_mm)}" />
           <label class="insp-lbl">Hole Grid (mm)</label>
-          <input class="insp-inp" id="tblG" type="number" step="5" min="5" max="100" value="${t.grid_mm || 25}" />
+          <input class="insp-inp" id="tblG" type="number" step="5" min="5" max="100" value="${escHtml(t.grid_mm || 25)}" />
           <label class="insp-lbl">Hotspot (×)</label>
-          <input class="insp-inp" id="tblHotspot" type="number" step="0.1" min="1.0" max="10.0" value="${hsVal}" title="Near-field modulation factor (1.0 ideal, 1.5 lab, 2.0 conservative)" />
+          <input class="insp-inp" id="tblHotspot" type="number" step="0.1" min="1.0" max="10.0" value="${escHtml(hsVal)}" title="Near-field modulation factor (1.0 ideal, 1.5 lab, 2.0 conservative)" />
           <label class="insp-lbl">LIDT Mode</label>
           <select class="insp-sel" id="tblLidtMode">
             <option value="1-on-1" ${lmVal !== 'S-on-1' ? 'selected' : ''}>1-on-1 (Single Shot)</option>
@@ -975,7 +1058,7 @@ function renderInspector() {
   const meta = TYPE_META[el.type] || { name: el.type };
 
   const otherElems = (STATE.scene.elements || []).filter(o => o.id !== el.id && o.type !== 'chamber');
-  const aimOptions = otherElems.map(o => `<option value="${escHtml(o.id)}">${escHtml(o.label)} (${o.x}, ${o.y})</option>`).join('');
+  const aimOptions = otherElems.map(o => `<option value="${escHtml(o.id)}">${escHtml(o.label)} (${escHtml(o.x)}, ${escHtml(o.y)})</option>`).join('');
 
   // Build type-specific param rows
   const paramRows = [];
@@ -1022,6 +1105,20 @@ function renderInspector() {
   } else if (el.type === 'd_mirror') {
     addP('cut_fraction', 'D-Cut Frac', 'number', '0.05');
     addP('reflectivity_pct', 'Reflect (%)', 'number', '0.2');
+  } else if (el.type === 'deformable_mirror') {
+    addP('reflectivity_pct', 'Reflect (%)', 'number', '0.2');
+    addP('defocus_rad', 'DM Defocus (rad)', 'number', '0.05');
+    addP('astig_rad', 'DM Astig 0° (rad)', 'number', '0.05');
+    addP('astig45_rad', 'DM Astig 45° (rad)', 'number', '0.05');
+    addP('coma_rad', 'DM Coma (rad)', 'number', '0.05');
+    addP('spherical_rad', 'DM Spherical (rad)', 'number', '0.05');
+  } else if (el.type === 'focusing_mirror') {
+    addP('reflectivity_pct', 'Reflect (%)', 'number', '0.2');
+    addP('defocus_rad', 'Defocus (rad)', 'number', '0.05');
+    addP('astig_rad', 'Astig 0° (rad)', 'number', '0.05');
+    addP('astig45_rad', 'Astig 45° (rad)', 'number', '0.05');
+    addP('coma_rad', 'Coma (rad)', 'number', '0.05');
+    addP('spherical_rad', 'Spherical (rad)', 'number', '0.05');
   } else if (el.type === 'pbs') {
     addP('T_p_pct', 'P Trans (%)', 'number', '0.5');
     addP('R_s_pct', 'S Refl (%)', 'number', '0.5');
@@ -1062,7 +1159,8 @@ function renderInspector() {
     addP('oaa_deg', 'OAA (°)', 'number', '5');
     addP('deflect_sign', 'Sign (+1/-1)', 'number', '2');
     addP('defocus_rad', 'Defocus (rad)', 'number', '0.05');
-    addP('astig_rad', 'Astigmatism (rad)', 'number', '0.05');
+    addP('astig_rad', 'Astig 0° (rad)', 'number', '0.05');
+    addP('astig45_rad', 'Astig 45° (rad)', 'number', '0.05');
     addP('coma_rad', 'Coma (rad)', 'number', '0.05');
     addP('spherical_rad', 'Spherical (rad)', 'number', '0.05');
   } else if (el.type === 'beamsplitter') {
@@ -1079,7 +1177,8 @@ function renderInspector() {
     addP('is_objective', 'Objective', 'bool');
     addP('transmission_pct', 'Trans. (%)', 'number', '0.5');
     addP('defocus_rad', 'Defocus (rad)', 'number', '0.05');
-    addP('astig_rad', 'Astigmatism (rad)', 'number', '0.05');
+    addP('astig_rad', 'Astig 0° (rad)', 'number', '0.05');
+    addP('astig45_rad', 'Astig 45° (rad)', 'number', '0.05');
     addP('coma_rad', 'Coma (rad)', 'number', '0.05');
     addP('spherical_rad', 'Spherical (rad)', 'number', '0.05');
   } else if (el.type === 'camera' || el.type === 'target') {
@@ -1108,22 +1207,22 @@ function renderInspector() {
         <label class="insp-lbl">Label</label>
         <input class="insp-inp" data-field="label" type="text" value="${escHtml(el.label || '')}" />
         <label class="insp-lbl">X (mm)</label>
-        <input class="insp-inp" data-field="x" type="number" step="1" value="${el.x}" />
+        <input class="insp-inp" data-field="x" type="number" step="1" value="${escHtml(el.x)}" />
         <label class="insp-lbl">Y (mm)</label>
-        <input class="insp-inp" data-field="y" type="number" step="1" value="${el.y}" />
-        <label class="insp-lbl">${angleTitle}</label>
-        <input class="insp-inp" data-field="angle_deg" type="number" step="0.5" value="${el.angle_deg}" />
+        <input class="insp-inp" data-field="y" type="number" step="1" value="${escHtml(el.y)}" />
+        <label class="insp-lbl">${escHtml(angleTitle)}</label>
+        <input class="insp-inp" data-field="angle_deg" type="number" step="0.5" value="${escHtml(el.angle_deg)}" />
         <label class="insp-lbl">Diameter (mm)</label>
-        <input class="insp-inp" data-field="diameter_mm" type="number" step="0.5" min="2" value="${el.diameter_mm ?? 50.8}" />
+        <input class="insp-inp" data-field="diameter_mm" type="number" step="0.5" min="2" value="${escHtml(el.diameter_mm ?? 50.8)}" />
         <label class="insp-lbl">Clear Ap. (mm)</label>
-        <input class="insp-inp" data-field="clear_aperture_mm" type="number" step="0.5" min="1" value="${el.clear_aperture_mm ?? 45.0}" />
+        <input class="insp-inp" data-field="clear_aperture_mm" type="number" step="0.5" min="1" value="${escHtml(el.clear_aperture_mm ?? 45.0)}" />
         <label class="insp-lbl">Thickness (mm)</label>
-        <input class="insp-inp" data-field="thickness_mm" type="number" step="0.5" min="1" value="${el.thickness_mm ?? 8.0}" />
+        <input class="insp-inp" data-field="thickness_mm" type="number" step="0.5" min="1" value="${escHtml(el.thickness_mm ?? 8.0)}" />
         <label class="insp-lbl">Focal f (mm)</label>
-        <input class="insp-inp" data-field="focal_length_mm" type="number" step="5" placeholder="null (flat)" value="${el.focal_length_mm ?? ''}" />
+        <input class="insp-inp" data-field="focal_length_mm" type="number" step="5" placeholder="null (flat)" value="${escHtml(el.focal_length_mm ?? '')}" />
         ${eflSnapRowHtml}
         <label class="insp-lbl">LIDT (J/cm²)</label>
-        <input class="insp-inp" data-field="lidt_j_cm2" type="number" step="0.05" min="0.001" value="${el.lidt_j_cm2 ?? 1.0}" />
+        <input class="insp-inp" data-field="lidt_j_cm2" type="number" step="0.05" min="0.001" value="${escHtml(el.lidt_j_cm2 ?? 1.0)}" />
       </div>
     </div>
 
@@ -2919,6 +3018,7 @@ function bindCanvasEvents() {
           }
           el.x = nx;
           el.y = ny;
+          STATE.sceneRev++;
           renderInspector();
           scheduleTrace(false);
           renderAll();
@@ -2934,6 +3034,7 @@ function bindCanvasEvents() {
         if (e.shiftKey) deg = Math.round(deg / 5) * 5;
         else deg = Math.round(deg * 2) / 2;
         el.angle_deg = normAngle(deg);
+        STATE.sceneRev++;
         STATE.dragChanged = true;
         renderInspector();
         scheduleTrace(false);
@@ -3060,7 +3161,7 @@ function init() {
     'elemCountTag', 'sceneTree', 'rulerTop', 'rulerLeft', 'canvasWrap', 'benchCanvas',
     'hudCoord', 'hudHole', 'hudZoom', 'hudOpl', 'beamVisBadge', 'measureHud',
     'inspSelTag', 'inspectorBody', 'dockAlertBadge', 'dockFocusBadge', 'dockCopilotBadge', 'dockSummaryText', 'btnToggleDock',
-    'profileCanvas', 'profileStats', 'bomTbody', 'psfImgBox', 'psfElemSelect', 'btnRefreshPsf', 'psfMetricsGrid',
+    'profileCanvas', 'profileStats', 'bomTbody', 'psfImgBox', 'psfElemSelect', 'btnCloseDmLoop', 'btnRefreshPsf', 'psfMetricsGrid', 'psfFootnote',
     'copilotMode', 'copilotPrompt', 'btnRunCopilot', 'copilotLlmCfg', 'llmBaseUrl', 'llmModel', 'llmApiKey', 'copilotLog',
     'dockTolBadge', 'btnRunTol', 'tolDetSelect', 'tolSigmaAng', 'tolSigmaPos', 'tolTrials', 'tolKpiBox', 'tolTopTag', 'tolRmsTag', 'tolTornadoCanvas', 'tolScatterCanvas',
     'dockBcBadge', 'btnBcUpload', 'btnBcSample', 'fileBcInput', 'bcDetSelect', 'bcPixelUm', 'bcImgBox', 'btnBcAxisX', 'btnBcAxisY', 'bcSliceCanvas', 'bcMetricsBox',
@@ -3285,6 +3386,11 @@ function init() {
     setTimeout(() => { renderAll(); renderProfileChart(); }, 20);
   });
 
+  if (dom.btnCloseDmLoop) {
+    dom.btnCloseDmLoop.addEventListener('click', () => {
+      runOptimizeLayout('dm_strehl', { detector_id: dom.psfElemSelect ? dom.psfElemSelect.value : null });
+    });
+  }
   dom.btnRefreshPsf.addEventListener('click', () => refreshFocalPsf(true));
   dom.psfElemSelect.addEventListener('change', () => refreshFocalPsf(true));
 

@@ -15,7 +15,7 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![4f Spatial Filter & 2x Relay Telescope (Dark Theme)](docs/preview_4f_dark.png) | ![90-deg OAP Ultrafast Focusing Beamline (Paper Theme)](docs/preview_oap_paper.png) |
 
-### Interactive CAD UI, Ultrafast Dispersion, Polarization Circuits, Polychromatic Fans, Monte Carlo Tolerance & Raw Beam Compare (v1.3–v1.8)
+### Interactive CAD UI, Ultrafast Dispersion, Polarization Circuits, Polychromatic Fans, Closed-Loop DM Optimizer & Raw Beam Compare (v1.3–v1.9)
 
 | High-Contrast 1:1 Beam Envelope & Standard EFL Snap | 3× Vis Toggle & Collimation-Preserving AI Copilot Snap |
 |---|---|
@@ -33,9 +33,9 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![Raw-Data Measured Beam Profile Upload vs Simulated ABCD Gaussian](docs/ui_v16_beam_compare.png) | ![PBS + QWP Polarization Isolator, D-Cut Pickoff and Camera Nyquist Audit](docs/ui_v17_pbs_isolator_dcut.png) |
 
-| Polychromatic Multi-Wavelength Dispersion Fan, Spatial Chirp & Pulse-Front Tilt (`POLY`, `v1.8`) |
-|---|
-| ![Polychromatic Multi-Wavelength Dispersion Fan in Treacy Compressor](docs/ui_v18_polychromatic_fan.png) |
+| Polychromatic Multi-Wavelength Dispersion Fan & PFT (`POLY`, `v1.8`) | Closed-Loop DM Zernike Conjugation & Layout Optimizer (`v1.9`) |
+|---|---|
+| ![Polychromatic Multi-Wavelength Dispersion Fan in Treacy Compressor](docs/ui_v18_polychromatic_fan.png) | ![Closed-Loop Deformable Mirror Zernike Conjugation and Strehl=1.000 Focal PSF](docs/ui_v19_dm_optimizer.png) |
 
 ---
 
@@ -50,8 +50,9 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
   - **Jones Polarization Circuits (`pbs`, `waveplate`, Fresnel Brewster)**: Exact 2×2 complex Jones calculus (`P`/`S`/`±45°`/`RCP`/`LCP`), zero-order `QWP`/`HWP` retarders (with reciprocal vs. non-reciprocal forward/return pass geometry), polarizing beamsplitter cubes (`T_p`/`R_s` + extinction ratio leakage tracking), and signed air-dielectric Fresnel amplitudes (`r_s`, `r_p` with exact Brewster-angle phase reversal).
   - **D-Cut Pickoff Clearance, 1st-Order AR Ghost Focus, Camera Nyquist & Multi-Shot `S-on-1` / Hotspot LIDT**: Sharp-edge `d_mirror` pickoff geometry & custom mount footprints, upstream AR ghost-focus & laser-feedback hazard auditing (passing through open apertures), dual-axis camera diffraction/speckle Nyquist sampling (`λ·f/# / p`), and near-field `hotspot_factor` + `S-on-1` multi-shot fatigue LIDT margin controls (protected by LLM anti-cheating invariants).
   - Real-time clear-aperture clipping (including decentered ray offset & sagittal width, `WARN > 75%`, `DANGER ≥ 125%`), native CW irradiance ($I = 2P/(\pi w_t w_s)$) vs. pulsed surface fluence ($\mathrm{J/cm^2}$) and LIDT percentage, peak focal intensity ($\mathrm{W/cm^2}$), normalized vector potential $a_0$, and 2D OBB mechanical mount-collision / passing beam-edge clearance auditing.
-- **Live 2D-FFT Focal-Plane PSF & Strehl Analyzer**
-  - Side-by-side 128×128 2D-FFT comparison of diffraction-limited Airy PSF vs. Zernike-aberrated focal PSF (Defocus, Astigmatism, Coma, Spherical) with Strehl ratio, RMS wavefront error, Airy radius ($1.22\lambda f/D$), and encircled energy radii ($EE_{50}$, $EE_{80}$).
+- **Live 2D-FFT Focal-Plane PSF, Parity-Aware DM Wavefront Coupling & Deterministic Layout Optimizer (`Tab 3`, `/api/optimize`, MCP)**
+  - Side-by-side 128×128 2D-FFT comparison of diffraction-limited Airy PSF vs. Zernike-aberrated focal PSF (Defocus, Astigmatism 0°/45°, Coma, Spherical) on a strictly fixed upstream pupil amplitude $|A_{\text{pupil}}(k_\perp)|$, propagating cumulative upstream `deformable_mirror` wavefronts with exact in-plane reflection parity inversion (`Astig 45°`, `Coma`) across multi-mirror trains.
+  - One-click **fail-closed deterministic layout optimizer** (`POST /api/optimize`, Copilot `optimize gdd` / `optimize dm` / `optimize beam <mm>`, MCP `optimize_layout`): tunes parallel Treacy grating-pair slant separation to $|{\rm GDD}| < 1\ \mathrm{fs}^2$ with rigid downstream translation, closes deformable-mirror adaptive optics loops to Strehl `1.000` (clamped at `±10 rad` actuator stroke), and retunes 2-lens Keplerian/Galilean relays (with optional standard catalog EFL snapping).
 - **Alignment Sensitivity Tornado & Monte Carlo Tolerance Analyzer (`Tab 5`, `/api/tolerance`, MCP)**
   - Deterministic per-element angular (`±0.05°`) and positional (`±0.5 mm`) Jacobian tornado ranking (`mm/mrad` beam wander + fixed-pupil $k$-space Strehl drop on focusing optics/OAPs) paired with reproducible simultaneous Gaussian Monte Carlo trials (`N = 10–500`), live 2D detector-wander scatter plotting, hit/safety pass rates, and RMS/P95 wander statistics.
 - **Raw-Data Measured Beam Profile Upload & ABCD Comparison (`Tab 6`, `/api/beam-compare`)**

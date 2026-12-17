@@ -600,6 +600,11 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "lidt_j_cm2": 0.8,
                 "params": {
                     "reflectivity_pct": 98.5,
+                    "defocus_rad": 0.0,
+                    "astig_rad": 0.0,
+                    "astig45_rad": 0.0,
+                    "coma_rad": 0.0,
+                    "spherical_rad": 0.0,
                     "part_hint": "Continuous-Facesheet Piezo/Voice-Coil Deformable Mirror",
                 },
             },

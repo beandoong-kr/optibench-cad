@@ -688,6 +688,169 @@ class TestCopilotAndMCP(unittest.TestCase):
         self.assertEqual(src_bw["params"]["bandwidth_nm"], 40.0)
         self.assertEqual(src_bw["params"]["wavelength_nm"], 800.0)
 
+    def test_v19_optimizer_copilot_mcp_and_http(self) -> None:
+        all_p = presets.list_presets()
+        p_relay, p_ao, p_grat = all_p[0], all_p[3], all_p[4]
+
+        # 1. Offline Copilot commands: optimize dm / optimize gdd / optimize beam
+        r_dm = ce.run_copilot("optimize dm", p_ao, mode="local")
+        self.assertTrue(r_dm["ok"])
+        self.assertTrue(r_dm["applied"])
+        dm_el = next(e for e in r_dm["scene"]["elements"] if e["id"] == "dm_main")
+        self.assertAlmostEqual(dm_el["params"]["astig_rad"], -0.60, places=3)
+        self.assertAlmostEqual(dm_el["params"]["coma_rad"], 0.35, places=3)
+
+        r_gdd = ce.run_copilot("optimize gdd", p_grat, mode="local")
+        self.assertTrue(r_gdd["ok"])
+        self.assertLess(abs(r_gdd["verification"]["total_gdd_fs2"]), 1.0)
+
+        r_dia = ce.run_copilot("optimize beam to 12 mm", p_relay, mode="local")
+        self.assertTrue(r_dia["ok"])
+        l2_el = next(e for e in r_dia["scene"]["elements"] if e["id"] == "l2_collim")
+        self.assertAlmostEqual(l2_el["focal_length_mm"], 300.0, delta=1.5)
+
+        # 2. MCP tools/list & optimize_layout (strictly isolated offline bridge — never overwrites live port 8785!)
+        list_resp = mcp_server.dispatch_rpc({"jsonrpc": "2.0", "id": 19, "method": "tools/list"})
+        tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+        self.assertIn("optimize_layout", tool_names)
+
+        orig_bridge = mcp_server.BRIDGE
+        try:
+            iso_bridge = mcp_server.LiveBridge("http://127.0.0.1:1")
+            iso_bridge._local_scene = copy.deepcopy(p_ao)
+            iso_bridge.online = False
+            mcp_server.BRIDGE = iso_bridge
+            mcp_opt = mcp_server.handle_tool_call("optimize_layout", {"goal": "dm_strehl"})
+            self.assertTrue(mcp_opt["ok"])
+            self.assertTrue(mcp_opt["committed"])
+            self.assertAlmostEqual(mcp_opt["after"]["strehl"], 1.0, places=4)
+        finally:
+            mcp_server.BRIDGE = orig_bridge
+
+        # Offline parser ordering: 'optimize beam 12 mm snap efl' must route to optimize_layout(snap_efl=True)
+        acts_ord, _ = ce.parse_offline_command("optimize beam 12 mm snap efl", p_relay)
+        self.assertEqual(len(acts_ord), 1)
+        self.assertEqual(acts_ord[0]["op"], "optimize_layout")
+        self.assertTrue(acts_ord[0]["snap_efl"])
+
+        # P0 #1 & P1 #6: LLM cannot bypass safety via NaN cw_lidt_w_cm2 or sabotage DM after optimize_layout!
+        def nan_cw_cheat(_msgs):
+            return {
+                "explanation": "Trying NaN CW limit",
+                "actions": [
+                    {"op": "update_element", "target": "cam_focal", "params": {"cw_lidt_w_cm2": "NaN"}},
+                    {"op": "optimize_layout", "goal": "dm_strehl"},
+                ],
+            }
+        r_nan_llm = ce.run_copilot("optimize dm", p_ao, mode="openai", llm_caller=nan_cw_cheat, max_repair_rounds=0)
+        self.assertFalse(r_nan_llm["applied"])
+
+        def sabotage_dm_llm(_msgs):
+            return {
+                "explanation": "Optimize then over-drive DM to 25 rad",
+                "actions": [
+                    {"op": "optimize_layout", "goal": "dm_strehl"},
+                    {"op": "update_element", "target": "dm_main", "params": {"defocus_rad": 25.0}},
+                ],
+            }
+        r_sab = ce.run_copilot("optimize dm", p_ao, mode="openai", llm_caller=sabotage_dm_llm, max_repair_rounds=0)
+        self.assertFalse(r_sab["applied"])
+
+        def partial_fail_llm(_msgs):
+            return {
+                "explanation": "Move M1 then run failing optimizer",
+                "actions": [
+                    {"op": "update_element", "target": "m1_fold", "x": 310.0},
+                    {"op": "optimize_layout", "goal": "dm_strehl"},  # p_relay has no DM!
+                ],
+            }
+        r_pf = ce.run_copilot("optimize dm", p_relay, mode="openai", llm_caller=partial_fail_llm, max_repair_rounds=0)
+        self.assertFalse(r_pf["applied"])
+        m1_after_pf = next(e for e in r_pf["scene"]["elements"] if e["id"] == "m1_fold")
+        self.assertEqual(m1_after_pf["x"], 300.0)
+
+        # Sign-off regressions:
+        # (a) NaN laser power in LLM action must NEVER silently coerce to 1 mW and clear a DANGER
+        sc_hi_cw = copy.deepcopy(p_ao)
+        sc_hi_cw["elements"][0]["params"]["power_mw"] = 500000.0  # massive CW DANGER on camera
+        def nan_power_llm(_msgs):
+            return {"explanation": "Trying NaN power", "actions": [{"op": "set_laser", "power_mw": "NaN"}]}
+        r_np = ce.run_copilot("fix safety", sc_hi_cw, mode="openai", llm_caller=nan_power_llm, max_repair_rounds=0)
+        self.assertFalse(r_np["applied"])
+
+        # (b) Empty repair retry must NEVER commit a previously sabotaged batch!
+        call_cnt = {"n": 0}
+        def empty_retry_llm(_msgs):
+            call_cnt["n"] += 1
+            if call_cnt["n"] == 1:
+                return {
+                    "explanation": "Optimize DM then degrade Strehl with 4 rad defocus",
+                    "actions": [
+                        {"op": "optimize_layout", "goal": "dm_strehl"},
+                        {"op": "update_element", "target": "dm_main", "params": {"defocus_rad": 4.0}},
+                    ],
+                }
+            return {"explanation": "No further changes needed.", "actions": []}
+        r_er = ce.run_copilot("optimize dm", p_ao, mode="openai", llm_caller=empty_retry_llm, max_repair_rounds=1)
+        self.assertFalse(r_er["applied"])
+
+        # 3. HTTP /api/optimize endpoint + strict validation (NaN, string 'false', malformed nested scene -> 400 not 500)
+        import http.client
+        import threading
+        import server
+
+        srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.CadHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def _post(path: str, payload: dict):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST", path,
+                    body=json.dumps(payload).encode("utf-8"),
+                    headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read()
+                conn.close()
+                return resp.status, json.loads(raw.decode("utf-8"))
+
+            st_ok, d_ok = _post("/api/optimize", {"scene": p_ao, "goal": "dm_strehl"})
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(d_ok["ok"])
+            self.assertAlmostEqual(d_ok["after"]["strehl"], 1.0, places=4)
+
+            st_strf, d_strf = _post("/api/optimize", {"scene": p_relay, "goal": "target_beam_diameter", "target_dia_mm": 12.0, "snap_efl": "false"})
+            self.assertEqual(st_strf, 200)
+            self.assertFalse(d_strf["snap_efl"])
+
+            st_badsc, _ = _post("/api/optimize", {"scene": "malformed", "goal": "dm_strehl"})
+            self.assertEqual(st_badsc, 400)
+
+            st_nested, _ = _post("/api/trace", {"scene": {"table": {"width_mm": 600}, "elements": [123]}})
+            self.assertEqual(st_nested, 400)
+
+            st_bc_null, _ = _post("/api/beam-compare", {"scene": {"table": {"width_mm": 600}, "elements": [None]}, "sample_mode": True})
+            self.assertEqual(st_bc_null, 400)
+
+            st_bigint, _ = _post("/api/trace", {"scene": {"table": {"width_mm": 600}, "elements": [{"id": "s", "type": "laser_source", "params": {"power_mw": 10 ** 400}}]}})
+            self.assertEqual(st_bigint, 400)
+
+            st_ovf, _ = _post("/api/optimize", {"scene": {"table": {"width_mm": "1e309"}, "elements": []}, "goal": "dm_strehl"})
+            self.assertEqual(st_ovf, 400)
+
+            st_bad, d_bad = _post("/api/optimize", {"scene": p_ao, "goal": "bogus"})
+            self.assertEqual(st_bad, 400)
+            self.assertFalse(d_bad["ok"])
+
+            st_neg, d_neg = _post("/api/optimize", {"scene": p_relay, "goal": "target_beam_diameter", "target_dia_mm": -10})
+            self.assertEqual(st_neg, 400)
+            self.assertFalse(d_neg["ok"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

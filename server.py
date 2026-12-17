@@ -255,7 +255,7 @@ class CadHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _send_json(self, obj: Any, status: int = 200) -> None:
-        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        raw = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self._send_bytes(raw, "application/json; charset=utf-8", status=status)
 
     def _read_json_body(self) -> Dict[str, Any]:
@@ -326,8 +326,8 @@ class CadHandler(BaseHTTPRequestHandler):
                 codex_ready = False
             self._send_json({
                 "ok": True,
-                "app": "OptiBench CAD v1.6",
-                "version": "1.6.1",
+                "app": "OptiBench CAD v1.9",
+                "version": "1.9.0",
                 "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,
@@ -398,7 +398,14 @@ class CadHandler(BaseHTTPRequestHandler):
 
                 prompt = str(body.get("prompt") or "")
                 mode = str(body.get("mode") or "local")
-                scene = body.get("scene") if isinstance(body.get("scene"), dict) else _ensure_live_scene()["scene"]
+                if "scene" in body and body["scene"] is not None:
+                    if not isinstance(body["scene"], dict):
+                        raise ValueError("Field 'scene' must be a JSON object.")
+                    scene = body["scene"]
+                else:
+                    scene = _ensure_live_scene()["scene"]
+                import physics_engine  # type: ignore
+                physics_engine.validate_scene_structure_and_finiteness(scene)
                 llm_cfg = body.get("llm_config") if isinstance(body.get("llm_config"), dict) else {}
                 direct_acts = body.get("actions") if isinstance(body.get("actions"), list) else None
                 res = copilot_engine.run_copilot(
@@ -412,6 +419,8 @@ class CadHandler(BaseHTTPRequestHandler):
                     ver = _set_live_scene(res["scene"], updated_by="copilot", note=prompt[:80])
                     res["live_version"] = ver
                 self._send_json(res, status=200 if res.get("ok") else 400)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:
                 self._send_error_json(exc, 500)
             return
@@ -420,9 +429,17 @@ class CadHandler(BaseHTTPRequestHandler):
             try:
                 import physics_engine  # type: ignore
 
-                scene = body.get("scene") if isinstance(body.get("scene"), dict) else body
+                if "scene" in body and body["scene"] is not None:
+                    if not isinstance(body["scene"], dict):
+                        raise ValueError("Field 'scene' must be a JSON object.")
+                    scene = body["scene"]
+                else:
+                    scene = body
+                physics_engine.validate_scene_structure_and_finiteness(scene)
                 result = physics_engine.trace_scene(scene)
                 self._send_json(result)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:
                 self._send_error_json(exc, 500)
             return
@@ -438,6 +455,7 @@ class CadHandler(BaseHTTPRequestHandler):
                 focus_types = ("lens", "focusing_mirror", "oap")
 
                 if isinstance(scene, dict):
+                    physics_engine.validate_scene_structure_and_finiteness(scene)
                     elems = scene.get("elements") or []
                     if element is None:
                         if element_id:
@@ -470,6 +488,8 @@ class CadHandler(BaseHTTPRequestHandler):
                     "hit": hit_info or {},
                 }
                 self._send_json(payload)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:
                 self._send_error_json(exc, 500)
             return
@@ -478,7 +498,13 @@ class CadHandler(BaseHTTPRequestHandler):
             try:
                 import physics_engine  # type: ignore
 
-                scene = body.get("scene") if isinstance(body.get("scene"), dict) else _ensure_live_scene()["scene"]
+                if "scene" in body and body["scene"] is not None:
+                    if not isinstance(body["scene"], dict):
+                        raise ValueError("Field 'scene' must be a JSON object.")
+                    scene = body["scene"]
+                else:
+                    scene = _ensure_live_scene()["scene"]
+                physics_engine.validate_scene_structure_and_finiteness(scene)
                 res = physics_engine.run_tolerance_analysis(
                     scene,
                     detector_id=body.get("detector_id"),
@@ -503,7 +529,13 @@ class CadHandler(BaseHTTPRequestHandler):
             try:
                 import physics_engine  # type: ignore
 
-                scene = body.get("scene") if isinstance(body.get("scene"), dict) else None
+                if "scene" in body and body["scene"] is not None:
+                    if not isinstance(body["scene"], dict):
+                        raise ValueError("Field 'scene' must be a JSON object.")
+                    scene = body["scene"]
+                    physics_engine.validate_scene_structure_and_finiteness(scene)
+                else:
+                    scene = None
                 det_id = body.get("detector_id")
                 sim_dx = body.get("sim_dia_x_mm")
                 sim_dy = body.get("sim_dia_y_mm")
@@ -538,7 +570,13 @@ class CadHandler(BaseHTTPRequestHandler):
             try:
                 import physics_engine  # type: ignore
 
-                scene = body.get("scene") if isinstance(body.get("scene"), dict) else _ensure_live_scene()["scene"]
+                if "scene" in body and body["scene"] is not None:
+                    if not isinstance(body["scene"], dict):
+                        raise ValueError("Field 'scene' must be a JSON object.")
+                    scene = body["scene"]
+                else:
+                    scene = _ensure_live_scene()["scene"]
+                physics_engine.validate_scene_structure_and_finiteness(scene)
                 res = physics_engine.trace_polychromatic_fan(
                     scene,
                     bandwidth_nm=body.get("bandwidth_nm"),
@@ -549,6 +587,34 @@ class CadHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": res["error"]}, 400)
                     return
                 self._send_json({"ok": True, **res})
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:
+                self._send_error_json(exc, 500)
+            return
+
+        if path == "/api/optimize":
+            try:
+                import physics_engine  # type: ignore
+
+                if "scene" in body and body["scene"] is not None:
+                    if not isinstance(body["scene"], dict):
+                        raise ValueError("Field 'scene' must be a JSON object.")
+                    scene = body["scene"]
+                else:
+                    scene = _ensure_live_scene()["scene"]
+                goal = body.get("goal")
+                if not goal or not isinstance(goal, str):
+                    raise ValueError("Missing required string field 'goal' (compress_gdd, dm_strehl, or target_beam_diameter).")
+                snap_flag = physics_engine.parse_bool_flag(body.get("snap_efl"), default=False)
+                res = physics_engine.optimize_scene(
+                    scene,
+                    goal=goal,
+                    target_dia_mm=body.get("target_dia_mm"),
+                    snap_efl=snap_flag,
+                    detector_id=body.get("detector_id"),
+                )
+                self._send_json(res, 200)
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:
@@ -630,7 +696,7 @@ class CadHandler(BaseHTTPRequestHandler):
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="OptiBench CAD v1.6 Local Web Server")
+    parser = argparse.ArgumentParser(description="OptiBench CAD v1.9 Local Web Server")
     parser.add_argument("--host", default=HOST, help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=PORT, help="Bind port (default: 8785)")
     args = parser.parse_args()

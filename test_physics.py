@@ -1150,6 +1150,277 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertLess(fa_mfsr["est_strehl"], 0.35)
         self.assertTrue(fa_mfsr["warn_wfe"])
 
+    def test_v19_dm_zernike_parity_fixed_pupil_and_optimizers(self) -> None:
+        all_p = presets.list_presets()
+        p_relay = all_p[0]
+        p_ao = all_p[3]
+        p_grat = all_p[4]
+
+        # 1. Closed-loop DM Strehl recovery on Preset 4 (strictly fixed pupil amplitude |A_pupil|!)
+        r_dm = pe.optimize_scene(p_ao, "dm_strehl")
+        self.assertTrue(r_dm["ok"])
+        self.assertTrue(r_dm["converged"])
+        self.assertLess(r_dm["before"]["strehl"], 0.95)
+        self.assertAlmostEqual(r_dm["after"]["strehl"], 1.0, places=4)
+        self.assertAlmostEqual(r_dm["after"]["wfe_rms_nm"], 0.0, delta=0.1)
+        self.assertAlmostEqual(r_dm["after"]["pupil_energy_ratio"], 1.0, places=5)
+        self.assertFalse(r_dm["stroke_clamped"])
+        # Idempotency check on second pass
+        r_dm2 = pe.optimize_scene(r_dm["scene"], "dm_strehl")
+        self.assertTrue(r_dm2["ok"])
+        self.assertAlmostEqual(r_dm2["after"]["strehl"], 1.0, places=4)
+        self.assertEqual(r_dm2["dm_zernike_rad"], r_dm["dm_zernike_rad"])
+
+        # 2. Reflection parity flip: DM -> reflective OAP (odd modes coma & astig45 invert sign!)
+        ang_dm = pe.compute_auto_aim_angle(0.0, 250.0, 200.0, 550.0, 200.0)
+        sc_dm_oap = {
+            "name": "DM to OAP Parity Test",
+            "table": {"width_mm": 900.0, "height_mm": 600.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 400.0, "angle_deg": -90.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "cw": True, "power_mw": 5.0, "w0_mm": 5.0, "m2": 1.0},
+                },
+                {
+                    "id": "dm1", "type": "deformable_mirror", "label": "DM1", "x": 100.0, "y": 200.0, "angle_deg": 45.0,
+                    "diameter_mm": 50.0, "clear_aperture_mm": 44.0, "thickness_mm": 12.0,
+                    "params": {"reflectivity_pct": 99.0},
+                },
+                {
+                    "id": "oap1", "type": "oap", "label": "OAP1", "x": 500.0, "y": 200.0, "angle_deg": 135.0,
+                    "diameter_mm": 76.2, "clear_aperture_mm": 70.0, "thickness_mm": 16.0, "focal_length_mm": 250.0,
+                    "params": {
+                        "efl_mm": 250.0, "oaa_deg": 90.0,
+                        "defocus_rad": 0.50, "astig_rad": -0.40, "astig45_rad": 0.65, "coma_rad": -0.75, "spherical_rad": 0.30,
+                    },
+                },
+                {
+                    "id": "cam1", "type": "camera", "label": "Cam", "x": 500.0, "y": 450.0, "angle_deg": -90.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0, "params": {},
+                },
+            ],
+        }
+        r_par = pe.optimize_scene(sc_dm_oap, "dm_strehl", detector_id="cam1")
+        self.assertTrue(r_par["ok"])
+        self.assertTrue(r_par["converged"])
+        self.assertAlmostEqual(r_par["parity_jacobian"]["defocus_rad"], 1.0, places=3)
+        self.assertAlmostEqual(r_par["parity_jacobian"]["astig45_rad"], -1.0, places=3)
+        self.assertAlmostEqual(r_par["parity_jacobian"]["coma_rad"], -1.0, places=3)
+        self.assertAlmostEqual(r_par["after"]["strehl"], 1.0, places=4)
+        self.assertAlmostEqual(r_par["dm_zernike_rad"]["coma_rad"], -0.75, places=4)
+        self.assertAlmostEqual(r_par["dm_zernike_rad"]["astig45_rad"], 0.65, places=4)
+
+        # 3. Actuator stroke saturation (+/-10 rad)
+        sc_sat = copy.deepcopy(p_ao)
+        for el in sc_sat["elements"]:
+            if el["id"] == "lens_focus":
+                el["params"]["defocus_rad"] = 14.0
+        r_sat = pe.optimize_scene(sc_sat, "dm_strehl")
+        self.assertTrue(r_sat["ok"])
+        self.assertTrue(r_sat["stroke_clamped"])
+        self.assertAlmostEqual(r_sat["dm_zernike_rad"]["defocus_rad"], -10.0, places=4)
+        self.assertLessEqual(r_sat["after"]["strehl"], 1.0001)
+        self.assertGreater(r_sat["after"]["strehl"], r_sat["before"]["strehl"])
+
+        # 4. Treacy grating-pair zero-GDD auto-tuner (perturbed +48,000 fs^2 off optimum!)
+        sc_gdd = copy.deepcopy(p_grat)
+        sc_gdd["elements"][0]["params"]["initial_gdd_fs2"] = 410000.0
+        r_gdd = pe.optimize_scene(sc_gdd, "compress_gdd")
+        self.assertTrue(r_gdd["ok"])
+        self.assertTrue(r_gdd["converged"])
+        self.assertGreater(abs(r_gdd["before"]["total_gdd_fs2"]), 40000.0)
+        self.assertLess(abs(r_gdd["after"]["total_gdd_fs2"]), 1.0)
+        self.assertAlmostEqual(r_gdd["after"]["output_pulse_fs"], 30.0, delta=0.2)
+        self.assertEqual(r_gdd["trace"]["summary"]["blocked_count"], 0)
+        self.assertEqual(r_gdd["trace"]["summary"]["mount_collision_count"], 0)
+        # G1 must remain stationary while G2 + downstream optics translate rigidly
+        g1_before = next(e for e in sc_gdd["elements"] if e["id"] == "g1_comp")
+        g1_after = next(e for e in r_gdd["scene"]["elements"] if e["id"] == "g1_comp")
+        self.assertAlmostEqual(g1_before["x"], g1_after["x"], places=4)
+        self.assertAlmostEqual(g1_before["y"], g1_after["y"], places=4)
+
+        # 5. 2-Lens relay target beam diameter (16 mm -> 12 mm exact + catalog snap + fail-closed DANGER guard)
+        r_dia = pe.optimize_scene(p_relay, "target_beam_diameter", target_dia_mm=12.0)
+        self.assertTrue(r_dia["ok"])
+        self.assertTrue(r_dia["converged"])
+        self.assertAlmostEqual(r_dia["after"]["beam_dia_mm"], 12.0, delta=0.15)
+        self.assertAlmostEqual(r_dia["f2_after_mm"], 300.0, delta=1.0)
+
+        r_snap = pe.optimize_scene(p_relay, "target_beam_diameter", target_dia_mm=11.6, snap_efl=True)
+        self.assertTrue(r_snap["ok"])
+        self.assertEqual(r_snap["f2_after_mm"], 300.0)
+
+        # Fail closed when requested diameter clips the camera aperture into DANGER or overflows table
+        r_overflow = pe.optimize_scene(p_relay, "target_beam_diameter", target_dia_mm=60.0)
+        self.assertFalse(r_overflow["ok"])
+
+        # Invalid parameters raise ValueError
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(p_relay, "unknown_goal")
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(p_relay, "target_beam_diameter", target_dia_mm=-5.0)
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(p_relay, "target_beam_diameter", target_dia_mm=float("nan"))
+
+    def test_v19_codex_p0_p1_p2_regressions(self) -> None:
+        all_p = presets.list_presets()
+        p_relay, p_ao, p_grat = all_p[0], all_p[3], all_p[4]
+
+        # P0 #1: Non-finite NaN lens defocus & NaN CW LIDT rejected cleanly
+        sc_nan = copy.deepcopy(p_ao)
+        for el in sc_nan["elements"]:
+            if el["id"] == "lens_focus":
+                el["params"]["defocus_rad"] = "NaN"
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(sc_nan, "dm_strehl")
+
+        # Non-finite cw_lidt_w_cm2 must never mask a 40,000% CW DANGER as OK
+        sc_cw_nan = {
+            "name": "CW NaN Guard",
+            "table": {"width_mm": 600.0, "height_mm": 300.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 50000.0, "w0_mm": 0.1, "m2": 1.0},
+                },
+                {
+                    "id": "cam", "type": "camera", "label": "Cam", "x": 200.0, "y": 150.0, "angle_deg": 180.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 18.0,
+                    "params": {"cw_lidt_w_cm2": "NaN"},
+                },
+            ],
+        }
+        tr_cw_nan = pe.trace_scene(sc_cw_nan)
+        cam_hit = next(h for h in tr_cw_nan["hits"] if h["element_id"] == "cam")
+        self.assertEqual(cam_hit["status"], "DANGER")
+        self.assertTrue(math.isfinite(cam_hit["lidt_pct"]))
+
+        # P0 #2: Per-element safety check blocks relay trade-off that creates a new camera LIDT DANGER
+        sc_trade = copy.deepcopy(p_relay)
+        sc_trade["elements"][0]["params"]["energy_mj"] = 350.0
+        for el in sc_trade["elements"]:
+            if el["id"] == "cam_exit":
+                el["lidt_j_cm2"] = 0.8
+        # Tightening beam to 6 mm pushes camera fluence over 0.8 J/cm^2 -> must fail closed!
+        r_trade = pe.optimize_scene(sc_trade, "target_beam_diameter", target_dia_mm=6.0)
+        self.assertFalse(r_trade["ok"])
+
+        # P1 #1: 1:1 4f Keplerian relay inverts pupil (x,y)->(-x,-y), flipping coma sign!
+        sc_4f_dm = {
+            "name": "4f Pupil Inversion DM Test",
+            "table": {"width_mm": 1400.0, "height_mm": 500.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 400.0, "angle_deg": -90.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "cw": True, "power_mw": 5.0, "w0_mm": 4.0, "m2": 1.0},
+                },
+                {
+                    "id": "dm", "type": "deformable_mirror", "label": "DM", "x": 100.0, "y": 200.0, "angle_deg": 45.0,
+                    "diameter_mm": 50.0, "clear_aperture_mm": 44.0, "thickness_mm": 12.0, "params": {},
+                },
+                {
+                    "id": "l1", "type": "lens", "label": "L1", "x": 300.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 8.0, "focal_length_mm": 150.0, "params": {},
+                },
+                {
+                    "id": "l2", "type": "lens", "label": "L2", "x": 600.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 8.0, "focal_length_mm": 150.0, "params": {},
+                },
+                {
+                    "id": "l3", "type": "lens", "label": "L3 Focus", "x": 850.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 8.0, "focal_length_mm": 200.0,
+                    "params": {"coma_rad": 0.50, "defocus_rad": 0.30},
+                },
+                {
+                    "id": "cam", "type": "camera", "label": "Cam", "x": 1050.0, "y": 200.0, "angle_deg": 180.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0, "params": {},
+                },
+            ],
+        }
+        r_4f = pe.optimize_scene(sc_4f_dm, "dm_strehl", detector_id="cam")
+        self.assertTrue(r_4f["ok"])
+        self.assertAlmostEqual(r_4f["parity_jacobian"]["coma_rad"], -1.0, places=3)
+        self.assertAlmostEqual(r_4f["parity_jacobian"]["defocus_rad"], 1.0, places=3)
+        self.assertAlmostEqual(r_4f["dm_zernike_rad"]["coma_rad"], 0.50, places=4)
+        self.assertAlmostEqual(r_4f["dm_zernike_rad"]["defocus_rad"], -0.30, places=4)
+        self.assertAlmostEqual(r_4f["after"]["strehl"], 1.0, places=4)
+
+        # P1 #2: Ideal lens with empty params={} must NOT invent fake aberrations
+        sc_ideal = copy.deepcopy(p_ao)
+        for el in sc_ideal["elements"]:
+            if el["id"] == "lens_focus":
+                el["params"] = {"transmission_pct": 99.2}
+        r_ideal = pe.optimize_scene(sc_ideal, "dm_strehl")
+        self.assertTrue(r_ideal["ok"])
+        self.assertAlmostEqual(r_ideal["before"]["strehl"], 1.0, places=4)
+        self.assertTrue(all(abs(v) < 1e-6 for v in r_ideal["dm_zernike_rad"].values()))
+
+        # P1 #3: Unknown detector_id or cam_shwfs (no focusing optic on its path!) must fail closed
+        self.assertFalse(pe.optimize_scene(p_ao, "dm_strehl", detector_id="nonexistent_cam")["ok"])
+        self.assertFalse(pe.optimize_scene(p_ao, "dm_strehl", detector_id="cam_shwfs")["ok"])
+
+        # P1 #4: Non-parallel grating pair must NOT be accepted as a Treacy compressor
+        sc_nonpar = copy.deepcopy(p_grat)
+        for el in sc_nonpar["elements"]:
+            if el["id"] == "g2_comp":
+                el["angle_deg"] = float(el["angle_deg"]) + 10.0
+        self.assertFalse(pe.optimize_scene(sc_nonpar, "compress_gdd")["ok"])
+
+        # P1 #5 & P2 #5: Relay already at target diameter stays unchanged, and snap updates BOM part_hint
+        tr_rel = pe.trace_scene(p_relay)
+        cur_dia = next(h for h in tr_rel["hits"] if h["element_id"] == "cam_exit")["beam_dia_mm"]
+        r_same = pe.optimize_scene(p_relay, "target_beam_diameter", target_dia_mm=cur_dia)
+        self.assertTrue(r_same["ok"])
+        self.assertTrue(r_same["converged"])
+        self.assertEqual(r_same["moved_ids"], [])
+
+        r_snap_bom = pe.optimize_scene(p_relay, "target_beam_diameter", target_dia_mm=12.0, snap_efl=True)
+        self.assertTrue(r_snap_bom["ok"])
+        l2_bom = next(e for e in r_snap_bom["scene"]["elements"] if e["id"] == "l2_collim")
+        self.assertIn("300 mm", l2_bom["params"]["part_hint"])
+
+        # P2 #3: Strict boolean flag parser rejects string 'false' as False
+        self.assertFalse(pe.parse_bool_flag("false"))
+        self.assertFalse(pe.parse_bool_flag("0"))
+        self.assertTrue(pe.parse_bool_flag("true"))
+
+        # Sign-off regressions:
+        # 1. Overflowing string '1e309' caught by finiteness validator
+        sc_ovf = copy.deepcopy(p_ao)
+        sc_ovf["elements"][0]["params"]["power_mw"] = "1e309"
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(sc_ovf, "dm_strehl")
+
+        # 2. Symmetric 4f relay with L2->L3 = 250 mm (> f2=150 mm) must NOT double-flip coma at L2's collimated waist!
+        sc_sym_4f = copy.deepcopy(sc_4f_dm)
+        sc_sym_4f["elements"][4]["x"] = 900.0  # 300 mm after L2(x=600) > f2(150 mm)!
+        sc_sym_4f["elements"][5]["x"] = 1100.0
+        r_sym = pe.optimize_scene(sc_sym_4f, "dm_strehl", detector_id="cam")
+        self.assertTrue(r_sym["ok"])
+        self.assertAlmostEqual(r_sym["parity_jacobian"]["coma_rad"], -1.0, places=3)
+        self.assertAlmostEqual(r_sym["dm_zernike_rad"]["coma_rad"], 0.50, places=4)
+        self.assertAlmostEqual(r_sym["after"]["strehl"], 1.0, places=4)
+
+        # 3. Shared detector in compress_gdd with a second zero-GDD laser must still report true compressor GDD
+        sc_shared = copy.deepcopy(p_grat)
+        sc_shared["elements"][0]["params"]["initial_gdd_fs2"] = 390000.0  # +28,000 fs^2 off-zero
+        for el in sc_shared["elements"]:
+            if el.get("type") in ("camera", "target"):
+                el["diameter_mm"] = 120.0
+                el["clear_aperture_mm"] = 110.0
+        sc_shared["elements"].append({
+            "id": "src_probe", "type": "laser_source", "label": "Zero-GDD Probe", "x": 1150.0, "y": 291.0, "angle_deg": 180.0,
+            "diameter_mm": 20.0, "clear_aperture_mm": 15.0, "thickness_mm": 30.0,
+            "params": {"wavelength_nm": 800.0, "cw": True, "power_mw": 0.5, "w0_mm": 1.0, "m2": 1.0, "initial_gdd_fs2": 0.0},
+        })
+        r_sh = pe.optimize_scene(sc_shared, "compress_gdd")
+        self.assertTrue(r_sh["ok"], msg=f"Shared detector compress_gdd failed: {r_sh.get('error')}")
+        self.assertGreater(abs(r_sh["before"]["total_gdd_fs2"]), 20000.0)
+        self.assertLess(abs(r_sh["after"]["total_gdd_fs2"]), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

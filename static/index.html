@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>OptiBench CAD v1.8 // Open-Source Optical Table CAD &amp; AI Copilot</title>
+  <title>OptiBench CAD v1.9 // Open-Source Optical Table CAD &amp; AI Copilot</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -219,7 +219,10 @@
                 <span style="font-family:var(--mono);font-size:11px;font-weight:700;color:var(--ok);white-space:nowrap">128×128 2D FFT Focal PSF (Airy vs Aberrated)</span>
                 <select id="psfElemSelect" class="insp-sel"></select>
               </div>
-              <button id="btnRefreshPsf" class="tb-btn ok" style="flex-shrink:0">Refresh FFT</button>
+              <div style="display:flex;gap:6px;flex-shrink:0">
+                <button id="btnCloseDmLoop" class="tb-btn accent" title="Closed-loop DM Zernike conjugation on fixed pupil">Close DM Loop</button>
+                <button id="btnRefreshPsf" class="tb-btn ok">Refresh FFT</button>
+              </div>
             </div>
             <div id="psfMetricsGrid" class="psf-metrics-grid"></div>
             <div id="psfFootnote" style="font-family:var(--mono);font-size:10px;color:var(--muted)">
@@ -253,6 +256,8 @@
               <button class="cp-chip" data-cmd="load preset grating">Preset: Grating</button>
               <button class="cp-chip" data-cmd="load preset pbs">Preset: PBS Iso</button>
               <button class="cp-chip" data-cmd="snap efl">Snap Std EFL</button>
+              <button class="cp-chip" data-cmd="optimize gdd">Zero GDD</button>
+              <button class="cp-chip" data-cmd="optimize dm">Optimize DM</button>
               <button class="cp-chip" data-cmd="check ghosts">Audit Ghosts</button>
               <button class="cp-chip" data-cmd="check polychromatic">Polychromatic</button>
               <button class="cp-chip" data-cmd="check tolerance">Monte Carlo Tol</button>

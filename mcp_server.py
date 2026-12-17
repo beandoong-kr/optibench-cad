@@ -36,7 +36,7 @@ import presets as presets_mod
 
 OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.8.0"}
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.9.0"}
 
 
 def _export_root() -> Path:
@@ -187,6 +187,20 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "optimize_layout",
+        "description": "Run the deterministic fail-closed optical layout optimizer on the live bench: 'compress_gdd' (Treacy grating-pair slant separation -> 0 fs^2), 'dm_strehl' (closed-loop DM Zernike conjugation on fixed pupil -> Strehl ~1.0), or 'target_beam_diameter' (2-lens relay f2 & confocal spacing).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "enum": ["compress_gdd", "dm_strehl", "target_beam_diameter"], "description": "Optimization objective."},
+                "target_dia_mm": {"type": "number", "description": "Target exit beam diameter in mm (required when goal='target_beam_diameter')."},
+                "snap_efl": {"type": "boolean", "description": "Snap tuned relay focal length f2 to nearest standard metric catalog EFL (default false)."},
+                "detector_id": {"type": "string", "description": "Optional target detector or focusing optic id."},
+            },
+            "required": ["goal"],
+        },
+    },
+    {
         "name": "export_layout",
         "description": "Export the current optical bench layout as SVG, AutoCAD R12 DXF, or BOM CSV text (optionally saving inside OPTIBENCH_EXPORT_DIR).",
         "inputSchema": {
@@ -226,12 +240,19 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     if name == "run_natural_command":
         sc = BRIDGE.get_scene()
         res = ce.run_copilot(str(args.get("command", "")), sc, mode="local")
-        synced = BRIDGE.push_scene(res["scene"], note=str(args.get("command", ""))[:80]) if res.get("actions") else False
+        log_lines = list(res.get("action_log") or [])
+        opt_aborted = any(
+            ln.startswith("Optimization failed:") or ln.startswith("Optimization aborted")
+            for ln in log_lines
+        )
+        should_sync = bool(res.get("actions")) and (res.get("applied") is not False) and not opt_aborted
+        synced = BRIDGE.push_scene(res["scene"], note=str(args.get("command", ""))[:80]) if should_sync else False
         return {
-            "ok": res["ok"],
+            "ok": res["ok"] and not opt_aborted,
+            "committed": should_sync,
             "synced_to_browser": synced,
             "explanation": res.get("explanation"),
-            "action_log": res.get("action_log"),
+            "action_log": log_lines,
             "verification": res.get("verification"),
         }
 
@@ -239,9 +260,25 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         sc = BRIDGE.get_scene()
         actions = list(args.get("actions") or [])
         new_sc, log = ce.apply_actions(sc, actions)
+        opt_aborted = any(
+            ln.startswith("Optimization failed:") or ln.startswith("Optimization aborted")
+            for ln in log
+        )
+        if opt_aborted:
+            ver = ce.verify_scene_physics(sc)
+            return {
+                "ok": False,
+                "committed": False,
+                "synced_to_browser": False,
+                "action_log": log,
+                "verification": {k: v for k, v in ver.items() if k != "trace"},
+                "elements_count": len(sc.get("elements") or []),
+            }
         synced = BRIDGE.push_scene(new_sc, note=str(args.get("note") or "MCP apply_cad_actions")[:80])
         ver = ce.verify_scene_physics(new_sc)
         return {
+            "ok": True,
+            "committed": True,
             "synced_to_browser": synced,
             "action_log": log,
             "verification": {k: v for k, v in ver.items() if k != "trace"},
@@ -300,6 +337,26 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             return {"error": str(exc)}
         poly_compact = {k: v for k, v in poly.items() if k != "fan_segments"}
         return {"live_server_online": BRIDGE.online, **poly_compact}
+
+    if name == "optimize_layout":
+        sc = BRIDGE.get_scene()
+        try:
+            snap_flag = pe.parse_bool_flag(args.get("snap_efl"), default=False)
+            res = pe.optimize_scene(
+                sc,
+                goal=str(args.get("goal") or ""),
+                target_dia_mm=args.get("target_dia_mm"),
+                snap_efl=snap_flag,
+                detector_id=args.get("detector_id"),
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+        synced = False
+        should_commit = bool(res.get("ok")) and bool(res.get("converged"))
+        if should_commit:
+            synced = BRIDGE.push_scene(res["scene"], note=f"MCP optimize_layout ({res.get('goal')})")
+        compact = {k: v for k, v in res.items() if k not in ("scene", "trace", "psf_after")}
+        return {"live_server_online": BRIDGE.online, "synced_to_browser": synced, "committed": should_commit, **compact}
 
     if name == "export_layout":
         fmt = str(args.get("format") or "svg").lower()
