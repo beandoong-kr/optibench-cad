@@ -1358,9 +1358,9 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertAlmostEqual(r_ideal["before"]["strehl"], 1.0, places=4)
         self.assertTrue(all(abs(v) < 1e-6 for v in r_ideal["dm_zernike_rad"].values()))
 
-        # P1 #3: Unknown detector_id or cam_shwfs (no focusing optic on its path!) must fail closed
+        # P1 #3: Unknown detector_id or optic/detector with no focusing optic on its path (e.g. bs_wfs) must fail closed
         self.assertFalse(pe.optimize_scene(p_ao, "dm_strehl", detector_id="nonexistent_cam")["ok"])
-        self.assertFalse(pe.optimize_scene(p_ao, "dm_strehl", detector_id="cam_shwfs")["ok"])
+        self.assertFalse(pe.optimize_scene(p_ao, "dm_strehl", detector_id="bs_wfs")["ok"])
 
         # P1 #4: Non-parallel grating pair must NOT be accepted as a Treacy compressor
         sc_nonpar = copy.deepcopy(p_grat)
@@ -1631,6 +1631,56 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertAlmostEqual(abs(js0), abs(js_big), places=6)
         efl_big = pe.snap_standard_efl(1e308)
         self.assertTrue(math.isfinite(efl_big["delta_pct"]))
+
+    def test_v201_dm_oblique_incidence_and_underfill_audit_and_preset4_geometry(self) -> None:
+        # 1. Preset 4 must use textbook near-normal DM incidence (<= 10 deg), proper pupil fill (60-75%),
+        #    and an exact 2:1 demagnifying 4f pupil relay to cam_shwfs with zero warnings/collisions.
+        p_ao = next(p for p in presets.list_presets() if p["id"] == "adaptive_optics_focusing_635nm")
+        tr_ao = pe.trace_scene(p_ao)
+        self.assertEqual(tr_ao["summary"]["blocked_count"], 0)
+        self.assertEqual(tr_ao["summary"]["dangers_count"], 0)
+        self.assertEqual(tr_ao["summary"]["warnings_count"], 0)
+        self.assertEqual(tr_ao["summary"]["mount_collision_count"], 0)
+        self.assertEqual(tr_ao["summary"]["beam_clearance_count"], 0)
+
+        dm_hit = next(h for h in tr_ao["hits"] if h["element_id"] == "dm_main")
+        self.assertLess(dm_hit["inc_angle_deg"], 10.0)
+        self.assertGreaterEqual(dm_hit["ca_fill_pct"], 60.0)
+        self.assertLessEqual(dm_hit["ca_fill_pct"], 75.0)
+        self.assertFalse(dm_hit["dm_audit"]["warn_oblique"])
+        self.assertFalse(dm_hit["dm_audit"]["warn_underfill"])
+        self.assertGreater(dm_hit["dm_audit"]["opd_efficiency_pct"], 98.0)
+
+        wfs_hit = next(h for h in tr_ao["hits"] if h["element_id"] == "cam_shwfs")
+        self.assertAlmostEqual(wfs_hit["beam_dia_mm"], 6.5, delta=0.25)
+
+        # 2. 45-deg oblique DM triggers explicit oblique-incidence WARN (cos 45 deg = 70.7% OPD, 1.414x elongation)
+        sc_45 = {
+            "name": "Oblique 45-deg DM Audit",
+            "table": {"width_mm": 600.0, "height_mm": 400.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 6.0, "m2": 1.0},
+                },
+                {
+                    "id": "dm_oblique", "type": "deformable_mirror", "label": "DM 45", "x": 300.0, "y": 200.0, "angle_deg": 135.0,
+                    "diameter_mm": 50.0, "clear_aperture_mm": 44.0, "thickness_mm": 14.0, "params": {},
+                },
+                {
+                    "id": "cam", "type": "camera", "label": "Cam", "x": 300.0, "y": 350.0, "angle_deg": -90.0,
+                    "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0, "params": {},
+                },
+            ],
+        }
+        tr_45 = pe.trace_scene(sc_45)
+        h45 = next(h for h in tr_45["hits"] if h["element_id"] == "dm_oblique")
+        self.assertEqual(h45["status"], "WARN")
+        self.assertTrue(h45["dm_audit"]["warn_oblique"])
+        self.assertTrue(h45["dm_audit"]["warn_underfill"])
+        self.assertAlmostEqual(h45["dm_audit"]["opd_efficiency_pct"], 70.7, delta=0.3)
+        self.assertAlmostEqual(h45["dm_audit"]["footprint_elongation"], 1.414, delta=0.01)
 
 
 if __name__ == "__main__":

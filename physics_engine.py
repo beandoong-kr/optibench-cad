@@ -1916,6 +1916,38 @@ def trace_scene(
                 if status == "OK":
                     status = "WARN"
 
+        # Deformable mirror oblique-incidence (AOI > 15 deg) & pupil-underfill (< 40% CA) engineering audit
+        dm_audit: Optional[Dict[str, Any]] = None
+        if etype == "deformable_mirror" and status != "BLOCKED":
+            cos_dm = max(math.cos(math.radians(inc_deg)), 1e-6)
+            opd_eff_pct = 100.0 * cos_dm
+            elong_x = 1.0 / cos_dm
+            warn_oblique = inc_deg > 15.0
+            warn_underfill = ca_fill_pct < 40.0
+            dm_audit = {
+                "aoi_deg": round(inc_deg, 2),
+                "opd_efficiency_pct": round(opd_eff_pct, 1),
+                "footprint_elongation": round(elong_x, 3),
+                "ca_fill_pct": round(ca_fill_pct, 1),
+                "warn_oblique": bool(warn_oblique),
+                "warn_underfill": bool(warn_underfill),
+            }
+            if warn_oblique:
+                notes.append(
+                    f"DM oblique incidence (AOI={inc_deg:.1f}° > 15°): effective OPD stroke drops to "
+                    f"{opd_eff_pct:.1f}% (cos θ), beam elongates {elong_x:.2f}x on facesheet, and defocus "
+                    f"couples into oblique astigmatism; prefer near-normal AOI <= 10°."
+                )
+                if status == "OK":
+                    status = "WARN"
+            if warn_underfill:
+                notes.append(
+                    f"DM pupil underfilled ({ca_fill_pct:.1f}% < 40% of clear aperture): actuator spatial "
+                    f"resolution is underutilized (target 60–75% CA fill)."
+                )
+                if status == "OK":
+                    status = "WARN"
+
         # Narrowband filter & Fabry-Perot etalon converging-beam (f/#), tilt & IndWFE audit
         filter_audit = analyze_spectral_filter_hit(
             etype, params, ray.wavelength_nm, inc_deg, q2_t, w2_t, ray.m2, q_s=q2_s, w_s_mm=w2_s
@@ -2031,6 +2063,7 @@ def trace_scene(
             "pulse_fs": round(float(tau_after), 3),
             "filter_audit": filter_audit,
             "sampling_audit": sampling_audit,
+            "dm_audit": dm_audit,
             "upstream_zernike": {
                 "defocus_rad": round(z_def_in, 5),
                 "astig_rad": round(z_ast_in, 5),

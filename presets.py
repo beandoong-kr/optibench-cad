@@ -526,21 +526,25 @@ def _preset_mach_zehnder() -> Dict[str, Any]:
 
 
 def _preset_adaptive_optics_bench() -> Dict[str, Any]:
-    """Preset 4: Generic Closed-Loop Adaptive Optics Focusing Bench (635 nm)."""
-    # SRC(100,150)->0 -> M1(300,150) -> DM(300,425) -> BS(600,425):
-    #   10% R up -> SHWFS(600,175)
-    #   90% T right -> CM_focus(950,425, f=350, angled to CAM_focus(950,150) or L_focus(800,425,f=300)->CAM_focus(1100,425))
-    ang_m1 = compute_auto_aim_angle(0.0, 300.0, 150.0, 300.0, 425.0)
-    ang_dm = compute_auto_aim_angle(90.0, 300.0, 425.0, 600.0, 425.0)
-    ang_bs = compute_auto_aim_angle(0.0, 600.0, 425.0, 600.0, 175.0)
+    """Preset 4: Textbook Near-Normal Closed-Loop Adaptive Optics Focusing Bench (635 nm)."""
+    # Near-normal Z-fold AO layout (DM AOI = 7.47 deg <= 10 deg, 72.8% DM pupil fill, 2:1 4f DM->WFS pupil relay):
+    #   SRC(100,525)->0 -> M1(500,525) -> DM(125,425, AOI=7.47 deg) -> BS(300,425):
+    #     10% R up -> L_wfs1(300,350, f=250, d1=250) -> M2_wfs(300,150) -> L_wfs2(475,150, f=125, sep=375) -> SHWFS(600,150, d2=125)
+    #     90% T right -> L_focus(800,425, f=300) -> CAM_focus(1100,425)
+    ang_m1 = compute_auto_aim_angle(0.0, 500.0, 525.0, 125.0, 425.0)
+    dir_m1_dm = math.degrees(math.atan2(425.0 - 525.0, 125.0 - 500.0))
+    ang_dm = compute_auto_aim_angle(dir_m1_dm, 125.0, 425.0, 300.0, 425.0)
+    ang_bs = compute_auto_aim_angle(0.0, 300.0, 425.0, 300.0, 350.0)
+    ang_m2w = compute_auto_aim_angle(-90.0, 300.0, 150.0, 475.0, 150.0)
 
     return {
         "id": "adaptive_optics_focusing_635nm",
         "name": "Adaptive Optics Closed-Loop Focusing Bench (635 nm)",
         "description": (
-            "Textbook closed-loop adaptive optics setup: collimated 635-nm diode laser "
-            "corrected by a deformable mirror, sampled (10%) to a Shack-Hartmann wavefront "
-            "sensor, and focused (f = 300 mm) onto a far-field Strehl diagnostic camera."
+            "Textbook near-normal closed-loop adaptive optics bench: a 13-mm collimated 635-nm "
+            "diode beam illuminates a deformable mirror at 7.5-deg incidence (73% clear-aperture "
+            "fill), splits 10% through a 2:1 4f pupil relay (f=250/125 mm) to a conjugate "
+            "Shack-Hartmann WFS, and focuses 90% (f=300 mm) onto a far-field Strehl camera."
         ),
         "table": {"width_mm": 1250.0, "height_mm": 600.0, "grid_mm": 25.0},
         "elements": [
@@ -549,7 +553,7 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "type": "laser_source",
                 "label": "635-nm Collimated Diode",
                 "x": 100.0,
-                "y": 150.0,
+                "y": 525.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 38.0,
                 "clear_aperture_mm": 22.0,
@@ -562,39 +566,39 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                     "power_mw": 1.2,
                     "energy_mj": 0.0,
                     "pulse_fs": 1.0e9,
-                    "w0_mm": 5.0,
+                    "w0_mm": 6.5,
                     "z0_mm": 0.0,
                     "m2": 1.05,
                     "rep_hz": 0.0,
-                    "part_hint": "635-nm Fiber-Collimated CW Diode Laser (1.2 mW, 2w = 10 mm)",
+                    "part_hint": "635-nm Fiber-Collimated CW Diode Laser (1.2 mW, 2w = 13 mm)",
                 },
             },
             {
                 "id": "m1_ao",
                 "type": "flat_mirror",
-                "label": "M1 Input Mirror",
-                "x": 300.0,
-                "y": 150.0,
+                "label": "M1 Input Steering Mirror",
+                "x": 500.0,
+                "y": 525.0,
                 "angle_deg": round(ang_m1, 3),
-                "diameter_mm": 50.8,
-                "clear_aperture_mm": 45.0,
+                "diameter_mm": 38.1,
+                "clear_aperture_mm": 34.0,
                 "thickness_mm": 9.5,
                 "focal_length_mm": None,
                 "lidt_j_cm2": 1.0,
                 "params": {
                     "reflectivity_pct": 99.5,
-                    "part_hint": "50.8-mm Protected-Silver Flat Mirror",
+                    "part_hint": "38.1-mm Protected-Silver Near-Normal Steering Mirror",
                 },
             },
             {
                 "id": "dm_main",
                 "type": "deformable_mirror",
-                "label": "Deformable Mirror (DM)",
-                "x": 300.0,
+                "label": "Deformable Mirror (DM, 7.5°)",
+                "x": 125.0,
                 "y": 425.0,
                 "angle_deg": round(ang_dm, 3),
-                "diameter_mm": 50.0,
-                "clear_aperture_mm": 44.0,
+                "diameter_mm": 25.4,
+                "clear_aperture_mm": 18.0,
                 "thickness_mm": 14.0,
                 "focal_length_mm": None,
                 "lidt_j_cm2": 0.8,
@@ -605,49 +609,32 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                     "astig45_rad": 0.0,
                     "coma_rad": 0.0,
                     "spherical_rad": 0.0,
-                    "part_hint": "Continuous-Facesheet Piezo/Voice-Coil Deformable Mirror",
+                    "part_hint": "18-mm Clear-Aperture Continuous-Facesheet Piezo DM (Near-Normal AOI)",
                 },
             },
             {
                 "id": "bs_wfs",
                 "type": "beamsplitter",
                 "label": "10:90 WFS Sampler",
-                "x": 600.0,
+                "x": 300.0,
                 "y": 425.0,
                 "angle_deg": round(ang_bs, 3),
-                "diameter_mm": 50.8,
-                "clear_aperture_mm": 45.0,
+                "diameter_mm": 38.1,
+                "clear_aperture_mm": 34.0,
                 "thickness_mm": 6.0,
                 "focal_length_mm": None,
                 "lidt_j_cm2": 1.0,
                 "params": {
                     "R_pct": 10.0,
                     "T_pct": 90.0,
-                    "part_hint": "10:90 Plate Beamsplitter (Wavefront Sensor Pickoff)",
-                },
-            },
-            {
-                "id": "cam_shwfs",
-                "type": "camera",
-                "label": "Shack-Hartmann WFS",
-                "x": 600.0,
-                "y": 175.0,
-                "angle_deg": 90.0,
-                "diameter_mm": 36.0,
-                "clear_aperture_mm": 24.0,
-                "thickness_mm": 22.0,
-                "focal_length_mm": None,
-                "lidt_j_cm2": 0.1,
-                "params": {
-                    "role": "shwfs",
-                    "part_hint": "Microlens-Array Shack-Hartmann Wavefront Sensor",
+                    "part_hint": "38.1-mm 10:90 Plate Beamsplitter (WFS Pupil Pickoff)",
                 },
             },
             {
                 "id": "lens_focus",
                 "type": "lens",
                 "label": "Focusing Lens (f=300 mm)",
-                "x": 825.0,
+                "x": 800.0,
                 "y": 425.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 50.8,
@@ -668,7 +655,7 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "id": "cam_focal",
                 "type": "camera",
                 "label": "Far-Field Focus CMOS",
-                "x": 1125.0,
+                "x": 1100.0,
                 "y": 425.0,
                 "angle_deg": 180.0,
                 "diameter_mm": 36.0,
@@ -679,6 +666,74 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "params": {
                     "role": "main_focus",
                     "part_hint": "12-bit Focal-Spot Strehl Diagnostic Camera",
+                },
+            },
+            {
+                "id": "l_wfs1",
+                "type": "lens",
+                "label": "WFS Relay L1 (f=250 mm)",
+                "x": 300.0,
+                "y": 350.0,
+                "angle_deg": -90.0,
+                "diameter_mm": 38.1,
+                "clear_aperture_mm": 34.0,
+                "thickness_mm": 6.0,
+                "focal_length_mm": 250.0,
+                "lidt_j_cm2": 1.5,
+                "params": {
+                    "transmission_pct": 99.2,
+                    "part_hint": "38.1-mm Achromatic Pupil-Relay Lens 1 (f = 250 mm, d1 = f1 from DM)",
+                },
+            },
+            {
+                "id": "m2_wfs",
+                "type": "flat_mirror",
+                "label": "M2 WFS Relay Fold",
+                "x": 300.0,
+                "y": 150.0,
+                "angle_deg": round(ang_m2w, 3),
+                "diameter_mm": 38.1,
+                "clear_aperture_mm": 34.0,
+                "thickness_mm": 9.5,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "reflectivity_pct": 99.5,
+                    "part_hint": "38.1-mm Protected-Silver WFS Relay Folding Mirror",
+                },
+            },
+            {
+                "id": "l_wfs2",
+                "type": "lens",
+                "label": "WFS Relay L2 (f=125 mm)",
+                "x": 475.0,
+                "y": 150.0,
+                "angle_deg": 0.0,
+                "diameter_mm": 38.1,
+                "clear_aperture_mm": 34.0,
+                "thickness_mm": 6.0,
+                "focal_length_mm": 125.0,
+                "lidt_j_cm2": 1.5,
+                "params": {
+                    "transmission_pct": 99.2,
+                    "part_hint": "38.1-mm Achromatic Pupil-Relay Lens 2 (f = 125 mm, 2:1 Demagnification)",
+                },
+            },
+            {
+                "id": "cam_shwfs",
+                "type": "camera",
+                "label": "Shack-Hartmann WFS (Conj.)",
+                "x": 600.0,
+                "y": 150.0,
+                "angle_deg": 180.0,
+                "diameter_mm": 36.0,
+                "clear_aperture_mm": 24.0,
+                "thickness_mm": 22.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 0.1,
+                "params": {
+                    "role": "shwfs",
+                    "part_hint": "DM-Conjugate Shack-Hartmann Wavefront Sensor (6.5 mm Pupil)",
                 },
             },
         ],

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v2.0 — Precision Optical Bench CAD Backend Server
+OptiBench CAD v2.0.1 — Precision Optical Bench CAD Backend Server
 ================================================================
 Zero external web-framework dependencies (Python stdlib ThreadingHTTPServer).
 Default endpoint: http://127.0.0.1:8785
@@ -341,8 +341,8 @@ class CadHandler(BaseHTTPRequestHandler):
                 codex_ready = False
             self._send_json({
                 "ok": True,
-                "app": "OptiBench CAD v2.0",
-                "version": "2.0.0",
+                "app": "OptiBench CAD v2.0.1",
+                "version": "2.0.1",
                 "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,
