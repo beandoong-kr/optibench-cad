@@ -36,7 +36,7 @@ import presets as presets_mod
 
 OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "optibench-cad-mcp", "version": "2.0.1"}
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "2.1.0"}
 
 
 def _export_root() -> Path:
@@ -132,7 +132,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "apply_cad_actions",
-        "description": "Apply one or more structured optical CAD actions (set_table, set_laser, add_element, update_element, auto_aim, flip_normal, delete_element, snap_standard_efl, fix_safety) and immediately run full Gaussian ABCD + mechanical clearance + LIDT verification.",
+        "description": "Apply one or more structured optical CAD actions (set_table, set_laser, add_element, update_element, auto_aim, flip_normal, delete_element, snap_standard_efl, add_steering_pair, optimize_layout, fix_safety) and immediately run full Gaussian ABCD + mechanical clearance + Alignment DOF + LIDT verification.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -188,14 +188,16 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "optimize_layout",
-        "description": "Run the deterministic fail-closed optical layout optimizer on the live bench: 'compress_gdd' (Treacy grating-pair slant separation -> 0 fs^2), 'dm_strehl' (closed-loop DM Zernike conjugation on fixed pupil -> Strehl ~1.0), or 'target_beam_diameter' (2-lens relay f2 & confocal spacing).",
+        "description": "Run the deterministic fail-closed optical layout optimizer on the live bench: 'compress_gdd' (Treacy grating-pair slant separation -> 0 fs^2), 'dm_strehl' (closed-loop DM Zernike conjugation on fixed pupil -> Strehl ~1.0), 'target_beam_diameter' (2-lens relay f2 & confocal spacing), or 'beam_walk' (analytical 2-mirror kinematic beam walking into near/far targets).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "goal": {"type": "string", "enum": ["compress_gdd", "dm_strehl", "target_beam_diameter"], "description": "Optimization objective."},
+                "goal": {"type": "string", "enum": ["compress_gdd", "dm_strehl", "target_beam_diameter", "beam_walk"], "description": "Optimization objective."},
                 "target_dia_mm": {"type": "number", "description": "Target exit beam diameter in mm (required when goal='target_beam_diameter')."},
                 "snap_efl": {"type": "boolean", "description": "Snap tuned relay focal length f2 to nearest standard metric catalog EFL (default false)."},
                 "detector_id": {"type": "string", "description": "Optional target detector or focusing optic id."},
+                "mirror_ids": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2, "description": "Optional [m1_id, m2_id] steering mirror pair for goal='beam_walk'."},
+                "target_ids": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2, "description": "Optional [near_id, far_id] alignment reference targets for goal='beam_walk'."},
             },
             "required": ["goal"],
         },
@@ -242,7 +244,9 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         res = ce.run_copilot(str(args.get("command", "")), sc, mode="local")
         log_lines = list(res.get("action_log") or [])
         opt_aborted = any(
-            ln.startswith("Optimization failed:") or ln.startswith("Optimization aborted")
+            ln.startswith("Optimization failed:")
+            or ln.startswith("Optimization aborted")
+            or ln.startswith("Steering pair insertion aborted")
             for ln in log_lines
         )
         should_sync = bool(res.get("actions")) and (res.get("applied") is not False) and not opt_aborted
@@ -261,7 +265,9 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         actions = list(args.get("actions") or [])
         new_sc, log = ce.apply_actions(sc, actions)
         opt_aborted = any(
-            ln.startswith("Optimization failed:") or ln.startswith("Optimization aborted")
+            ln.startswith("Optimization failed:")
+            or ln.startswith("Optimization aborted")
+            or ln.startswith("Steering pair insertion aborted")
             for ln in log
         )
         if opt_aborted:
@@ -348,6 +354,8 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 target_dia_mm=args.get("target_dia_mm"),
                 snap_efl=snap_flag,
                 detector_id=args.get("detector_id"),
+                mirror_ids=args.get("mirror_ids"),
+                target_ids=args.get("target_ids"),
             )
         except ValueError as exc:
             return {"error": str(exc)}

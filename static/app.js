@@ -641,7 +641,8 @@ function renderPsfMetrics(el, m, hit) {
 }
 
 async function runOptimizeLayout(goal, extraParams = {}) {
-  const btn = goal === 'dm_strehl' ? dom.btnCloseDmLoop : null;
+  const btn = goal === 'dm_strehl' ? dom.btnCloseDmLoop : (goal === 'beam_walk' ? dom.btnBeamWalk : null);
+  const idleLabel = goal === 'dm_strehl' ? 'Close DM Loop' : (goal === 'beam_walk' ? 'Beam Walk' : '');
   const startRev = STATE.sceneRev;
   if (btn) { btn.disabled = true; btn.textContent = 'Optimizing...'; }
   setStatus(`OPTIMIZING LAYOUT (${goal})...`);
@@ -687,8 +688,9 @@ async function runOptimizeLayout(goal, extraParams = {}) {
     appendCopilotLog(`[OPTIMIZER ERROR] ${err.message}`, 'err');
   } finally {
     if (btn) {
-      btn.textContent = 'Close DM Loop';
-      updatePsfSelector();
+      btn.textContent = idleLabel;
+      if (goal === 'dm_strehl') updatePsfSelector();
+      else renderBomTable();
     }
   }
 }
@@ -1216,7 +1218,7 @@ function renderInspector() {
         <label class="insp-lbl">Diameter (mm)</label>
         <input class="insp-inp" data-field="diameter_mm" type="number" step="0.5" min="2" value="${escHtml(el.diameter_mm ?? 50.8)}" />
         <label class="insp-lbl">Clear Ap. (mm)</label>
-        <input class="insp-inp" data-field="clear_aperture_mm" type="number" step="0.5" min="1" value="${escHtml(el.clear_aperture_mm ?? 45.0)}" />
+        <input class="insp-inp" data-field="clear_aperture_mm" type="number" step="${el.type === 'aperture' ? 'any' : '0.5'}" min="${el.type === 'aperture' ? '0.005' : '0.5'}" value="${escHtml(el.clear_aperture_mm ?? 45.0)}" />
         <label class="insp-lbl">Thickness (mm)</label>
         <input class="insp-inp" data-field="thickness_mm" type="number" step="0.5" min="1" value="${escHtml(el.thickness_mm ?? 8.0)}" />
         <label class="insp-lbl">Focal f (mm)</label>
@@ -1360,6 +1362,18 @@ function renderInspectorDiagnosticsOnly() {
   const fa = hit.filter_audit || null;
   const faRow = (fa && fa.ind_wfe_rms_nm !== undefined) ? `
       <span class="diag-k">Filter IndWFE</span><span class="diag-v ${fa.warn_wfe ? 'WARN' : 'OK'}">${fmtNum(fa.ind_wfe_rms_nm, 1)} nm (S≈${fmtNum(fa.est_strehl, 2)})</span>` : '';
+  const dmA = hit.dm_audit || null;
+  const dmRow = dmA ? `
+      <span class="diag-k">DM OPD / Elong</span><span class="diag-v ${dmA.warn_oblique || dmA.warn_underfill ? 'WARN' : 'OK'}">${fmtNum(dmA.opd_efficiency_pct, 1)}% · ${fmtNum(dmA.footprint_elongation, 2)}× (${fmtNum(dmA.ca_fill_pct, 0)}% CA)</span>` : '';
+  const dofItem = (mech.alignment_dof || []).find(r => r.element_id === el.id) || null;
+  const dofCls = dofItem ? (dofItem.status === 'OK' ? 'OK' : (dofItem.status === 'SHORT_LEVER' ? 'WARN' : 'DANGER')) : '';
+  const dofTxt = dofItem
+    ? (dofItem.lever_arm_mm !== null && dofItem.lever_arm_mm !== undefined
+      ? `${dofItem.status} (${fmtNum(dofItem.lever_arm_mm, 0)} mm)`
+      : `${dofItem.status} (${dofItem.steering_count || 0}/2)`)
+    : '';
+  const dofRow = dofItem ? `
+      <span class="diag-k">Align DOF</span><span class="diag-v ${dofCls}">${escHtml(dofTxt)}</span>` : '';
   diagBox.innerHTML = `
     <div class="diag-kv">
       <span class="diag-k">Incidence θi</span><span class="diag-v">${fmtNum(hit.inc_angle_deg, 2)}°</span>
@@ -1371,6 +1385,8 @@ function renderInspectorDiagnosticsOnly() {
       ${saRow}
       ${astRow}
       ${faRow}
+      ${dmRow}
+      ${dofRow}
       <span class="diag-k">OPL</span><span class="diag-v">${fmtNum(hit.opl_mm, 1)} mm</span>
       <span class="diag-k">Cum. GDD</span><span class="diag-v">${hit.gdd_fs2 !== undefined ? fmtNum(hit.gdd_fs2, 1) + ' fs²' : '-'}</span>
       <span class="diag-k">B-Integral</span><span class="diag-v ${bCls}">${hit.b_integral_rad !== undefined ? fmtNum(hit.b_integral_rad, 3) + ' rad' : '-'}</span>
@@ -1379,6 +1395,32 @@ function renderInspectorDiagnosticsOnly() {
 }
 
 function renderBomTable() {
+  if (dom.dofChips) {
+    const dofList = (STATE.trace && STATE.trace.mechanical_audit && STATE.trace.mechanical_audit.alignment_dof) || [];
+    if (!dofList.length) {
+      dom.dofChips.innerHTML = '<span style="color:var(--muted)">No critical alignment optics on active beam</span>';
+    } else {
+      dom.dofChips.innerHTML = dofList.map(r => {
+        const st = r.status || 'OK';
+        const stCls = (st === 'OK' || st === 'SHORT_LEVER' || st === 'UNDERDETERMINED') ? st : '';
+        const detail = (r.lever_arm_mm !== null && r.lever_arm_mm !== undefined)
+          ? `${(r.steering_mirrors || []).slice(-2).join('+')} · ${fmtNum(r.lever_arm_mm, 0)} mm`
+          : `${r.steering_count || 0}/2 mirrors`;
+        return `<span class="dof-chip ${stCls}" role="button" tabindex="0" data-eid="${escHtml(r.element_id)}" title="${escHtml(r.message || '')}"><strong>${escHtml(r.element_id)}</strong> ${escHtml(st)} (${escHtml(detail)})</span>`;
+      }).join('');
+    }
+  }
+  if (dom.btnBeamWalk) {
+    const els = STATE.scene.elements || [];
+    const hasSource = els.some(e => e.type === 'laser_source');
+    const nSteer = els.filter(e => e.type === 'flat_mirror' || e.type === 'd_mirror').length;
+    const nOptics = els.filter(e => e.type !== 'laser_source' && e.type !== 'chamber').length;
+    const canWalk = hasSource && nSteer >= 2 && nOptics >= 4;
+    dom.btnBeamWalk.disabled = !canWalk;
+    dom.btnBeamWalk.title = canWalk
+      ? 'Run analytical 2-mirror kinematic beam-walk alignment solver'
+      : 'Requires a laser source, at least 2 steering mirrors (M1 + M2), and 2 target optics';
+  }
   const rows = (STATE.trace && STATE.trace.bom) || [];
   if (!rows.length) {
     dom.bomTbody.innerHTML = '<tr><td colspan="14" style="text-align:center;color:var(--muted);padding:14px">No BOM entries</td></tr>';
@@ -1398,7 +1440,7 @@ function renderBomTable() {
       <td>${fmtNum(b.y_mm, 1)}</td>
       <td>${escHtml(b.hole_idx || '-')}</td>
       <td>${fmtNum(b.angle_deg, 1)}°</td>
-      <td>${fmtNum(b.diameter_mm, 1)} / ${fmtNum(b.ca_mm, 1)}</td>
+      <td>${fmtNum(b.diameter_mm, 1)} / ${Number(b.ca_mm) < 0.5 ? fmtNum(b.ca_mm, 3) : fmtNum(b.ca_mm, 1)}</td>
       <td>${b.focal_length_mm ? fmtNum(b.focal_length_mm, 1) : '-'}</td>
       <td>${b.beam_dia_mm !== null && b.beam_dia_mm !== undefined ? fmtNum(b.beam_dia_mm, 2) : '-'}</td>
       <td>${doseCell}</td>
@@ -3149,6 +3191,9 @@ function bindKeyboardShortcuts() {
     const editing = tag === 'input' || tag === 'textarea' || tag === 'select';
 
     if (e.code === 'Space' && !editing) {
+      if (e.target && (e.target.closest('button') || e.target.closest('.dof-chip') || e.target.getAttribute('role') === 'button')) {
+        return;
+      }
       STATE.spaceDown = true;
       dom.benchCanvas.style.cursor = 'grab';
       e.preventDefault();
@@ -3230,7 +3275,7 @@ function init() {
     'elemCountTag', 'sceneTree', 'rulerTop', 'rulerLeft', 'canvasWrap', 'benchCanvas',
     'hudCoord', 'hudHole', 'hudZoom', 'hudOpl', 'beamVisBadge', 'measureHud',
     'inspSelTag', 'inspectorBody', 'dockAlertBadge', 'dockFocusBadge', 'dockCopilotBadge', 'dockSummaryText', 'btnToggleDock',
-    'profileCanvas', 'profileStats', 'bomTbody', 'psfImgBox', 'psfElemSelect', 'btnCloseDmLoop', 'btnRefreshPsf', 'psfMetricsGrid', 'psfFootnote',
+    'profileCanvas', 'profileStats', 'dofAuditBar', 'dofChips', 'btnBeamWalk', 'bomTbody', 'psfImgBox', 'psfElemSelect', 'btnCloseDmLoop', 'btnRefreshPsf', 'psfMetricsGrid', 'psfFootnote',
     'copilotMode', 'copilotPrompt', 'btnRunCopilot', 'copilotLlmCfg', 'llmBaseUrl', 'llmModel', 'llmApiKey', 'copilotLog',
     'dockTolBadge', 'btnRunTol', 'tolDetSelect', 'tolSigmaAng', 'tolSigmaPos', 'tolTrials', 'tolKpiBox', 'tolTopTag', 'tolRmsTag', 'tolTornadoCanvas', 'tolScatterCanvas',
     'dockBcBadge', 'btnBcUpload', 'btnBcSample', 'fileBcInput', 'bcDetSelect', 'bcPixelUm', 'bcImgBox', 'bcSliceTitle', 'btnBcGauss', 'btnBcAnnular', 'btnBcAxisX', 'btnBcAxisY', 'bcSliceCanvas', 'bcMetricsBox',
@@ -3374,6 +3419,34 @@ function init() {
     renderBomTable();
     renderAll();
   });
+
+  if (dom.dofChips) {
+    const selectDofChip = chip => {
+      if (!chip) return;
+      STATE.selectedId = chip.dataset.eid;
+      renderSceneTree();
+      renderInspector();
+      updatePsfSelector();
+      renderBomTable();
+      renderAll();
+    };
+    dom.dofChips.addEventListener('click', e => {
+      selectDofChip(e.target.closest('.dof-chip[data-eid]'));
+    });
+    dom.dofChips.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const chip = e.target.closest('.dof-chip[data-eid]');
+        if (chip) {
+          e.preventDefault();
+          selectDofChip(chip);
+        }
+      }
+    });
+  }
+
+  if (dom.btnBeamWalk) {
+    dom.btnBeamWalk.addEventListener('click', () => runOptimizeLayout('beam_walk'));
+  }
 
   // Bottom dock tabs & collapse
   document.querySelectorAll('.dock-tab').forEach(tab => {

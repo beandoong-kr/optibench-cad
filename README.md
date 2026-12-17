@@ -15,7 +15,7 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![4f Spatial Filter & 2x Relay Telescope (Dark Theme)](docs/preview_4f_dark.png) | ![90-deg OAP Ultrafast Focusing Beamline (Paper Theme)](docs/preview_oap_paper.png) |
 
-### Interactive CAD UI, Ultrafast Dispersion, Polarization Circuits, Polychromatic Fans, Closed-Loop DM Optimizer & Raw 16-Bit Annular Beam Compare (v1.3–v2.0)
+### Interactive CAD UI, Ultrafast Dispersion, Polarization Circuits, Polychromatic Fans, Closed-Loop DM, 2-Mirror Beam Walk & Raw 16-Bit Annular Beam Compare (v1.3–v2.1)
 
 | High-Contrast 1:1 Beam Envelope & Standard EFL Snap | 3× Vis Toggle & Collimation-Preserving AI Copilot Snap |
 |---|---|
@@ -37,9 +37,9 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![Polychromatic Multi-Wavelength Dispersion Fan in Treacy Compressor](docs/ui_v18_polychromatic_fan.png) | ![Closed-Loop Deformable Mirror Zernike Conjugation and Strehl=1.000 Focal PSF](docs/ui_v19_dm_optimizer.png) |
 
-| Raw 16-Bit Annular Beam Profiler & Central-Hole Concentricity (`Tab 6`, `v2.0`) | |
+| Raw 16-Bit Annular Beam Profiler & Central-Hole Concentricity (`Tab 6`, `v2.0`) | 2-Mirror Kinematic Beam Walk & Alignment DOF Audit (`Tab 2`, `v2.1`) |
 |---|---|
-| ![Raw 16-Bit Annular Doughnut Beam Profiler and Concentricity Audit](docs/ui_v20_annular_beam.png) | **OptiBench-Gym (`optibench_gym.py`)**: Zero-dependency Gymnasium-style RLVR benchmark API with 5 verifiable optical engineering tasks and strict anti-reward-hacking invariants (10/10 oracle pass rate). |
+| ![Raw 16-Bit Annular Doughnut Beam Profiler and Concentricity Audit](docs/ui_v20_annular_beam.png) | ![2-Mirror Kinematic Beam Walk and Alignment DOF Audit](docs/ui_v21_beam_walk.png) |
 
 ---
 
@@ -56,15 +56,16 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
   - Real-time clear-aperture clipping (including decentered ray offset & sagittal width, `WARN > 75%`, `DANGER ≥ 125%`), native CW irradiance ($I = 2P/(\pi w_t w_s)$) vs. pulsed surface fluence ($\mathrm{J/cm^2}$) and LIDT percentage, peak focal intensity ($\mathrm{W/cm^2}$), normalized vector potential $a_0$, and 2D OBB mechanical mount-collision / passing beam-edge clearance auditing.
 - **Live 2D-FFT Focal-Plane PSF, Parity-Aware DM Wavefront Coupling & Deterministic Layout Optimizer (`Tab 3`, `/api/optimize`, MCP)**
   - Side-by-side 128×128 2D-FFT comparison of diffraction-limited Airy PSF vs. Zernike-aberrated focal PSF (Defocus, Astigmatism 0°/45°, Coma, Spherical) on a strictly fixed upstream pupil amplitude $|A_{\text{pupil}}(k_\perp)|$, propagating cumulative upstream `deformable_mirror` wavefronts with exact in-plane reflection parity inversion (`Astig 45°`, `Coma`) and automatic **DM oblique-incidence ($\mathrm{AOI} > 15^\circ$ $\cos\theta$ OPD/elongation) & pupil-underfill ($< 40\%$ CA)** engineering warnings.
-  - One-click **fail-closed deterministic layout optimizer** (`POST /api/optimize`, Copilot `optimize gdd` / `optimize dm` / `optimize beam <mm>`, MCP `optimize_layout`): tunes parallel Treacy grating-pair slant separation to $|{\rm GDD}| < 1\ \mathrm{fs}^2$ with rigid downstream translation, closes deformable-mirror adaptive optics loops to Strehl `1.000` (clamped at `±10 rad` actuator stroke), and retunes 2-lens Keplerian/Galilean relays (with optional standard catalog EFL snapping).
+  - One-click **fail-closed deterministic layout optimizer** (`POST /api/optimize`, Copilot `optimize gdd` / `optimize dm` / `optimize beam <mm>` / `optimize beamwalk`, MCP `optimize_layout`): tunes parallel Treacy grating-pair slant separation to $|{\rm GDD}| < 1\ \mathrm{fs}^2$ with rigid downstream translation, closes deformable-mirror adaptive optics loops to Strehl `1.000` (clamped at `±10 rad` actuator stroke), retunes 2-lens Keplerian/Galilean relays (with optional standard catalog EFL snapping), and runs analytical **2-mirror kinematic beam walking (`beam_walk`)** on rotated mirror planes to zero both near-field offset and far-field pointing error while enforcing unrounded clear-aperture fill ($\le 95\%$) and per-element optical/mechanical safety bounds.
+  - **Alignment DOF (2-Mirror Beam-Walking) Audit (`Tab 2`, Inspector, Copilot `check dof` / `add steering pair`)**: Verifies upstream 2-mirror steering availability across every non-blocked branch and computes the thin-element paraxial ABCD effective optical lever arm $|B_{12}|$ (flagging both `< 2` steering mirrors and optically conjugate mirror pairs separated by imaging optics) before every alignment-critical optic (`deformable_mirror`, `oap`, `grating`, `etalon`, `pbs`, `aperture`), plus fail-closed `add_steering_pair` Z-dogleg insertion that preserves per-source lineage, table OBB bounds, and laser-feedback isolation.
 - **Alignment Sensitivity Tornado & Monte Carlo Tolerance Analyzer (`Tab 5`, `/api/tolerance`, MCP)**
   - Deterministic per-element angular (`±0.05°`) and positional (`±0.5 mm`) Jacobian tornado ranking (`mm/mrad` beam wander + fixed-pupil $k$-space Strehl drop on focusing optics/OAPs) paired with reproducible simultaneous Gaussian Monte Carlo trials (`N = 10–500`), live 2D detector-wander scatter plotting, hit/safety pass rates, and RMS/P95 wander statistics.
 - **Raw-Data 8/16-Bit TIFF & Annular Beam Profile Comparison (`Tab 6`, `/api/beam-compare`, `v2.0`)**
   - Upload measured 2D camera bitmaps (`PNG`/`JPG`/`BMP`), **raw 16-bit grayscale `TIFF`** (preserving full `0–65535 ADU` dynamic range without downscaling), or `1D`/`2D CSV` intensity files in both **`GAUSS`** and **`ANNULAR`** (doughnut) analysis modes.
   - Compares exact **unsmoothed raw pixel cross-sections** directly against OptiBench's simulated ABCD Gaussian or hole-mirror projected annular beam with ISO 11146 $D4\sigma$, hole-invariant outer Gaussian $1/e^2$ diameter, inner hole FWHM diameter, linear/area obscuration ratio, hole-to-outer concentricity offset ($\Delta r$), central extinction %, Pearson $R^2$, and normalized RMSE.
-- **OptiBench-Gym Verifiable RLVR Optical Design Benchmark (`optibench_gym.py`, `v2.0`)**
-  - Zero-dependency Gymnasium-compatible environment (`reset(seed)` / `step(action)` / `evaluate_policy()`) covering 5 verifiable optical bench tasks (`beam_expander_12mm`, `oap_safe_focus`, `treacy_zero_gdd`, `pbs_isolation_max`, `dm_strehl_recovery`) accepting structured action dicts or natural-language commands.
-  - Enforces strict physical anti-reward-hacking invariants (blocks `load_preset`, non-finite parameters, LIDT/CW/hotspot/S-on-1 relaxation, duplicate IDs, unauthorized source injection, DM stroke overflow, and immutable task-spec tampering).
+- **OptiBench-Gym Verifiable RLVR Optical Design Benchmark (`optibench_gym.py`, `v2.1`)**
+  - Zero-dependency Gymnasium-compatible environment (`reset(seed)` / `step(action)` / `evaluate_policy()`) covering 6 verifiable optical bench tasks (`beam_expander_12mm`, `oap_safe_focus`, `treacy_zero_gdd`, `pbs_isolation_max`, `dm_strehl_recovery`, `beam_walk_alignment`) accepting structured action dicts or natural-language commands (100% oracle pass rate across deterministic and randomized seeds).
+  - Enforces strict per-task mutable-DOF allowlists, exact frozen-field equality, optical-path ancestry verification, physical aperture blocking (honoring 150 µm pinholes), transactional rollback, and path-independent potential-based reward shaping.
 - **Precision Engineering Web UI (`static/`)**
   - Millimeter rulers, 25 mm / 5 mm / free snap, interactive distance & angle measurement tool (`M`), Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), one-click mirror Auto-Aim, Dark / Publication White canvas toggle, high-contrast **1:1 True / 3× Vis** Gaussian beam-envelope toggle, inline **Standard Catalog EFL Snap** (`15–2000 mm` metric series with collimation-preserving shift), and live **Mechanical Mount Collision & Beam-Edge Clearance (`CLR`)** visual overlays.
 - **Physics-Verified Natural-Language AI Copilot (`copilot_engine.py`, `Ctrl+K`)**
@@ -82,10 +83,10 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
   1. 4f Spatial Filter & 2× Relay Telescope (800 nm, 150 µm pinhole)
   2. 90° OAP Ultrafast Focusing Beamline (800 nm, 100 mJ, 30 fs, vacuum beamline + 50 µm pellicle sampler)
   3. Mach-Zehnder Interferometer (632.8 nm, 5 mW CW He-Ne)
-  4. Adaptive Optics Closed-Loop Focusing Bench (635 nm, 1.2 mW CW diode, near-normal 7.5° DM + 2:1 4f DM→SHWFS pupil relay)
-  5. Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs TL, 1200 l/mm Treacy Pair in vacuum)
+  4. Adaptive Optics Closed-Loop Focusing Bench (635 nm, 1.2 mW CW diode, M1+M2 input steering pair + near-normal 7.8° DM + 2:1 4f DM→SHWFS pupil relay)
+  5. Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs TL, M1+M2 input steering pair + 1200 l/mm Treacy Pair in vacuum)
   6. Annular Hole-Mirror, Prism & Etalon Diagnostic Bench (800 nm)
-  7. Polarization Isolator (`PBS` + `QWP`) & `D-Cut` Pickoff Bench (800 nm)
+  7. Polarization Isolator (`PBS` + `QWP`) & `D-Cut` Pickoff Bench (800 nm, M1+M2 input steering pair)
 
 ---
 
@@ -135,9 +136,9 @@ obs, info = env.reset(seed=0)
 obs, reward, terminated, truncated, info = env.step("optimize dm")
 print(info["solved"], obs["task_metrics"]["strehl"], obs["task_metrics"]["pupil_energy_ratio"])
 
-# Benchmark any policy across all 5 optical engineering tasks
+# Benchmark any policy across all 6 optical engineering tasks
 report = evaluate_policy(oracle_policy, seeds=(0, 1), randomize=True)
-print(report["pass_rate_pct"])  # 100.0
+print(report["pass_rate_pct"])  # 100.0 (12/12 episodes)
 ```
 
 ---
@@ -162,7 +163,7 @@ python -m unittest discover -s . -p "test_*.py" -v
 | `/api/trace` | `POST` | Trace scene JSON (rays, Gaussian beam profile, safety audit, BOM) |
 | `/api/focal-psf` | `POST` | Compute 128×128 2D-FFT focal PSF (Airy vs. aberrated) & Strehl metrics |
 | `/api/polychromatic` | `POST` | Trace multi-wavelength dispersion fan, spatial chirp, PFT & Coddington astigmatism |
-| `/api/optimize` | `POST` | Fail-closed deterministic optimizer (`compress_gdd`, `dm_strehl`, `target_beam_diameter`) |
+| `/api/optimize` | `POST` | Fail-closed deterministic optimizer (`compress_gdd`, `dm_strehl`, `target_beam_diameter`, `beam_walk`) |
 | `/api/tolerance` | `POST` | Run deterministic alignment sensitivity tornado & Monte Carlo tolerance audit |
 | `/api/beam-compare` | `POST` | Analyze raw 8/16-bit TIFF/PNG/CSV Gaussian or annular beam profile against ABCD simulation |
 | `/api/export/svg` | `POST` | Download vector SVG layout |

@@ -235,6 +235,7 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
     hits = trace.get("hits") or []
     summary = trace.get("summary") or {}
     elems = scene.get("elements") or []
+    el_by_id_ver = {str(e.get("id") or ""): e for e in elems if isinstance(e, dict) and e.get("id")}
     hit_ids = {str(h.get("element_id") or "") for h in hits}
 
     issues: List[str] = []
@@ -244,8 +245,11 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
         et = h.get("type", "")
         lbl = h.get("label") or h.get("element_id")
         if st == "BLOCKED":
-            issues.append(f"BLOCKED rear-side hit on '{lbl}' ({h.get('element_id')}) — rotate normal by 180 deg.")
-        elif st == "DANGER" and et != "target":
+            if et == "aperture":
+                issues.append(f"BLOCKED aperture hit on '{lbl}' ({h.get('element_id')}) — beam struck opaque rim outside clear aperture.")
+            else:
+                issues.append(f"BLOCKED rear-side hit on '{lbl}' ({h.get('element_id')}) — rotate normal by 180 deg.")
+        elif st == "DANGER" and not pe.is_intentional_focus_target_hit(h, el_by_id_ver.get(str(h.get("element_id") or ""))):
             optical_dangers += 1
             lidt_pct = _f(h.get("lidt_pct"), 0.0)
             ca_pct = _f(h.get("ca_fill_pct"), 0.0)
@@ -325,6 +329,7 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
     beam_clearances = mech.get("beam_clearances") or []
     nonstandard_efl = mech.get("nonstandard_efl") or []
     ghost_hazards = mech.get("ghost_hazards") or []
+    alignment_dof = mech.get("alignment_dof") or []
 
     mount_coll_cnt = 0
     for c in mount_collisions:
@@ -388,11 +393,13 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
         "beam_clearance_count": len(beam_clearances),
         "nonstandard_efl_count": len(nonstandard_efl),
         "ghost_hazard_count": len(ghost_hazards),
+        "alignment_dof_issue_count": int(summary.get("alignment_dof_issue_count", 0)),
         "camera_undersampled_count": int(summary.get("camera_undersampled_count", 0)),
         "mount_collisions": mount_collisions,
         "beam_clearances": beam_clearances,
         "nonstandard_efl": nonstandard_efl,
         "ghost_hazards": ghost_hazards,
+        "alignment_dof": alignment_dof,
         "total_opl_mm": summary.get("total_opl_mm", 0.0),
         "min_waist_um": summary.get("min_waist_um", 0.0),
         "max_intensity_w_cm2": summary.get("max_intensity_w_cm2", 0.0),
@@ -515,6 +522,14 @@ def _build_contextual_options(scene: Dict[str, Any], ver: Dict[str, Any]) -> Lis
                 "actions": [{"op": "snap_standard_efl", "target": "all", "reposition": True}],
             })
 
+    dof_rows = ver.get("alignment_dof") or []
+    under_dof = [r for r in dof_rows if r.get("status") == "UNDERDETERMINED"]
+    if under_dof:
+        opts.append({
+            "label": f"Insert 2-mirror steering pair (M1+M2) before '{under_dof[0]['element_id']}'",
+            "actions": [{"op": "add_steering_pair"}],
+        })
+
     if (
         ver.get("mount_collision_count", 0) > 0
         or ver.get("tight_mount_count", 0) > 0
@@ -525,7 +540,7 @@ def _build_contextual_options(scene: Dict[str, Any], ver: Dict[str, Any]) -> Lis
             "prompt": "Explain all mechanical mount collisions or tight clearances in this layout and propose 2-3 clickable spacing options.",
         })
 
-    if not opts:
+    if len(opts) < 2:
         if any(e.get("type") in ("lens", "focusing_mirror", "oap") for e in elems):
             opts.append({"label": "Audit dispersion, B-integral & 2D FFT PSF", "prompt": "check dispersion"})
             opts.append({
@@ -820,7 +835,7 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                     el["diameter_mm"] = max(float(el.get("diameter_mm", 30.0)), round(need_ca + 6.0, 1))
                     log.append(f"Auto-widened '{el['id']}' clear aperture to {el['clear_aperture_mm']:g} mm")
                     fixed += 1
-                elif h.get("status") == "DANGER" and el.get("type") != "target":
+                elif h.get("status") == "DANGER" and not pe.is_intentional_focus_target_hit(h, el):
                     if _f(h.get("ca_fill_pct"), 0.0) >= 125.0:
                         need_ca = round(_f(h.get("beam_dia_mm"), 20.0) * 1.45, 1)
                         el["clear_aperture_mm"] = max(_f(el.get("clear_aperture_mm"), 25.0), need_ca)
@@ -950,6 +965,251 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
             if snapped_any == 0:
                 log.append("All focusing optics already use standard metric catalog focal lengths.")
 
+        elif op == "add_steering_pair":
+            src = next((e for e in elems if e.get("type") == "laser_source"), None)
+            if src is None:
+                log.append("Steering pair insertion aborted (fail-closed): no laser_source found in scene.")
+                continue
+            orig_ver_sp = verify_scene_physics(sc)
+            tr_pre = orig_ver_sp["trace"]
+            src_id = str(src.get("id") or "")
+            seg0 = next(
+                (s for s in (tr_pre.get("segments") or []) if s.get("branch") == "main" and str(s.get("from_id") or "") == src_id and s.get("to_id")),
+                None,
+            )
+            if seg0 is None:
+                log.append("Steering pair insertion aborted (fail-closed): source beam does not hit any downstream optic.")
+                continue
+            first_id = str(seg0.get("to_id") or "")
+            first_el = next((e for e in elems if str(e.get("id") or "") == first_id), None)
+            if first_el is None:
+                log.append("Steering pair insertion aborted (fail-closed): first downstream optic not found.")
+                continue
+
+            tbl = sc["table"]
+            tw = _f(tbl.get("width_mm"), 1200.0)
+            th = _f(tbl.get("height_mm"), 600.0)
+            s_ang = _f(src.get("angle_deg"), 0.0)
+            u_vec = pe.deg2vec(s_ang)
+            p_vec = pe.deg2vec(s_ang + 90.0)
+            sx, sy = _f(src.get("x"), 0.0), _f(src.get("y"), 0.0)
+            ex, ey = _f(first_el.get("x"), 0.0), _f(first_el.get("y"), 0.0)
+            seg_len = float(seg0.get("length_mm", 0.0))
+            w_src = max(_f((src.get("params") or {}).get("w0_mm"), 3.0), float(seg0.get("w1_mm", 0.0)), float(seg0.get("w2_mm", 0.0)), 0.5)
+            # Size steering mirrors to hold projected 45-deg beam comfortably <= 75% CA fill
+            req_ca = (2.0 * w_src * math.sqrt(2.0)) / 0.72
+            std_sizes = [(38.1, 34.0), (50.8, 45.0), (76.2, 68.0), (101.6, 92.0)]
+            chosen_sz = next((sz for sz in std_sizes if sz[1] >= req_ca), None)
+            if chosen_sz is None:
+                log.append(
+                    f"Steering pair insertion aborted (fail-closed): beam diameter 2w={2.0*w_src:.1f} mm requires "
+                    f"clear aperture {req_ca:.1f} mm exceeding standard 101.6 mm steering mirror catalog."
+                )
+                continue
+            m_dia, m_ca = chosen_sz
+            req_lever = act.get("lever_arm_mm")
+            lever_cands = [float(req_lever)] if (req_lever is not None and 50.0 <= _f(req_lever, 0.0) <= 400.0) else [100.0, 125.0, 75.0]
+
+            def _hits_by_root_source(tr_obj: Dict[str, Any]) -> Tuple[Dict[str, List[Tuple[str, str]]], Dict[str, set[str]], Dict[str, float]]:
+                t_hits = tr_obj.get("hits") or []
+                t_segs = tr_obj.get("segments") or []
+                par_i, _ = pe._trace_hit_ancestors(t_segs, t_hits)
+                seg_to = {
+                    s["to_hit_idx"]: s for s in t_segs
+                    if isinstance(s.get("to_hit_idx"), int) and not isinstance(s.get("to_hit_idx"), bool)
+                }
+                all_by_src: Dict[str, List[Tuple[str, str]]] = {}
+                dets_by_src: Dict[str, set[str]] = {}
+                for hi_k, hk in enumerate(t_hits):
+                    if hk.get("status") == "BLOCKED" or not hk.get("element_id"):
+                        continue
+                    cur_k = hi_k
+                    first_k = hi_k
+                    seen_k: set[int] = set()
+                    while isinstance(cur_k, int) and not isinstance(cur_k, bool) and 0 <= cur_k < len(t_hits) and cur_k not in seen_k:
+                        seen_k.add(cur_k)
+                        first_k = cur_k
+                        cur_k = par_i[cur_k] if 0 <= cur_k < len(par_i) else None
+                    s_root = seg_to.get(first_k)
+                    r_sid = str(s_root.get("from_id") or "") if s_root is not None else ""
+                    eid_k = str(hk["element_id"])
+                    br_k = str(hk.get("branch") or "main")
+                    all_by_src.setdefault(r_sid, []).append((eid_k, br_k))
+                    if str(hk.get("type") or "") in ("camera", "target"):
+                        dets_by_src.setdefault(r_sid, set()).add(eid_k)
+                all_sids = {str(e.get("id") or "") for e in elems if e.get("type") == "laser_source" and e.get("id")}
+                ret_by_src: Dict[str, float] = {sid_k: 0.0 for sid_k in all_sids}
+                for seg_k in t_segs:
+                    tid_k = str(seg_k.get("to_id") or "")
+                    if tid_k in ret_by_src:
+                        ret_by_src[tid_k] += float(seg_k.get("power_mw", 0.0) if seg_k.get("cw") else seg_k.get("energy_mj", 0.0))
+                return all_by_src, dets_by_src, ret_by_src
+
+            orig_all_by_src, orig_dets_by_src, base_ret_by_src = _hits_by_root_source(tr_pre)
+            orig_all_src = orig_all_by_src.get(src_id, [])
+            orig_retro_set = set(orig_ver_sp.get("retro_mirrors") or [])
+
+            def _obb_inside_table(el_obj: Dict[str, Any], pad_mm: float = 2.0) -> bool:
+                obb = pe._element_obb(el_obj)
+                if obb is None:
+                    return True
+                for pt in obb["corners"]:
+                    if not (pad_mm <= float(pt[0]) <= tw - pad_mm and pad_mm <= float(pt[1]) <= th - pad_mm):
+                        return False
+                return True
+
+            inserted_ok = False
+            m1_id = _unique_id(elems, "m_steer1")
+            m2_id = _unique_id(elems + [{"id": m1_id}], "m_steer2")
+            d_m2_cands = [d for d in (min(125.0, seg_len * 0.55), min(100.0, seg_len * 0.5), max(45.0, seg_len * 0.45)) if 40.0 <= d <= max(40.0, seg_len - 40.0)]
+            if not d_m2_cands and seg_len >= 70.0:
+                d_m2_cands = [seg_len * 0.5]
+
+            for d_m2 in d_m2_cands:
+                m2_x = ex - d_m2 * float(u_vec[0])
+                m2_y = ey - d_m2 * float(u_vec[1])
+                for lv in lever_cands:
+                    for sgn in (1.0, -1.0):
+                        m1_x = m2_x + sgn * lv * float(p_vec[0])
+                        m1_y = m2_y + sgn * lv * float(p_vec[1])
+                        nsx = sx + sgn * lv * float(p_vec[0])
+                        nsy = sy + sgn * lv * float(p_vec[1])
+                        ang_m1 = pe.compute_auto_aim_angle(s_ang, m1_x, m1_y, m2_x, m2_y)
+                        dir_12 = pe.normalize_angle_deg(math.degrees(math.atan2(m2_y - m1_y, m2_x - m1_x)))
+                        ang_m2 = pe.compute_auto_aim_angle(dir_12, m2_x, m2_y, ex, ey)
+                        m1_el = {
+                            "id": m1_id,
+                            "type": "flat_mirror",
+                            "label": "M1 (Steering)",
+                            "x": round(m1_x, 3),
+                            "y": round(m1_y, 3),
+                            "angle_deg": round(ang_m1, 3),
+                            "diameter_mm": m_dia,
+                            "clear_aperture_mm": m_ca,
+                            "thickness_mm": 9.5,
+                            "focal_length_mm": None,
+                            "lidt_j_cm2": 1.0,
+                            "params": {"reflectivity_pct": 99.5, "part_hint": f"HR Steering Mirror Ø{m_dia:g} mm"},
+                        }
+                        m2_el = {
+                            "id": m2_id,
+                            "type": "flat_mirror",
+                            "label": "M2 (Steering)",
+                            "x": round(m2_x, 3),
+                            "y": round(m2_y, 3),
+                            "angle_deg": round(ang_m2, 3),
+                            "diameter_mm": m_dia,
+                            "clear_aperture_mm": m_ca,
+                            "thickness_mm": 9.5,
+                            "focal_length_mm": None,
+                            "lidt_j_cm2": 1.0,
+                            "params": {"reflectivity_pct": 99.5, "part_hint": f"HR Steering Mirror Ø{m_dia:g} mm"},
+                        }
+                        cand_sc = copy.deepcopy(sc)
+                        cand_els = cand_sc["elements"]
+                        src_idx = next(i for i, e in enumerate(cand_els) if str(e.get("id") or "") == src_id)
+                        cand_els[src_idx]["x"] = round(nsx, 3)
+                        cand_els[src_idx]["y"] = round(nsy, 3)
+                        if not (
+                            _obb_inside_table(cand_els[src_idx])
+                            and _obb_inside_table(m1_el)
+                            and _obb_inside_table(m2_el)
+                        ):
+                            continue
+                        cand_els.insert(src_idx + 1, m1_el)
+                        cand_els.insert(src_idx + 2, m2_el)
+                        cand_ver_sp = verify_scene_physics(cand_sc)
+                        tr_c = cand_ver_sp["trace"]
+                        c_hits = tr_c.get("hits") or []
+                        c_segs = tr_c.get("segments") or []
+
+                        # Full per-element safety & collision-pair regression check
+                        if pe._audit_optimizer_safety(tr_pre, tr_c, elements=cand_els):
+                            continue
+                        if orig_ver_sp["passed"] and not cand_ver_sp["passed"]:
+                            continue
+
+                        cand_all_by_src, cand_dets_by_src, cand_ret_by_src = _hits_by_root_source(tr_c)
+
+                        # Verify M1, M2, and first_id are hit specifically by src_id (no cross-source substitution!)
+                        cand_par_c, _ = pe._trace_hit_ancestors(c_segs, c_hits)
+                        cand_seg_to_c = {
+                            s["to_hit_idx"]: s for s in c_segs
+                            if isinstance(s.get("to_hit_idx"), int) and not isinstance(s.get("to_hit_idx"), bool)
+                        }
+
+                        def _hit_for_src(target_eid: str) -> Optional[Dict[str, Any]]:
+                            for hi_q, hq in enumerate(c_hits):
+                                if str(hq.get("element_id") or "") != target_eid or hq.get("branch") != "main" or hq.get("status") == "BLOCKED":
+                                    continue
+                                cur_q = hi_q
+                                first_q = hi_q
+                                seen_q: set[int] = set()
+                                while isinstance(cur_q, int) and not isinstance(cur_q, bool) and 0 <= cur_q < len(c_hits) and cur_q not in seen_q:
+                                    seen_q.add(cur_q)
+                                    first_q = cur_q
+                                    cur_q = cand_par_c[cur_q] if 0 <= cur_q < len(cand_par_c) else None
+                                sr_q = cand_seg_to_c.get(first_q)
+                                if sr_q is not None and str(sr_q.get("from_id") or "") == src_id:
+                                    return hq
+                            return None
+
+                        h_m1 = _hit_for_src(m1_id)
+                        h_m2 = _hit_for_src(m2_id)
+                        h_f1 = _hit_for_src(first_id)
+                        if h_m1 is None or h_m2 is None or h_f1 is None:
+                            continue
+                        if (
+                            h_m1.get("status") != "OK" or float(h_m1.get("ca_fill_pct_raw", h_m1.get("ca_fill_pct", 999.0))) > 85.0
+                            or h_m2.get("status") != "OK" or float(h_m2.get("ca_fill_pct_raw", h_m2.get("ca_fill_pct", 999.0))) > 85.0
+                        ):
+                            continue
+                        if math.hypot(float(h_f1["x"]) - ex, float(h_f1["y"]) - ey) > 0.5:
+                            continue
+
+                        # Preserve exact per-source hit lineage across ALL branches (main + split) for src_id
+                        # AND preserve every other laser source's main/split lineage & exact detector set unchanged!
+                        cand_all_src = cand_all_by_src.get(src_id, [])
+                        req_src_seq = [(m1_id, "main"), (m2_id, "main")] + list(orig_all_src)
+                        if cand_all_src != req_src_seq:
+                            continue
+                        if set(cand_all_by_src.keys()) != set(orig_all_by_src.keys()):
+                            continue
+                        other_broken = False
+                        for osid, o_seq in orig_all_by_src.items():
+                            if osid == src_id:
+                                continue
+                            if cand_all_by_src.get(osid, []) != o_seq:
+                                other_broken = True
+                                break
+                        if other_broken or cand_dets_by_src != orig_dets_by_src:
+                            continue
+
+                        # Block ANY newly created return feedback into ANY laser source or retro-reflections
+                        if any(cand_ret_by_src.get(sid_k, 0.0) > base_ret_by_src.get(sid_k, 0.0) + 1e-9 for sid_k in base_ret_by_src):
+                            continue
+                        if set(cand_ver_sp.get("retro_mirrors") or []) - orig_retro_set:
+                            continue
+
+                        sc = cand_sc
+                        elems = sc["elements"]
+                        log.append(
+                            f"Inserted 2-mirror steering pair ({m1_id} at ({m1_el['x']:g}, {m1_el['y']:g}), "
+                            f"{m2_id} at ({m2_el['x']:g}, {m2_el['y']:g}), {lv:g} mm lever arm) upstream of '{first_id}'."
+                        )
+                        inserted_ok = True
+                        break
+                    if inserted_ok:
+                        break
+                if inserted_ok:
+                    break
+
+            if not inserted_ok:
+                log.append(
+                    f"Steering pair insertion aborted (fail-closed): insufficient safe, collision-free table space between "
+                    f"'{src_id}' and '{first_id}' preserving downstream alignment (separation {seg_len:.1f} mm)."
+                )
+
         elif op == "optimize_layout":
             goal_str = str(act.get("goal") or "").strip()
             try:
@@ -960,6 +1220,8 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                     target_dia_mm=act.get("target_dia_mm"),
                     snap_efl=snap_flag,
                     detector_id=act.get("detector_id"),
+                    mirror_ids=act.get("mirror_ids"),
+                    target_ids=act.get("target_ids"),
                 )
             except ValueError as exc:
                 log.append(f"Optimization failed: {exc}")
@@ -993,8 +1255,8 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
             "• add <lens|flat_mirror|d_mirror|oap|grating|prism|hole_mirror|pbs|qwp|hwp|etalon|beamsplitter|camera|aperture|filter> at <x>,<y> [f=<mm>]\n"
             "• move <id/label> to <x>,<y> | rotate <id/label> to <deg> | flip <id/label>\n"
             "• set <id/label> f=<mm> / material=<fused_silica|bk7|caf2|sapphire> / thickness=<mm> / defocus=<rad>\n"
-            "• auto-aim <mirror> to <target> | delete <id/label>\n"
-            "• snap efl [id/all] | optimize gdd | optimize dm | optimize beam <mm> [snap] | check safety | check dispersion | check polychromatic | check ghosts | check tolerance | fix safety"
+            "• auto-aim <mirror> to <target> | delete <id/label> | add steering pair\n"
+            "• snap efl [id/all] | optimize gdd | optimize dm | optimize beam <mm> [snap] | optimize beamwalk | check dof | check safety | check dispersion | check polychromatic | check ghosts | check tolerance | fix safety"
         )
 
     # 1. Preset switching
@@ -1010,6 +1272,23 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
     if re.search(r"\b(?:optimize|close|maximize|conjugate)\s+(?:the\s+)?(?:dm|deformable\s+mirror|dm\s+loop|strehl|wavefront|ao\s+loop)\b", low):
         actions.append({"op": "optimize_layout", "goal": "dm_strehl"})
         return actions, "Running closed-loop deformable mirror Zernike conjugation on fixed pupil."
+    if re.search(r"\b(?:check|audit|inspect)\s+(?:alignment\s+dof|dof|steering(?:\s+dof|\s+mirrors?)?|beam[\s_-]*walk)\b", low):
+        ver_now = verify_scene_physics(scene)
+        rows = ver_now.get("alignment_dof") or []
+        if not rows:
+            return [], "Alignment DOF audit: no alignment-critical optics (DM, OAP, grating, etalon, PBS, aperture) on the active beam path."
+        parts = []
+        for r in rows:
+            lv = f"{r['lever_arm_mm']:g} mm lever" if r.get("lever_arm_mm") is not None else f"{r['steering_count']}/2 mirrors"
+            parts.append(f"{r['element_id']}={r['status']} ({lv})")
+        return [], f"Alignment DOF audit ({len(rows)} critical optic(s), {ver_now.get('alignment_dof_issue_count', 0)} issue(s)): " + "; ".join(parts)
+    if re.search(r"\b(?:add|insert|place)\s+(?:a\s+)?(?:2[\s-]*mirror\s+)?(?:steering[\s_-]*(?:pair|mirrors?|dogleg)|dogleg(?:\s+mirrors?)?|beam[\s_-]*walk\s+mirrors?)\b", low):
+        actions.append({"op": "add_steering_pair"})
+        return actions, "Inserting a 2-mirror kinematic input steering dogleg (M1 + M2) upstream of the first optic."
+    if re.search(r"\b(?:optimize|run|do|execute)\s+(?:the\s+)?(?:beam[\s_-]*walk|steering[\s_-]*pair)\b|\b(?:walk|align)\s+(?:the\s+)?beam\b|\bbeam[\s_-]*walk\b", low):
+        actions.append({"op": "optimize_layout", "goal": "beam_walk"})
+        return actions, "Running analytical 2-mirror kinematic beam-walking alignment solver."
+
     m_opt_dia = re.search(
         r"\b(?:optimize|tune)\s+(?:the\s+)?(?:beam(?:\s+size|\s+diameter)?|relay(?:\s+beam)?)\s+(?:to\s+)?([0-9]+(?:\.[0-9]+)?)\s*mm\b",
         low,
@@ -1208,6 +1487,8 @@ Respond ONLY with a valid JSON object matching this exact schema (no markdown fe
     {"op": "flip_normal", "target": "m1_fold"},
     {"op": "delete_element", "target": "pinhole_sf"},
     {"op": "snap_standard_efl", "target": "all", "reposition": true},
+    {"op": "add_steering_pair"},
+    {"op": "optimize_layout", "goal": "compress_gdd|dm_strehl|target_beam_diameter|beam_walk"},
     {"op": "fix_safety"}
   ],
   "options": [
@@ -1508,6 +1789,15 @@ def _audit_llm_scene_invariants(
     return violations
 
 
+def _has_aborted_action(action_log: List[str]) -> bool:
+    return any(
+        ln.startswith("Optimization failed:")
+        or ln.startswith("Optimization aborted")
+        or ln.startswith("Steering pair insertion aborted")
+        for ln in (action_log or [])
+    )
+
+
 def run_copilot(
     prompt: str,
     scene: Dict[str, Any],
@@ -1525,22 +1815,23 @@ def run_copilot(
         orig_ver = verify_scene_physics(scene)
         new_scene, action_log = apply_actions(scene, direct_actions)
         ver = verify_scene_physics(new_scene)
-        # Fail-closed guard: never let a direct option break a previously passing bench
-        if direct_actions and orig_ver["passed"] and not ver["passed"]:
+        aborted = bool(direct_actions) and _has_aborted_action(action_log)
+        # Fail-closed guard: never let a direct option abort silently or break a previously passing bench
+        if aborted or (direct_actions and orig_ver["passed"] and not ver["passed"]):
             return {
                 "ok": True,
                 "applied": False,
                 "mode": "option",
                 "explanation": (
-                    f"Selected option failed physics verification and was NOT applied. "
+                    f"Selected option was aborted or failed physics verification and was NOT applied. "
                     f"{prompt or ''}".strip()
                 ),
-                "telemetry_line": _format_telemetry_line(ver),
+                "telemetry_line": _format_telemetry_line(orig_ver if aborted else ver),
                 "actions": direct_actions,
                 "action_log": action_log,
                 "options": _build_contextual_options(scene, orig_ver),
                 "repair_rounds": 0,
-                "verification": {k: v for k, v in ver.items() if k != "trace"},
+                "verification": {k: v for k, v in (orig_ver if aborted else ver).items() if k != "trace"},
                 "scene": copy.deepcopy(scene),
                 "candidate_scene": new_scene,
                 "trace": orig_ver["trace"],
@@ -1564,6 +1855,23 @@ def run_copilot(
     if mode_norm == "local":
         actions, explanation = parse_offline_command(prompt, scene)
         new_scene, action_log = apply_actions(scene, actions)
+        aborted = bool(actions) and _has_aborted_action(action_log)
+        if aborted:
+            orig_ver = verify_scene_physics(scene)
+            return {
+                "ok": True,
+                "applied": False,
+                "mode": "local",
+                "explanation": f"Action aborted (fail-closed) and was NOT applied. {explanation}",
+                "telemetry_line": _format_telemetry_line(orig_ver),
+                "actions": actions,
+                "action_log": action_log,
+                "options": _build_contextual_options(scene, orig_ver),
+                "repair_rounds": 0,
+                "verification": {k: v for k, v in orig_ver.items() if k != "trace"},
+                "scene": copy.deepcopy(scene),
+                "trace": orig_ver["trace"],
+            }
         ver = verify_scene_physics(new_scene)
         return {
             "ok": True,
@@ -1659,7 +1967,7 @@ def run_copilot(
     explanation = ""
     repair_rounds = 0
     unresolved_cheat_blocks: List[str] = []
-    unresolved_opt_failures: List[str] = []
+    unresolved_opt_failures_by_op: Dict[str, List[str]] = {}
     prev_passed = True
     orig_is_cw = bool((orig_ver.get("trace") or {}).get("summary", {}).get("cw", False))
     orig_max_lidt_by_type: Dict[str, float] = {}
@@ -1765,18 +2073,29 @@ def run_copilot(
             elif attempt > 0 and not step_actions and unresolved_cheat_blocks:
                 inv_violations.extend(unresolved_cheat_blocks)
 
-            step_opt_failures = [
+            step_opt_fail_opt = [
                 ln for ln in step_log
-                if ln.startswith("Optimization failed:") or ln.startswith("Optimization aborted (fail-closed):")
+                if ln.startswith("Optimization failed:") or ln.startswith("Optimization aborted")
             ]
-            step_opt_successes = [
-                a for a in step_actions
-                if str(a.get("op") or a.get("action") or "").strip().lower() == "optimize_layout"
+            step_opt_fail_steer = [
+                ln for ln in step_log
+                if ln.startswith("Steering pair insertion aborted")
             ]
-            if step_opt_failures:
-                unresolved_opt_failures.extend(step_opt_failures)
-            elif step_opt_successes:
-                unresolved_opt_failures.clear()
+            step_ops_ran = {
+                str(a.get("op") or a.get("action") or "").strip().lower()
+                for a in step_actions
+            }
+            if step_opt_fail_opt:
+                unresolved_opt_failures_by_op.setdefault("optimize_layout", []).extend(step_opt_fail_opt)
+            elif "optimize_layout" in step_ops_ran:
+                unresolved_opt_failures_by_op.pop("optimize_layout", None)
+            if step_opt_fail_steer:
+                unresolved_opt_failures_by_op.setdefault("add_steering_pair", []).extend(step_opt_fail_steer)
+            elif "add_steering_pair" in step_ops_ran:
+                unresolved_opt_failures_by_op.pop("add_steering_pair", None)
+            unresolved_opt_failures = [
+                msg for msgs in unresolved_opt_failures_by_op.values() for msg in msgs
+            ]
             for of in unresolved_opt_failures:
                 inv_violations.append(f"Batch optimization failure (fail-closed): {of}")
 

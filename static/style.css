@@ -721,9 +721,79 @@ html, body {
 .pstat-row span:last-child { color: var(--text-bright); font-weight: 700; font-variant-numeric: tabular-nums; }
 
 /* BOM / Safety Table Pane */
+.bom-pane {
+  flex-direction: column;
+}
+
+.dof-audit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  background: #141a23;
+  border-bottom: 1px solid var(--hairline);
+  font-family: var(--mono);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.dof-audit-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.dof-title {
+  color: var(--muted);
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  white-space: nowrap;
+}
+
+.dof-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.dof-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  border: 1px solid var(--hairline-strong);
+  white-space: nowrap;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.dof-chip.OK {
+  color: var(--ok);
+  border-color: rgba(41, 204, 138, 0.45);
+  background: var(--ok-dim);
+}
+
+.dof-chip.SHORT_LEVER {
+  color: var(--warn);
+  border-color: rgba(240, 165, 0, 0.55);
+  background: var(--warn-dim);
+}
+
+.dof-chip.UNDERDETERMINED {
+  color: var(--danger);
+  border-color: rgba(235, 77, 85, 0.6);
+  background: var(--danger-dim);
+}
+
 .bom-wrap {
   width: 100%;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow: auto;
   background: #0f131a;
 }

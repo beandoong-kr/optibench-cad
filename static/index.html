@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>OptiBench CAD v2.0 // Open-Source Optical Table CAD &amp; AI Copilot</title>
+  <title>OptiBench CAD v2.1 // Open-Source Optical Table CAD &amp; AI Copilot</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -179,7 +179,14 @@
       </div>
 
       <!-- Tab 2: Safety Audit & BOM Table -->
-      <div id="pane-bom" class="dock-pane">
+      <div id="pane-bom" class="dock-pane bom-pane">
+        <div id="dofAuditBar" class="dof-audit-bar">
+          <div class="dof-audit-left">
+            <span class="dof-title">ALIGNMENT DOF (2-MIRROR):</span>
+            <div id="dofChips" class="dof-chips"></div>
+          </div>
+          <button id="btnBeamWalk" class="tb-btn accent" style="height:20px;padding:0 8px;flex-shrink:0" title="Run analytical 2-mirror kinematic beam-walk alignment solver">Beam Walk</button>
+        </div>
         <div class="bom-wrap">
           <table class="cad-table">
             <thead>
@@ -258,6 +265,7 @@
               <button class="cp-chip" data-cmd="snap efl">Snap Std EFL</button>
               <button class="cp-chip" data-cmd="optimize gdd">Zero GDD</button>
               <button class="cp-chip" data-cmd="optimize dm">Optimize DM</button>
+              <button class="cp-chip" data-cmd="optimize beamwalk">Beam Walk</button>
               <button class="cp-chip" data-cmd="check ghosts">Audit Ghosts</button>
               <button class="cp-chip" data-cmd="check polychromatic">Polychromatic</button>
               <button class="cp-chip" data-cmd="check tolerance">Monte Carlo Tol</button>

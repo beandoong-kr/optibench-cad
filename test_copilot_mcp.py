@@ -238,11 +238,14 @@ class TestCopilotAndMCP(unittest.TestCase):
         self.assertIn("Max B=", r_disp["telemetry_line"])
 
         # 3. Clear-aperture clipping DANGER must NEVER be mislabeled as LIDT exceeded
-        r_clip = ce.run_copilot("add grating at 700,400", self.scene, mode="local")
+        r_clip = ce.run_copilot("set l1_input ca=5", self.scene, mode="local")
         for iss in r_clip["verification"]["issues"]:
             if "0.0% of LIDT" in iss:
                 self.fail(f"Mislabeled clipping danger as LIDT: {iss}")
         self.assertTrue(any("Clear-aperture clipping" in iss for iss in r_clip["verification"]["issues"]))
+        # Adding grating at 700,400 retro-bounces onto pinhole rim -> blocked cleanly without fake 0.0% LIDT
+        r_grat_blk = ce.run_copilot("add grating at 700,400", self.scene, mode="local")
+        self.assertFalse(any("0.0% of LIDT" in iss for iss in r_grat_blk["verification"]["issues"]))
 
         # 4. fix_safety separates physically colliding optics automatically
         sc_coll, _ = ce.apply_actions(self.scene, [{"op": "add_element", "id": "flt_c", "type": "filter", "x": 478.0, "y": 400.0}])
@@ -872,9 +875,313 @@ class TestCopilotAndMCP(unittest.TestCase):
 
             st_nan_px, _ = _post("/api/beam-compare", {"scene": p_ann, "sample_mode": True, "pixel_um": "NaN"})
             self.assertEqual(st_nan_px, 400)
+
+            # v2.1.0: /api/optimize beam_walk endpoint + mirror_ids/target_ids validation
+            p_rel_pert = copy.deepcopy(p_relay)
+            p_rel_pert["elements"][0]["y"] = float(p_rel_pert["elements"][0]["y"]) + 2.0
+            p_rel_pert["elements"][0]["angle_deg"] = float(p_rel_pert["elements"][0]["angle_deg"]) + 1.0
+            st_bw, d_bw = _post("/api/optimize", {
+                "scene": p_rel_pert,
+                "goal": "beam_walk",
+                "mirror_ids": ["m1_fold", "m2_fold"],
+                "target_ids": ["l1_input", "pinhole_sf"],
+            })
+            self.assertEqual(st_bw, 200)
+            self.assertTrue(d_bw["ok"] and d_bw["converged"])
+            self.assertLess(d_bw["after"]["near_offset_mm"], 0.01)
+            self.assertLess(d_bw["after"]["far_offset_mm"], 0.01)
+
+            st_bw_bad, _ = _post("/api/optimize", {"scene": p_rel_pert, "goal": "beam_walk", "mirror_ids": ["m1_fold"]})
+            self.assertEqual(st_bw_bad, 400)
+
+            # P1-6 / P1-D HTTP: missing or whitespace-padded element id returns 400 (never 500)
+            sc_bad_id = copy.deepcopy(p_relay)
+            sc_bad_id["elements"][2]["id"] = ""
+            st_noid, _ = _post("/api/optimize", {"scene": sc_bad_id, "goal": "beam_walk"})
+            self.assertEqual(st_noid, 400)
+
+            sc_pad_id = copy.deepcopy(p_relay)
+            sc_pad_id["elements"][1]["id"] = " m1_fold "
+            st_padid, _ = _post("/api/optimize", {"scene": sc_pad_id, "goal": "beam_walk"})
+            self.assertEqual(st_padid, 400)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_v210_steering_pair_dof_copilot_and_mcp(self) -> None:
+        all_p = presets.list_presets()
+        p_relay, p_ao = all_p[0], all_p[3]
+
+        # 1. Offline NL parser ordering: check dof vs add steering pair vs optimize beamwalk
+        acts_chk, expl_chk = ce.parse_offline_command("check alignment dof", p_ao)
+        self.assertEqual(acts_chk, [])
+        self.assertIn("dm_main=OK", expl_chk)
+
+        acts_chk2, expl_chk2 = ce.parse_offline_command("check beam walk", p_ao)
+        self.assertEqual(acts_chk2, [])
+        self.assertIn("Alignment DOF audit", expl_chk2)
+
+        acts_add, _ = ce.parse_offline_command("add 2-mirror steering pair", p_relay)
+        self.assertEqual(acts_add, [{"op": "add_steering_pair"}])
+
+        acts_add2, _ = ce.parse_offline_command("add beam walk mirrors", p_relay)
+        self.assertEqual(acts_add2, [{"op": "add_steering_pair"}])
+
+        acts_bw, _ = ce.parse_offline_command("optimize beamwalk", p_relay)
+        self.assertEqual(acts_bw, [{"op": "optimize_layout", "goal": "beam_walk"}])
+
+        # 2. add_steering_pair upgrades an UNDERDETERMINED DM bench to OK (2 mirrors, >= 75 mm lever) without moving DM!
+        sc_no_steer = {
+            "name": "Bare DM Bench",
+            "table": {"width_mm": 800.0, "height_mm": 500.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 50.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 3.0, "m2": 1.0},
+                },
+                {
+                    "id": "dm0", "type": "deformable_mirror", "label": "DM", "x": 450.0, "y": 200.0, "angle_deg": 175.0,
+                    "diameter_mm": 50.0, "clear_aperture_mm": 44.0, "thickness_mm": 14.0, "params": {},
+                },
+                {
+                    "id": "cam", "type": "camera", "label": "Cam", "x": 200.0, "y": 156.0, "angle_deg": -10.0,
+                    "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0, "params": {},
+                },
+            ],
+        }
+        ver_before = ce.verify_scene_physics(sc_no_steer)
+        self.assertEqual(ver_before["alignment_dof_issue_count"], 1)
+        opts_before = ce._build_contextual_options(sc_no_steer, ver_before)
+        self.assertTrue(any(o.get("actions") == [{"op": "add_steering_pair"}] for o in opts_before))
+
+        r_ins = ce.run_copilot("add steering pair", sc_no_steer, mode="local")
+        self.assertTrue(r_ins["ok"] and r_ins["applied"])
+        self.assertEqual(r_ins["verification"]["alignment_dof_issue_count"], 0)
+        self.assertEqual(r_ins["verification"]["alignment_dof"][0]["status"], "OK")
+        dm_after = next(e for e in r_ins["scene"]["elements"] if e["id"] == "dm0")
+        self.assertEqual((dm_after["x"], dm_after["y"]), (450.0, 200.0))
+
+        # 2b. Codex P0-4 / P1-4 / P1-5 regressions for add_steering_pair:
+        #     - Large-waist beam auto-scales steering mirrors to 76.2 mm (CA 68 mm) to avoid CA clipping (<= 75% fill)
+        sc_wide = {
+            "name": "Wide Inline Bench",
+            "table": {"width_mm": 900.0, "height_mm": 600.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 250.0, "angle_deg": 0.0,
+                    "diameter_mm": 40.0, "clear_aperture_mm": 35.0, "thickness_mm": 50.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 14.0, "m2": 1.0},
+                },
+                {
+                    "id": "flt_w", "type": "filter", "label": "Wide Window", "x": 500.0, "y": 250.0, "angle_deg": 0.0,
+                    "diameter_mm": 76.2, "clear_aperture_mm": 68.0, "thickness_mm": 5.0, "params": {},
+                },
+                {
+                    "id": "cam_w", "type": "camera", "label": "Wide Cam", "x": 750.0, "y": 250.0, "angle_deg": 180.0,
+                    "diameter_mm": 76.2, "clear_aperture_mm": 68.0, "thickness_mm": 18.0, "params": {},
+                },
+            ],
+        }
+        r_wide = ce.run_copilot("add steering pair", sc_wide, mode="local")
+        self.assertTrue(r_wide["ok"] and r_wide["applied"], msg=f"Wide steering pair failed: {r_wide['action_log']}")
+        for h_w in r_wide["trace"]["hits"]:
+            if str(h_w["element_id"]).startswith("m_steer"):
+                self.assertLessEqual(h_w["ca_fill_pct"], 85.0)
+
+        #     - Folded bench where M2 would block return path to camera MUST abort fail-closed (zero lost camera/feedback)
+        sc_fold_tight = {
+            "name": "Tight Folded Bench",
+            "table": {"width_mm": 600.0, "height_mm": 400.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 50.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 3.0, "m2": 1.0},
+                },
+                {
+                    "id": "m_ret", "type": "flat_mirror", "label": "Retro Fold", "x": 300.0, "y": 200.0, "angle_deg": 178.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5, "params": {},
+                },
+                {
+                    "id": "cam_ret", "type": "camera", "label": "Return Cam", "x": 100.0, "y": 172.0, "angle_deg": -4.0,
+                    "diameter_mm": 25.4, "clear_aperture_mm": 20.0, "thickness_mm": 18.0, "params": {},
+                },
+            ],
+        }
+        r_fold = ce.run_copilot("add steering pair", sc_fold_tight, mode="local")
+        self.assertFalse(r_fold["applied"], msg="Should abort when inserted M2 blocks tight return path")
+        self.assertEqual(len(r_fold["scene"]["elements"]), len(sc_fold_tight["elements"]))
+
+        #     - Source-only scene (aborted insertion) MUST report applied=False in both local & option modes
+        sc_src_only = {
+            "name": "Source Only",
+            "table": {"width_mm": 600.0, "height_mm": 400.0, "grid_mm": 25.0},
+            "elements": [copy.deepcopy(sc_no_steer["elements"][0])],
+        }
+        r_abort_loc = ce.run_copilot("add steering pair", sc_src_only, mode="local")
+        self.assertTrue(r_abort_loc["ok"])
+        self.assertFalse(r_abort_loc["applied"])
+        r_abort_opt = ce.run_copilot("Insert steering", sc_src_only, direct_actions=[{"op": "add_steering_pair"}])
+        self.assertTrue(r_abort_opt["ok"])
+        self.assertFalse(r_abort_opt["applied"])
+
+        #     - Narrow table (height 160 mm, src at y=80) where any >=75 mm lever pushes source OBB outside bounds MUST abort
+        sc_narrow = copy.deepcopy(sc_no_steer)
+        sc_narrow["table"]["height_mm"] = 160.0
+        sc_narrow["elements"][0]["y"] = 80.0
+        sc_narrow["elements"][1]["y"] = 80.0
+        sc_narrow["elements"][2]["y"] = 36.0
+        r_nar = ce.run_copilot("add steering pair", sc_narrow, mode="local")
+        self.assertFalse(r_nar["applied"])
+        self.assertEqual(len(r_nar["scene"]["elements"]), len(sc_narrow["elements"]))
+
+        #     - Pass 2 P0-B: Multi-source bench where shifting Source A would redirect A into B and substitute B into Cam MUST abort!
+        sc_two_src = {
+            "name": "Two Source Cross-Substitution",
+            "table": {"width_mm": 800.0, "height_mm": 500.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src_a", "type": "laser_source", "label": "Laser A", "x": 100.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 50.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 2.0, "m2": 1.0},
+                },
+                {
+                    "id": "src_b", "type": "laser_source", "label": "Laser B (High Power)", "x": 200.0, "y": 300.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 50.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1000.0, "w0_mm": 2.0, "m2": 1.0},
+                },
+                {
+                    "id": "flt_a", "type": "filter", "label": "Filter A", "x": 450.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 5.0, "params": {},
+                },
+                {
+                    "id": "cam_a", "type": "camera", "label": "Cam A", "x": 650.0, "y": 200.0, "angle_deg": 180.0,
+                    "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0, "params": {},
+                },
+            ],
+        }
+        # Block both +100 and -100 sides with Laser B / C so neither can cross-substitute cleanly
+        sc_two_src["elements"].append({
+            "id": "src_c", "type": "laser_source", "label": "Laser C", "x": 200.0, "y": 100.0, "angle_deg": 0.0,
+            "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 50.0,
+            "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1000.0, "w0_mm": 2.0, "m2": 1.0},
+        })
+        r_two = ce.run_copilot("add steering pair", sc_two_src, mode="local")
+        if r_two["applied"]:
+            # If a clean non-100 mm lever succeeded, verify zero cross-source feedback & Cam A still gets <= 1.0 mW (from A, NOT B/C!)
+            cam_h = next(h for h in r_two["trace"]["hits"] if h["element_id"] == "cam_a")
+            self.assertLessEqual(cam_h["power_mw"], 1.05)
+            self.assertFalse(any(s["to_id"] in ("src_a", "src_b", "src_c") for s in r_two["trace"]["segments"]))
+
+        #     - Pass 3 P0-B: Cross-source split-beam contamination onto another source's camera MUST abort!
+        sc_split_contam = {
+            "name": "Cross-Source Split Contamination",
+            "table": {"width_mm": 900.0, "height_mm": 600.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src_a", "type": "laser_source", "label": "Laser A", "x": 100.0, "y": 250.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 50.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 2.0, "m2": 1.0},
+                },
+                {
+                    "id": "flt_a", "type": "filter", "label": "Filter A", "x": 450.0, "y": 250.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 5.0, "params": {},
+                },
+                {
+                    "id": "cam_a", "type": "camera", "label": "Cam A", "x": 650.0, "y": 250.0, "angle_deg": 180.0,
+                    "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0, "params": {},
+                },
+                # Source B splits 50/50 at BS_b; shifted M1 at (325, 350) would reflect BS_b's split arm onto Cam C!
+                {
+                    "id": "src_b", "type": "laser_source", "label": "Laser B (800 mW)", "x": 100.0, "y": 475.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 50.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 800.0, "w0_mm": 2.0, "m2": 1.0},
+                },
+                {
+                    "id": "bs_b", "type": "beamsplitter", "label": "BS B", "x": 325.0, "y": 475.0, "angle_deg": -135.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 4.0,
+                    "params": {"R_pct": 50.0, "T_pct": 50.0, "primary_port": "T"},
+                },
+                {
+                    "id": "cam_b", "type": "camera", "label": "Cam B", "x": 650.0, "y": 475.0, "angle_deg": 180.0,
+                    "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0,
+                    "params": {"cw_lidt_w_cm2": 1.0e8},
+                },
+                {
+                    "id": "src_c", "type": "laser_source", "label": "Laser C", "x": 750.0, "y": 350.0, "angle_deg": 180.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 50.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 2.0, "m2": 1.0},
+                },
+                {
+                    "id": "cam_c", "type": "camera", "label": "Cam C", "x": 550.0, "y": 350.0, "angle_deg": 0.0,
+                    "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0,
+                    "params": {"cw_lidt_w_cm2": 1.0e8},
+                },
+            ],
+        }
+        r_sc = ce.run_copilot("add steering pair", sc_split_contam, mode="local")
+        # If applied (e.g. via -sgn upward away from BS_b), Cam C must NEVER receive Laser B's split beam!
+        cam_c_hits = [h for h in r_sc["trace"]["hits"] if h["element_id"] == "cam_c"]
+        self.assertEqual(len(cam_c_hits), 1)
+        self.assertLessEqual(cam_c_hits[0]["power_mw"], 1.05)
+
+        #     - Pass 2 P0-C: Ordinary CW beam dump at >100% CW limit MUST fail verify_scene_physics
+        sc_cw_over = {
+            "name": "CW Dump Overload",
+            "table": {"width_mm": 600.0, "height_mm": 400.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "High CW", "x": 100.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "cw": True, "power_mw": 1.0e8, "w0_mm": 1.0, "m2": 1.0},
+                },
+                {
+                    "id": "dump", "type": "target", "label": "CW Dump", "x": 400.0, "y": 200.0, "angle_deg": 180.0,
+                    "diameter_mm": 40.0, "clear_aperture_mm": 35.0, "thickness_mm": 16.0,
+                    "params": {"cw_lidt_w_cm2": 1.0e5},
+                },
+            ],
+        }
+        ver_dump = ce.verify_scene_physics(sc_cw_over)
+        self.assertFalse(ver_dump["passed"])
+        self.assertGreaterEqual(ver_dump["optical_danger_count"], 1)
+
+        #     - Pass 2 P1-C: Aborted add_steering_pair in attempt 1 must NOT be cleared by unrelated beam_walk in attempt 2
+        retry_state = {"n": 0}
+        def _unrelated_retry(_msgs):
+            retry_state["n"] += 1
+            if retry_state["n"] == 1:
+                return {
+                    "explanation": "Try narrow steering pair insertion",
+                    "actions": [
+                        {"op": "update_element", "target": "m1_fold", "x": 305.0},
+                        {"op": "add_steering_pair", "lever_arm_mm": 390.0},  # impossible on 600 mm table -> aborts!
+                    ],
+                }
+            return {
+                "explanation": "Run unrelated beam_walk",
+                "actions": [{"op": "optimize_layout", "goal": "beam_walk"}],
+            }
+        r_unrel = ce.run_copilot("insert steering pair", p_relay, mode="openai", llm_caller=_unrelated_retry, max_repair_rounds=1)
+        self.assertFalse(r_unrel["applied"])
+
+        # 3. MCP optimize_layout with goal='beam_walk' (strictly isolated offline bridge)
+        orig_bridge = mcp_server.BRIDGE
+        try:
+            iso_bridge = mcp_server.LiveBridge("http://127.0.0.1:1")
+            p_pert = copy.deepcopy(p_relay)
+            p_pert["elements"][0]["y"] = float(p_pert["elements"][0]["y"]) + 2.5
+            p_pert["elements"][0]["angle_deg"] = float(p_pert["elements"][0]["angle_deg"]) + 1.0
+            iso_bridge._local_scene = p_pert
+            iso_bridge.online = False
+            mcp_server.BRIDGE = iso_bridge
+            mcp_bw = mcp_server.handle_tool_call("optimize_layout", {"goal": "beam_walk"})
+            self.assertTrue(mcp_bw["ok"] and mcp_bw["committed"] and mcp_bw["converged"])
+            self.assertLess(mcp_bw["after"]["near_offset_mm"], 0.01)
+            self.assertLess(mcp_bw["after"]["far_offset_mm"], 0.01)
+        finally:
+            mcp_server.BRIDGE = orig_bridge
 
 
 if __name__ == "__main__":

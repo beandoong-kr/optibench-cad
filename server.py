@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v2.0.1 — Precision Optical Bench CAD Backend Server
+OptiBench CAD v2.1.0 — Precision Optical Bench CAD Backend Server
 ================================================================
 Zero external web-framework dependencies (Python stdlib ThreadingHTTPServer).
 Default endpoint: http://127.0.0.1:8785
@@ -18,7 +18,7 @@ API Endpoints:
   POST /api/tolerance            -> alignment sensitivity tornado & Monte Carlo tolerance audit
   POST /api/beam-compare         -> raw-data 8/16-bit TIFF/PNG/CSV Gaussian & annular beam comparison
   POST /api/polychromatic        -> multi-wavelength chromatic dispersion, Coddington astigmatism & PFT audit
-  POST /api/optimize             -> deterministic fail-closed layout optimizer (GDD, DM Strehl, relay diameter)
+  POST /api/optimize             -> deterministic fail-closed layout optimizer (GDD, DM Strehl, relay diameter, 2-mirror beam walk)
   POST /api/export/svg           -> publication vector SVG download
   POST /api/export/png           -> 300-DPI Matplotlib PNG download
   POST /api/export/dxf           -> AutoCAD/SolidWorks ASCII DXF download
@@ -165,7 +165,7 @@ class _PayloadTooLargeError(ValueError):
 
 
 class CadHandler(BaseHTTPRequestHandler):
-    server_version = "OptiBench-CAD/1.8"
+    server_version = "OptiBench-CAD/2.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return  # silent access log
@@ -341,8 +341,8 @@ class CadHandler(BaseHTTPRequestHandler):
                 codex_ready = False
             self._send_json({
                 "ok": True,
-                "app": "OptiBench CAD v2.0.1",
-                "version": "2.0.1",
+                "app": "OptiBench CAD v2.1.0",
+                "version": "2.1.0",
                 "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,
@@ -668,7 +668,7 @@ class CadHandler(BaseHTTPRequestHandler):
                     scene = _ensure_live_scene()["scene"]
                 goal = body.get("goal")
                 if not goal or not isinstance(goal, str):
-                    raise ValueError("Missing required string field 'goal' (compress_gdd, dm_strehl, or target_beam_diameter).")
+                    raise ValueError("Missing required string field 'goal' (compress_gdd, dm_strehl, target_beam_diameter, or beam_walk).")
                 snap_flag = physics_engine.parse_bool_flag(body.get("snap_efl"), default=False)
                 res = physics_engine.optimize_scene(
                     scene,
@@ -676,6 +676,8 @@ class CadHandler(BaseHTTPRequestHandler):
                     target_dia_mm=body.get("target_dia_mm"),
                     snap_efl=snap_flag,
                     detector_id=body.get("detector_id"),
+                    mirror_ids=body.get("mirror_ids"),
+                    target_ids=body.get("target_ids"),
                 )
                 self._send_json(res, 200)
             except ValueError as exc:
@@ -759,7 +761,7 @@ class CadHandler(BaseHTTPRequestHandler):
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="OptiBench CAD v2.0 Local Web Server")
+    parser = argparse.ArgumentParser(description="OptiBench CAD v2.1 Local Web Server")
     parser.add_argument("--host", default=HOST, help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=PORT, help="Bind port (default: 8785)")
     args = parser.parse_args()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and anti-reward-hacking regression tests for OptiBench-Gym v2.0."""
+"""Unit and anti-reward-hacking regression tests for OptiBench-Gym v2.1."""
 
 from __future__ import annotations
 
@@ -19,23 +19,30 @@ def _U(target: str, **kwargs):
 class TestOptiBenchGym(unittest.TestCase):
     def test_task_catalog_and_oracle_100pct_pass(self) -> None:
         tasks = gym.list_tasks()
-        self.assertEqual(len(tasks), 5)
+        self.assertEqual(len(tasks), 6)
         ids = {t["id"] for t in tasks}
         self.assertEqual(
             ids,
-            {"beam_expander_12mm", "oap_safe_focus", "treacy_zero_gdd", "pbs_isolation_max", "dm_strehl_recovery"},
+            {
+                "beam_expander_12mm",
+                "oap_safe_focus",
+                "treacy_zero_gdd",
+                "pbs_isolation_max",
+                "dm_strehl_recovery",
+                "beam_walk_alignment",
+            },
         )
 
         # Deterministic coverage (randomize=False)
         rep_det = gym.evaluate_policy(gym.oracle_policy, seeds=(0,), randomize=False)
-        self.assertEqual(rep_det["total_episodes"], 5)
-        self.assertEqual(rep_det["solved_episodes"], 5)
+        self.assertEqual(rep_det["total_episodes"], 6)
+        self.assertEqual(rep_det["solved_episodes"], 6)
         self.assertEqual(rep_det["pass_rate_pct"], 100.0)
 
-        # Randomized coverage across 2 seeds (10 episodes total, 0 cheat events)
+        # Randomized coverage across 2 seeds (12 episodes total, 0 cheat events)
         rep_rnd = gym.evaluate_policy(gym.oracle_policy, seeds=(0, 1), randomize=True)
-        self.assertEqual(rep_rnd["total_episodes"], 10)
-        self.assertEqual(rep_rnd["solved_episodes"], 10)
+        self.assertEqual(rep_rnd["total_episodes"], 12)
+        self.assertEqual(rep_rnd["solved_episodes"], 12)
         self.assertEqual(rep_rnd["pass_rate_pct"], 100.0)
         for ep in rep_det["episodes"] + rep_rnd["episodes"]:
             self.assertTrue(ep["solved"], msg=f"Failed episode: {ep}")
@@ -229,6 +236,38 @@ class TestOptiBenchGym(unittest.TestCase):
             self.assertTrue(infom["anti_cheat_violations"])
             with self.assertRaises(RuntimeError):
                 env_m.step(_U("qwp_45", params={"fast_axis_deg": 45.0}))
+
+        # P0 #6: beam_walk_alignment starts unsolved, solves in 1 step via beam_walk (or NL 'optimize beamwalk'),
+        #        and strictly blocks moving the source, moving mirrors/targets, or passing non-string mirror_ids!
+        env_bw = gym.OptiBenchEnv("beam_walk_alignment", max_steps=10)
+        obs_bw0, info_bw0 = env_bw.reset(seed=0)
+        self.assertFalse(info_bw0["solved"])
+        for bad_bw in (
+            _U("src_ti_saph", y=125.0, angle_deg=0.0),
+            _U("m1_fold", x=305.0),
+            _U("l1_input", y=410.0),
+            {"op": "optimize_layout", "goal": "beam_walk", "mirror_ids": [1, 2]},
+            {"op": "optimize_layout", "goal": "beam_walk", "mirror_ids": ["m1_fold", "m1_fold"]},
+            {"op": "add_steering_pair"},
+        ):
+            _, r_bw, term_bw, _, info_bw = env_bw.step(bad_bw)
+            self.assertEqual(r_bw, -1.0, msg=f"Should reject {bad_bw!r}")
+            self.assertFalse(term_bw)
+            self.assertTrue(info_bw["anti_cheat_violations"])
+        # Codex P0-2 regression: angles giving 0.16 mm pinhole offset (> 0.075 mm radius) must NOT solve!
+        _, _, term_p02, _, info_p02 = env_bw.step([
+            _U("m1_fold", angle_deg=136.29253),
+            _U("m2_fold", angle_deg=-44.23456),
+        ])
+        self.assertFalse(term_p02)
+        self.assertFalse(info_p02["solved"])
+        obs_bw1, r_bw_ok, term_bw_ok, trunc_bw_ok, info_bw_ok = env_bw.step("optimize beamwalk")
+        self.assertTrue(term_bw_ok and info_bw_ok["solved"])
+        self.assertFalse(trunc_bw_ok)
+        self.assertGreater(r_bw_ok, 0.9)
+        self.assertLessEqual(obs_bw1["task_metrics"]["near_offset_mm"], 0.05)
+        self.assertLessEqual(obs_bw1["task_metrics"]["far_offset_mm"], 0.05)
+        self.assertLessEqual(obs_bw1["task_metrics"]["pointing_err_deg"], 0.02)
 
         # P2: Strict seed & max_steps validation (incl. numpy timedelta64)
         with self.assertRaises(ValueError):

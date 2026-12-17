@@ -1682,6 +1682,406 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertAlmostEqual(h45["dm_audit"]["opd_efficiency_pct"], 70.7, delta=0.3)
         self.assertAlmostEqual(h45["dm_audit"]["footprint_elongation"], 1.414, delta=0.01)
 
+    def test_v210_alignment_dof_audit_and_2mirror_beam_walk_solver(self) -> None:
+        all_p = presets.list_presets()
+        p_relay, p_oap, p_ao, p_grat, p_pbs = all_p[0], all_p[1], all_p[3], all_p[4], all_p[6]
+
+        # 1. All 5 kinematic-steering presets report OK alignment_dof (>= 2 mirrors, >= 50 mm lever)
+        for pname, sc_p, crit_id in [
+            ("Preset 1", p_relay, "pinhole_sf"),
+            ("Preset 2", p_oap, "oap_focus"),
+            ("Preset 4", p_ao, "dm_main"),
+            ("Preset 5", p_grat, "g1_comp"),
+            ("Preset 7", p_pbs, "pbs_iso"),
+        ]:
+            tr = pe.trace_scene(sc_p)
+            dof_rows = tr["mechanical_audit"]["alignment_dof"]
+            row = next((r for r in dof_rows if r["element_id"] == crit_id), None)
+            self.assertIsNotNone(row, msg=f"{pname} missing alignment_dof entry for '{crit_id}'")
+            assert row is not None
+            self.assertEqual(row["status"], "OK", msg=f"{pname} '{crit_id}' DOF={row}")
+            self.assertGreaterEqual(row["steering_count"], 2)
+            self.assertGreaterEqual(row["lever_arm_mm"], 50.0)
+
+        # 2. UNDERDETERMINED (< 2 steering mirrors) and SHORT_LEVER (< 50 mm lever) detection
+        sc_under = {
+            "name": "No-Steering DM",
+            "table": {"width_mm": 600.0, "height_mm": 400.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 3.0, "m2": 1.0},
+                },
+                {
+                    "id": "dm0", "type": "deformable_mirror", "label": "DM", "x": 350.0, "y": 200.0, "angle_deg": 175.0,
+                    "diameter_mm": 50.0, "clear_aperture_mm": 44.0, "thickness_mm": 14.0, "params": {},
+                },
+            ],
+        }
+        tr_u = pe.trace_scene(sc_under)
+        self.assertEqual(tr_u["summary"]["alignment_dof_issue_count"], 1)
+        self.assertEqual(tr_u["mechanical_audit"]["alignment_dof"][0]["status"], "UNDERDETERMINED")
+
+        sc_short = copy.deepcopy(p_relay)
+        # Move m1_fold close to m2_fold (35 mm lever < 50 mm)
+        for el in sc_short["elements"]:
+            if el["id"] == "src_ti_saph":
+                el["y"] = 365.0
+            elif el["id"] == "m1_fold":
+                el["y"] = 365.0
+        tr_s = pe.trace_scene(sc_short)
+        ph_row = next(r for r in tr_s["mechanical_audit"]["alignment_dof"] if r["element_id"] == "pinhole_sf")
+        self.assertEqual(ph_row["status"], "SHORT_LEVER")
+        self.assertLess(ph_row["lever_arm_mm"], 50.0)
+
+        # 3. Analytical 2-mirror beam_walk converges to < 0.01 mm & < 0.005 deg across collinear AND reflective DM presets
+        for pname, sc_base, dy, da in [
+            ("Preset 1 Relay", p_relay, 2.5, 1.2),
+            ("Preset 2 OAP", p_oap, 2.5, 1.2),
+            ("Preset 4 AO DM", p_ao, 1.5, 0.5),
+            ("Preset 5 Grating", p_grat, 2.5, 1.2),
+            ("Preset 7 PBS", p_pbs, 2.5, 1.2),
+        ]:
+            sc_pert = copy.deepcopy(sc_base)
+            src = next(e for e in sc_pert["elements"] if e["type"] == "laser_source")
+            src["y"] = float(src["y"]) + dy
+            src["angle_deg"] = float(src["angle_deg"]) + da
+            res = pe.optimize_scene(sc_pert, "beam_walk")
+            self.assertTrue(res["ok"] and res["converged"], msg=f"{pname} beam_walk failed: {res.get('error')}")
+            self.assertLess(res["after"]["near_offset_mm"], 0.01)
+            self.assertLess(res["after"]["far_offset_mm"], 0.01)
+            self.assertLess(res["after"]["pointing_err_deg"], 0.005)
+            # Only the 2 steering mirror angles changed!
+            m_set = set(res["mirror_ids"])
+            for e0, e1 in zip(sc_pert["elements"], res["scene"]["elements"]):
+                if e0["id"] in m_set:
+                    self.assertEqual(e0["x"], e1["x"])
+                    self.assertEqual(e0["y"], e1["y"])
+                else:
+                    self.assertEqual(e0, e1)
+
+        # 4. Fail-closed checks: beam completely missing M1 aperture, < 2 mirrors, and invalid mirror_ids/target_ids
+        sc_miss = copy.deepcopy(p_relay)
+        sc_miss["elements"][0]["y"] = float(sc_miss["elements"][0]["y"]) + 40.0  # exceeds M1 radius (25.4 mm)
+        r_miss = pe.optimize_scene(sc_miss, "beam_walk")
+        self.assertFalse(r_miss["ok"])
+        self.assertFalse(pe.optimize_scene(sc_under, "beam_walk")["ok"])
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(p_relay, "beam_walk", mirror_ids=["only_one"])
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(p_relay, "beam_walk", target_ids=[123, 456])  # type: ignore[list-item]
+
+    def test_v210_codex_p0_p1_regressions(self) -> None:
+        all_p = presets.list_presets()
+        p_relay, p_ao, p_grat, p_pbs = all_p[0], all_p[3], all_p[4], all_p[6]
+
+        # P0-1a & P0-1b: Beam-walk must fail closed when M1 or target clear aperture fill > 95%
+        sc_m1_clip = copy.deepcopy(p_relay)
+        sc_m1_clip["elements"][0]["y"] = float(sc_m1_clip["elements"][0]["y"]) + 17.0
+        r_m1_clip = pe.optimize_scene(sc_m1_clip, "beam_walk")
+        self.assertFalse(r_m1_clip["ok"], msg="Should fail closed when M1 CA fill > 95%")
+
+        sc_l1_clip = copy.deepcopy(p_relay)
+        for el in sc_l1_clip["elements"]:
+            if el["id"] == "l1_input":
+                el["clear_aperture_mm"] = 4.0
+        r_l1_clip = pe.optimize_scene(sc_l1_clip, "beam_walk")
+        self.assertFalse(r_l1_clip["ok"], msg="Should fail closed when L1 CA fill > 95%")
+
+        # P0-2: Physical 0.15 mm pinhole blocks ray offset 0.16 mm (> 0.075 mm radius)
+        sc_ph = copy.deepcopy(p_relay)
+        sc_ph["elements"][0]["y"] = float(sc_ph["elements"][0]["y"]) + 2.5
+        sc_ph["elements"][0]["angle_deg"] = 1.1
+        for el in sc_ph["elements"]:
+            if el["id"] == "m1_fold":
+                el["angle_deg"] = 136.29253
+            elif el["id"] == "m2_fold":
+                el["angle_deg"] = -44.23456
+        tr_ph = pe.trace_scene(sc_ph)
+        ph_hit = next(h for h in tr_ph["hits"] if h["element_id"] == "pinhole_sf")
+        self.assertEqual(ph_hit["status"], "BLOCKED")
+        self.assertFalse(any(h["element_id"] == "cam_exit" for h in tr_ph["hits"]))
+
+        # P0-3: Multi-source bench cannot cross-pollinate near/far hits across different sources
+        sc_multi = copy.deepcopy(p_relay)
+        sc_multi["elements"][0]["y"] = float(sc_multi["elements"][0]["y"]) + 2.5
+        sc_multi["elements"][0]["angle_deg"] = 1.1
+        # Add a second laser directly hitting l1_input dead center
+        sc_multi["elements"].insert(0, {
+            "id": "src_decoy", "type": "laser_source", "label": "Decoy", "x": 380.0, "y": 400.0, "angle_deg": 0.0,
+            "diameter_mm": 20.0, "clear_aperture_mm": 15.0, "thickness_mm": 30.0,
+            "params": {"wavelength_nm": 800.0, "cw": True, "power_mw": 1.0, "w0_mm": 2.0, "m2": 1.0},
+        })
+        r_ms = pe.optimize_scene(
+            sc_multi, "beam_walk",
+            mirror_ids=["m1_fold", "m2_fold"],
+            target_ids=["l1_input", "pinhole_sf"],
+        )
+        # Either converges cleanly for the m1_fold source OR fails closed — never reports bogus 0 mm from decoy!
+        if r_ms["ok"]:
+            self.assertLess(r_ms["after"]["near_offset_mm"], 0.01)
+            self.assertLess(r_ms["after"]["far_offset_mm"], 0.01)
+            self.assertLess(r_ms["after"]["pointing_err_deg"], 0.01)
+
+        # P0-5: Non-intentional CW beam dump hitting >100% CW limit must NOT be exempted by _audit_optimizer_safety
+        sc_cw_dump = {
+            "name": "CW Beam Dump Safety",
+            "table": {"width_mm": 800.0, "height_mm": 500.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "High CW", "x": 100.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "cw": True, "power_mw": 1.0e8, "w0_mm": 1.0, "m2": 1.0},
+                },
+                {
+                    "id": "m1", "type": "flat_mirror", "label": "M1", "x": 250.0, "y": 150.0, "angle_deg": 135.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5,
+                    "params": {"cw_lidt_w_cm2": 1.0e12},
+                },
+                {
+                    "id": "m2", "type": "flat_mirror", "label": "M2", "x": 250.0, "y": 300.0, "angle_deg": -20.0,  # initially misses dump
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5,
+                    "params": {"cw_lidt_w_cm2": 1.0e12},
+                },
+                {
+                    "id": "f_win", "type": "filter", "label": "Win", "x": 450.0, "y": 300.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 3.0,
+                    "params": {"cw_lidt_w_cm2": 1.0e12},
+                },
+                {
+                    "id": "dump", "type": "target", "label": "CW Dump", "x": 650.0, "y": 300.0, "angle_deg": 180.0,
+                    "diameter_mm": 40.0, "clear_aperture_mm": 35.0, "thickness_mm": 16.0,
+                    "params": {"cw_lidt_w_cm2": 1.0e5},  # NO intentional_focus_target -> must fail closed!
+                },
+            ],
+        }
+        r_dump = pe.optimize_scene(sc_cw_dump, "beam_walk", mirror_ids=["m1", "m2"], target_ids=["f_win", "dump"])
+        self.assertFalse(r_dump["ok"], msg="CW beam dump overload must fail closed without intentional_focus_target")
+
+        # P1-1: Unsteered 2nd source hitting Preset 7 PBS must surface UNDERDETERMINED (worst branch)
+        sc_pbs2 = copy.deepcopy(p_pbs)
+        sc_pbs2["elements"].append({
+            "id": "src_unsteered", "type": "laser_source", "label": "Unsteered", "x": 350.0, "y": 50.0, "angle_deg": 90.0,
+            "diameter_mm": 25.0, "clear_aperture_mm": 15.0, "thickness_mm": 30.0,
+            "params": {"wavelength_nm": 800.0, "cw": True, "power_mw": 1.0, "w0_mm": 2.0, "m2": 1.0},
+        })
+        tr_pbs2 = pe.trace_scene(sc_pbs2)
+        pbs_dof = next(r for r in tr_pbs2["mechanical_audit"]["alignment_dof"] if r["element_id"] == "pbs_iso")
+        self.assertEqual(pbs_dof["status"], "UNDERDETERMINED")
+
+        # P1-2: 1:1 imaging lens midway between M1 and M2 (f=62.5 mm at 125/125 mm -> B12=0) flags UNDERDETERMINED
+        sc_conj = {
+            "name": "Conjugate Steering Mirrors",
+            "table": {"width_mm": 900.0, "height_mm": 500.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 100.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 2.0, "m2": 1.0},
+                },
+                {
+                    "id": "m1", "type": "flat_mirror", "label": "M1", "x": 250.0, "y": 100.0, "angle_deg": 135.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5, "params": {},
+                },
+                {
+                    "id": "l_img", "type": "lens", "label": "Imaging L (f=62.5)", "x": 250.0, "y": 225.0, "angle_deg": 90.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 6.0, "focal_length_mm": 62.5, "params": {},
+                },
+                {
+                    "id": "m2", "type": "flat_mirror", "label": "M2", "x": 250.0, "y": 350.0, "angle_deg": -45.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5, "params": {},
+                },
+                {
+                    "id": "dm0", "type": "deformable_mirror", "label": "DM", "x": 500.0, "y": 350.0, "angle_deg": 175.0,
+                    "diameter_mm": 50.0, "clear_aperture_mm": 44.0, "thickness_mm": 14.0, "params": {},
+                },
+            ],
+        }
+        tr_conj = pe.trace_scene(sc_conj)
+        dm_conj_dof = next(r for r in tr_conj["mechanical_audit"]["alignment_dof"] if r["element_id"] == "dm0")
+        self.assertEqual(dm_conj_dof["status"], "UNDERDETERMINED")
+        self.assertLess(dm_conj_dof["lever_arm_mm"], 1.0)
+        self.assertAlmostEqual(dm_conj_dof["geometric_lever_mm"], 250.0, delta=0.5)
+
+        # P1-3: Exact grating first-target inversion on Preset 5 with target_ids=['g1_comp', 'g2_comp']
+        sc_g_pert = copy.deepcopy(p_grat)
+        sc_g_pert["elements"][0]["y"] = float(sc_g_pert["elements"][0]["y"]) + 2.0
+        sc_g_pert["elements"][0]["angle_deg"] = 0.8
+        r_g12 = pe.optimize_scene(sc_g_pert, "beam_walk", target_ids=["g1_comp", "g2_comp"])
+        self.assertTrue(r_g12["ok"] and r_g12["converged"], msg=f"Grating beam_walk failed: {r_g12.get('error')}")
+        self.assertLess(r_g12["after"]["near_offset_mm"], 0.01)
+        self.assertLess(r_g12["after"]["far_offset_mm"], 0.01)
+
+        # P1-6: Missing/duplicate element IDs and malformed target_ids raise ValueError (HTTP 400, never 500)
+        sc_noid = copy.deepcopy(p_relay)
+        sc_noid["elements"][1]["id"] = ""
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(sc_noid, "beam_walk")
+        sc_nomir = {"table": {"width_mm": 600, "height_mm": 400}, "elements": [copy.deepcopy(p_relay["elements"][0])]}
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(sc_nomir, "beam_walk", target_ids=["only_one"])
+
+        # P1-7: Reversed elements[] array order on Presets 4, 5, and 7 still solves automatically
+        for pname, sc_base, dy, da in [
+            ("Preset 4 reversed", p_ao, 1.5, 0.5),
+            ("Preset 5 reversed", p_grat, 2.0, 0.9),
+            ("Preset 7 reversed", p_pbs, 2.0, 0.9),
+        ]:
+            sc_rev = copy.deepcopy(sc_base)
+            src_r = next(e for e in sc_rev["elements"] if e["type"] == "laser_source")
+            src_r["y"] = float(src_r["y"]) + dy
+            src_r["angle_deg"] = float(src_r["angle_deg"]) + da
+            sc_rev["elements"].reverse()
+            r_rev = pe.optimize_scene(sc_rev, "beam_walk")
+            self.assertTrue(r_rev["ok"] and r_rev["converged"], msg=f"{pname} failed: {r_rev.get('error')}")
+            self.assertLess(r_rev["after"]["near_offset_mm"], 0.01)
+            self.assertLess(r_rev["after"]["far_offset_mm"], 0.01)
+
+        # P2: Preset 5 exact slant separation == 260.000 mm
+        g1_e = next(e for e in p_grat["elements"] if e["id"] == "g1_comp")
+        g2_e = next(e for e in p_grat["elements"] if e["id"] == "g2_comp")
+        self.assertAlmostEqual(math.hypot(g2_e["x"] - g1_e["x"], g2_e["y"] - g1_e["y"]), 260.0, delta=0.001)
+
+        # --- Pass 2 Codex regressions ---
+        # P0-A: High B-integral (>= 3 rad) must NEVER overwrite opaque aperture BLOCKED status, and exact +/-0.075 mm boundary blocks
+        for off_mm in (0.160, 0.075):
+            sc_b_ap = {
+                "name": "High-B Pinhole Block",
+                "table": {"width_mm": 700.0, "height_mm": 400.0, "grid_mm": 25.0, "ambient": "air"},
+                "elements": [
+                    {
+                        "id": "src", "type": "laser_source", "label": "HiB", "x": 100.0, "y": 200.0 + off_mm, "angle_deg": 0.0,
+                        "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                        "params": {"wavelength_nm": 800.0, "energy_mj": 1.0, "pulse_fs": 30.0, "w0_mm": 0.5, "m2": 1.0},
+                    },
+                    {
+                        "id": "ap", "type": "aperture", "label": "150um Pinhole", "x": 350.0, "y": 200.0, "angle_deg": 0.0,
+                        "diameter_mm": 30.0, "clear_aperture_mm": 0.15, "thickness_mm": 2.0, "params": {},
+                    },
+                    {
+                        "id": "cam", "type": "camera", "label": "Cam", "x": 550.0, "y": 200.0, "angle_deg": 180.0,
+                        "diameter_mm": 30.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0, "params": {},
+                    },
+                ],
+            }
+            tr_b_ap = pe.trace_scene(sc_b_ap)
+            ap_h = next(h for h in tr_b_ap["hits"] if h["element_id"] == "ap")
+            self.assertEqual(ap_h["status"], "BLOCKED", msg=f"Offset {off_mm} mm must stay BLOCKED even under high B-integral")
+            self.assertFalse(any(h["element_id"] == "cam" for h in tr_b_ap["hits"]))
+
+        # P0-C: String 'false' for intentional_focus_target must NEVER grant target exemption
+        self.assertFalse(
+            pe.is_intentional_focus_target_hit(
+                {"type": "target", "status": "DANGER", "cw": False, "ca_fill_pct_raw": 10.0, "b_integral_rad": 0.1},
+                {"id": "t", "type": "target", "params": {"intentional_focus_target": "false"}},
+            )
+        )
+
+        # P1-A: Implicit lens focal length (default 100 mm) at 2f+2f (200+200 mm) between M1 & M2 flags UNDERDETERMINED
+        sc_imp_lens = copy.deepcopy(sc_conj)
+        sc_imp_lens["elements"][1]["y"] = 50.0
+        sc_imp_lens["elements"][2]["y"] = 250.0
+        sc_imp_lens["elements"][2]["focal_length_mm"] = None  # implicit default f=100 mm!
+        sc_imp_lens["elements"][3]["y"] = 450.0
+        sc_imp_lens["elements"][4]["y"] = 450.0
+        sc_imp_lens["elements"][0]["y"] = 50.0
+        sc_imp_lens["table"]["height_mm"] = 600.0
+        tr_imp = pe.trace_scene(sc_imp_lens)
+        dm_imp_dof = next(r for r in tr_imp["mechanical_audit"]["alignment_dof"] if r["element_id"] == "dm0")
+        self.assertEqual(dm_imp_dof["status"], "UNDERDETERMINED")
+        self.assertLess(dm_imp_dof["lever_arm_mm"], 1.0)
+
+        # P1-B: Shallow 20-deg reflected beamsplitter target pair must select reflection (not transmission)
+        # M2(250,300)->+x -> BS(450,300, angle=-100 deg -> inc=80 deg -> reflects +20 deg) -> Cam at (450+200*cos20, 300+200*sin20)
+        ang_bs_sh = pe.compute_auto_aim_angle(0.0, 450.0, 300.0, 450.0 + 200.0 * math.cos(math.radians(20.0)), 300.0 + 200.0 * math.sin(math.radians(20.0)))
+        sc_sh_bs = {
+            "name": "Shallow Reflected BS",
+            "table": {"width_mm": 900.0, "height_mm": 500.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 152.0, "angle_deg": 0.6,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.0, "w0_mm": 1.0, "m2": 1.0},
+                },
+                {
+                    "id": "m1", "type": "flat_mirror", "label": "M1", "x": 250.0, "y": 150.0, "angle_deg": 135.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5, "params": {},
+                },
+                {
+                    "id": "m2", "type": "flat_mirror", "label": "M2", "x": 250.0, "y": 300.0, "angle_deg": -45.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5, "params": {},
+                },
+                {
+                    "id": "bs1", "type": "beamsplitter", "label": "Shallow BS", "x": 450.0, "y": 300.0, "angle_deg": round(ang_bs_sh, 4),
+                    "diameter_mm": 76.2, "clear_aperture_mm": 68.0, "thickness_mm": 4.0, "params": {"R_pct": 80.0, "T_pct": 20.0, "primary_port": "R"},
+                },
+                {
+                    "id": "cam", "type": "camera", "label": "Refl Cam",
+                    "x": round(450.0 + 200.0 * math.cos(math.radians(20.0)), 3),
+                    "y": round(300.0 + 200.0 * math.sin(math.radians(20.0)), 3),
+                    "angle_deg": -160.0, "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 18.0, "params": {},
+                },
+            ],
+        }
+        r_sh_bs = pe.optimize_scene(sc_sh_bs, "beam_walk", mirror_ids=["m1", "m2"], target_ids=["bs1", "cam"])
+        self.assertTrue(r_sh_bs["ok"] and r_sh_bs["converged"], msg=f"Shallow BS failed: {r_sh_bs.get('error')}")
+        self.assertLess(r_sh_bs["after"]["near_offset_mm"], 0.01)
+        self.assertLess(r_sh_bs["after"]["far_offset_mm"], 0.01)
+
+        # P1-D: Whitespace-padded element ID raises ValueError (HTTP 400, never KeyError 500)
+        sc_pad = copy.deepcopy(p_relay)
+        sc_pad["elements"][1]["id"] = " m1_fold "
+        with self.assertRaises(ValueError):
+            pe.optimize_scene(sc_pad, "beam_walk")
+
+        # P1-E: Multi-source scene with 2nd source directly hitting M2 still solves automatically when elements[] is reversed
+        sc_ms2 = copy.deepcopy(p_relay)
+        sc_ms2["elements"][0]["y"] = float(sc_ms2["elements"][0]["y"]) + 2.0
+        sc_ms2["elements"][0]["angle_deg"] = 0.8
+        sc_ms2["elements"].append({
+            "id": "src_m2_direct", "type": "laser_source", "label": "M2 Direct", "x": 150.0, "y": 400.0, "angle_deg": 0.0,
+            "diameter_mm": 25.0, "clear_aperture_mm": 15.0, "thickness_mm": 30.0,
+            "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 0.5, "w0_mm": 1.0, "m2": 1.0},
+        })
+        sc_ms2["elements"].reverse()
+        r_ms2 = pe.optimize_scene(sc_ms2, "beam_walk")
+        self.assertTrue(r_ms2["ok"] and r_ms2["converged"], msg=f"Multi-source reversed failed: {r_ms2.get('error')}")
+        self.assertEqual(r_ms2["mirror_ids"], ["m1_fold", "m2_fold"])
+
+        # P2: Unrounded CA fill > 95.0% (e.g. 95.0029% rounding to 95.00%) must still fail closed!
+        sc_rnd95 = copy.deepcopy(p_relay)
+        for el in sc_rnd95["elements"]:
+            if el["id"] == "l1_input":
+                el["clear_aperture_mm"] = 8.4213
+        r_rnd95 = pe.optimize_scene(sc_rnd95, "beam_walk")
+        self.assertFalse(r_rnd95["ok"], msg="95.0029% CA fill must not pass due to rounding to 95.00%")
+
+        # Pass 3 P1-B: Very shallow 5-deg reflected BS target pair must choose reflection and converge cleanly
+        # Place Cam 400 mm downstream (400*sin(5 deg)=34.9 mm > 18 mm half-dia) so the 20% transmitted split clears Cam cleanly
+        ang_bs_5 = pe.compute_auto_aim_angle(0.0, 450.0, 300.0, 450.0 + 400.0 * math.cos(math.radians(5.0)), 300.0 + 400.0 * math.sin(math.radians(5.0)))
+        sc_bs_5 = copy.deepcopy(sc_sh_bs)
+        sc_bs_5["table"]["width_mm"] = 1100.0
+        sc_bs_5["elements"][3]["angle_deg"] = round(ang_bs_5, 5)
+        sc_bs_5["elements"][4]["x"] = round(450.0 + 400.0 * math.cos(math.radians(5.0)), 4)
+        sc_bs_5["elements"][4]["y"] = round(300.0 + 400.0 * math.sin(math.radians(5.0)), 4)
+        sc_bs_5["elements"][4]["angle_deg"] = -175.0
+        r_bs_5 = pe.optimize_scene(sc_bs_5, "beam_walk", mirror_ids=["m1", "m2"], target_ids=["bs1", "cam"])
+        self.assertTrue(r_bs_5["ok"] and r_bs_5["converged"], msg=f"5-deg BS failed: {r_bs_5.get('error')}")
+        self.assertLess(r_bs_5["after"]["near_offset_mm"], 0.01)
+        self.assertLess(r_bs_5["after"]["far_offset_mm"], 0.01)
+
+        # Pass 3 P2-C: 0.005 mm aperture preserves exact 0.005 mm in BOM and tolerance serialization (not rounded to 0.01)
+        sc_ap5 = copy.deepcopy(p_relay)
+        for el in sc_ap5["elements"]:
+            if el["id"] == "pinhole_sf":
+                el["clear_aperture_mm"] = 0.005
+        tr_ap5 = pe.trace_scene(sc_ap5)
+        bom_ap5 = next(r for r in tr_ap5["bom"] if r["id"] == "pinhole_sf")
+        self.assertAlmostEqual(bom_ap5["ca_mm"], 0.005, places=4)
+        tol_ap5 = pe.run_tolerance_analysis(sc_ap5, detector_id="pinhole_sf", n_trials=10, seed=1)
+        self.assertAlmostEqual(tol_ap5["detector"]["clear_aperture_mm"], 0.005, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

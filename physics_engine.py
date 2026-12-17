@@ -1415,7 +1415,7 @@ def audit_ghost_reflections(
             dist_accum += hop_t
             # An open iris / spatial-filter aperture passes on-axis ghost rays through to upstream optics
             if hop_tgt.get("type") == "aperture":
-                ap_ca = max(_f(hop_tgt.get("clear_aperture_mm"), 0.5 * _f(hop_tgt.get("diameter_mm"), 25.4)), 0.1)
+                ap_ca = max(_f(hop_tgt.get("clear_aperture_mm"), 0.5 * _f(hop_tgt.get("diameter_mm"), 25.4)), 0.005)
                 if abs(hop_off) < 0.5 * ap_ca:
                     skip_ids.add(str(hop_tgt.get("id", "")))
                     cur_o = hop_pt.copy()
@@ -1764,7 +1764,8 @@ def trace_scene(
             cut_frac = float(np.clip(_f(params.get("cut_fraction"), 0.5), 0.25, 0.85))
             ca_mm = max(min(_f(best_el.get("clear_aperture_mm"), dia_mm * cut_frac), dia_mm * cut_frac), 0.5)
         else:
-            ca_mm = max(_f(best_el.get("clear_aperture_mm"), 0.9 * dia_mm), 0.5)
+            ca_floor = 0.005 if etype == "aperture" else 0.5
+            ca_mm = max(_f(best_el.get("clear_aperture_mm"), 0.9 * dia_mm), ca_floor)
         lidt_val = max(_f(best_el.get("lidt_j_cm2"), 1.0), 1e-9)
         eff_lidt_val = lidt_val * lidt_scale
         new_opl = ray.opl_mm + seg_len
@@ -1881,6 +1882,13 @@ def trace_scene(
                 notes.append(f"Elevated fluence: {fluence_surf:.3g} J/cm² ({lidt_pct:.1f}% of LIDT{margin_tag}).")
             if status == "OK":
                 status = "WARN"
+
+        if etype == "aperture" and abs(best_offset_mm) >= 0.5 * ca_mm - 1e-9:
+            status = "BLOCKED"
+            notes.append(
+                f"Beam center offset ({abs(best_offset_mm):.3f} mm) blocked by opaque aperture blade "
+                f"(clear aperture radius {0.5 * ca_mm:.3f} mm)."
+            )
 
         # Camera pixel & coherent Nyquist sampling audit
         sampling_audit: Optional[Dict[str, Any]] = None
@@ -2015,7 +2023,8 @@ def trace_scene(
                     f"DANGER High nonlinear B-integral: cumulative B = {b_after:.2f} rad "
                     f"(delta +{el_b + seg_b:.2f} rad in {src_med}; severe self-focusing >= 3 rad)."
                 )
-                status = "DANGER"
+                if status != "BLOCKED":
+                    status = "DANGER"
             else:
                 notes.append(
                     f"Elevated B-integral: cumulative B = {b_after:.2f} rad "
@@ -2053,6 +2062,7 @@ def trace_scene(
             "inc_angle_deg": round(inc_deg, 3),
             "beam_dia_mm": round(beam_dia_mm, 4),
             "ca_fill_pct": round(ca_fill_pct, 2),
+            "ca_fill_pct_raw": float(ca_fill_pct),
             "peak_fluence_j_cm2": float(fluence_surf),
             "peak_irradiance_w_cm2": float(irrad_surf),
             "lidt_j_cm2": float(eff_lidt_val),
@@ -2804,7 +2814,7 @@ def trace_scene(
             "hole_idx": nearest_m6_hole_index(ex, ey, grid_mm),
             "angle_deg": round(normalize_angle_deg(eang), 2),
             "diameter_mm": round(edia, 2),
-            "ca_mm": round(eca, 2),
+            "ca_mm": round(eca, 4 if eca < 1.0 else 2),
             "focal_length_mm": round(_f(efl, 0.0), 2) if efl is not None else None,
             "beam_dia_mm": b_dia,
             "fluence_j_cm2": b_fl,
@@ -2838,13 +2848,15 @@ def trace_scene(
             hotspot_factor=hotspot_factor, lidt_scale=lidt_scale,
         )
         mech_audit["ghost_hazards"] = ghost_hazards
+        mech_audit["alignment_dof"] = audit_alignment_dof(elements, hits, segments)
     else:
-        mech_audit = {"mount_collisions": [], "beam_clearances": [], "nonstandard_efl": [], "ghost_hazards": []}
+        mech_audit = {"mount_collisions": [], "beam_clearances": [], "nonstandard_efl": [], "ghost_hazards": [], "alignment_dof": []}
     mount_coll_cnt = sum(1 for c in mech_audit["mount_collisions"] if c["severity"] == "COLLISION")
     tight_mount_cnt = sum(1 for c in mech_audit["mount_collisions"] if c["severity"] == "TIGHT")
     beam_clr_cnt = len(mech_audit["beam_clearances"])
     nonstd_efl_cnt = len(mech_audit["nonstandard_efl"])
     ghost_cnt = len(mech_audit["ghost_hazards"])
+    align_dof_issue_cnt = sum(1 for r in mech_audit["alignment_dof"] if r.get("status") != "OK")
     cam_under_cnt = sum(1 for h in hits if (h.get("sampling_audit") or {}).get("undersampled"))
 
     main_segs = [s for s in segments if s["branch"] == "main"]
@@ -2882,6 +2894,7 @@ def trace_scene(
         "beam_clearance_count": int(beam_clr_cnt),
         "nonstandard_efl_count": int(nonstd_efl_cnt),
         "ghost_hazard_count": int(ghost_cnt),
+        "alignment_dof_issue_count": int(align_dof_issue_cnt),
         "camera_undersampled_count": int(cam_under_cnt),
         "hotspot_factor": round(hotspot_factor, 2),
         "lidt_mode": lidt_mode,
@@ -3199,7 +3212,8 @@ def run_tolerance_analysis(
 
     det_id = str(det.get("id") or "")
     det_label = str(det.get("label") or det_id)
-    det_ca = max(_f(det.get("clear_aperture_mm"), _f(det.get("diameter_mm"), 24.0)), 1.0)
+    det_ca_floor = 0.005 if str(det.get("type") or "") == "aperture" else 0.5
+    det_ca = max(_f(det.get("clear_aperture_mm"), _f(det.get("diameter_mm"), 24.0)), det_ca_floor)
     det_ang_rad = math.radians(_f(det.get("angle_deg"), 180.0))
     det_tx, det_ty = -math.sin(det_ang_rad), math.cos(det_ang_rad)
 
@@ -3393,7 +3407,7 @@ def run_tolerance_analysis(
         "detector": {
             "id": det_id,
             "label": det_label,
-            "clear_aperture_mm": round(det_ca, 2),
+            "clear_aperture_mm": round(det_ca, 4 if det_ca < 1.0 else 2),
             "nominal_x_mm": round(x0, 3),
             "nominal_y_mm": round(y0, 3),
             "nominal_beam_dia_mm": round(dia0, 4),
@@ -4618,7 +4632,30 @@ def _bounds_shift_interval(
     return (d_lo, d_hi)
 
 
-def _audit_optimizer_safety(base_trace: Dict[str, Any], cand_trace: Dict[str, Any]) -> List[str]:
+def is_intentional_focus_target_hit(hit: Dict[str, Any], element: Optional[Dict[str, Any]]) -> bool:
+    """True ONLY for a pulsed focal interaction hit on a 'target' explicitly marked with
+    literal boolean params['intentional_focus_target'] is True, with unrounded CA fill <= 95%
+    and cumulative B-integral < 3.0 rad (never CW dumps, never string 'false', never clipped/blocked)."""
+    if str(hit.get("type") or "") != "target":
+        return False
+    if str(hit.get("status") or "") == "BLOCKED":
+        return False
+    if bool(hit.get("cw")):
+        return False
+    if not isinstance(element, dict):
+        return False
+    if (element.get("params") or {}).get("intentional_focus_target") is not True:
+        return False
+    ca_raw = float(hit.get("ca_fill_pct_raw", hit.get("ca_fill_pct", 999.0)))
+    b_rad = float(hit.get("b_integral_rad", 0.0))
+    return (ca_raw <= 95.0) and (b_rad < 3.0)
+
+
+def _audit_optimizer_safety(
+    base_trace: Dict[str, Any],
+    cand_trace: Dict[str, Any],
+    elements: Optional[List[Dict[str, Any]]] = None,
+) -> List[str]:
     """
     Per-element, per-pair safety regression auditor shared across all optimizer goals.
     Prevents trading one cleared alarm for a newly dangerous optic, a worsened DANGER,
@@ -4626,6 +4663,9 @@ def _audit_optimizer_safety(base_trace: Dict[str, Any], cand_trace: Dict[str, An
     """
     reasons: List[str] = []
     rank = {"OK": 0, "WARN": 1, "DANGER": 2, "BLOCKED": 3}
+    el_by_id: Dict[str, Dict[str, Any]] = {
+        str(e.get("id") or ""): e for e in (elements or []) if isinstance(e, dict) and e.get("id")
+    }
 
     def _per_el_worst(hits: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
@@ -4634,9 +4674,12 @@ def _audit_optimizer_safety(base_trace: Dict[str, Any], cand_trace: Dict[str, An
             if not eid:
                 continue
             st = str(h.get("status") or "OK")
-            r = rank.get(st, 0)
             lidt = float(h.get("lidt_pct", 0.0))
-            ca = float(h.get("ca_fill_pct", 0.0))
+            ca = float(h.get("ca_fill_pct_raw", h.get("ca_fill_pct", 0.0)))
+            if st == "DANGER" and is_intentional_focus_target_hit(h, el_by_id.get(eid)):
+                r = 1
+            else:
+                r = rank.get(st, 0)
             prev = out.get(eid)
             if prev is None:
                 out[eid] = {"rank": r, "status": st, "lidt_pct": lidt, "ca_fill_pct": ca}
@@ -4797,15 +4840,200 @@ def _extract_grating_chain_state(
     }
 
 
+ALIGNMENT_CRITICAL_TYPES = frozenset({
+    "deformable_mirror",
+    "oap",
+    "grating",
+    "etalon",
+    "pbs",
+    "aperture",
+})
+
+STEERING_MIRROR_TYPES = frozenset({
+    "flat_mirror",
+    "d_mirror",
+})
+
+
+def audit_alignment_dof(
+    elements: List[Dict[str, Any]],
+    hits: List[Dict[str, Any]],
+    segments: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Audit kinematic alignment degrees of freedom (2-mirror beam walking) upstream of every
+    alignment-critical optic (DM, OAP, grating, etalon, PBS, pinhole aperture).
+
+    Independent control of beam offset and pointing angle into a critical optic requires
+    at least 2 upstream flat/D steering mirrors (M1 + M2) with non-degenerate paraxial
+    optical lever arm |B_12| >= 50 mm (computed via exact ray-transfer ABCD multiplication
+    across all intervening optics between M1 and M2). Evaluates every non-blocked hit on
+    critical optics and aggregates per element_id by worst status so unsteered branches
+    are never hidden behind an OK branch.
+    """
+    if not hits:
+        return []
+    el_by_id = {str(e.get("id") or ""): e for e in elements if isinstance(e, dict) and e.get("id")}
+    parent_idx, _ = _trace_hit_ancestors(segments, hits)
+    seg_by_to_hit: Dict[int, Dict[str, Any]] = {}
+    for s in segments:
+        thi = s.get("to_hit_idx")
+        if isinstance(thi, int) and not isinstance(thi, bool) and thi not in seg_by_to_hit:
+            seg_by_to_hit[thi] = s
+
+    def _effective_lever_arm_mm(chain_his: List[int], idx1: int, idx2: int) -> float:
+        """Compute exact paraxial |B_12| (mm/rad) along traced hit chain from M1 to M2."""
+        m_mat = np.eye(2, dtype=np.float64)
+        for k in range(idx1 + 1, idx2 + 1):
+            hk = chain_his[k]
+            sk = seg_by_to_hit.get(hk)
+            seg_l = float(sk.get("length_mm", 0.0)) if sk is not None else 0.0
+            m_mat = np.array([[1.0, seg_l], [0.0, 1.0]], dtype=np.float64) @ m_mat
+            if k < idx2:
+                ih = hits[hk]
+                iel = el_by_id.get(str(ih.get("element_id") or "")) or {}
+                itype = str(ih.get("type") or "")
+                ip = iel.get("params") or {}
+                if itype in ("lens", "oap", "focusing_mirror"):
+                    if itype == "lens":
+                        f_v = _f(iel.get("focal_length_mm") or ip.get("efl_mm"), 100.0)
+                    elif itype == "oap":
+                        f_v = _f(ip.get("efl_mm") or iel.get("focal_length_mm"), 300.0)
+                    else:
+                        f_v = _f(iel.get("focal_length_mm") or ip.get("focal_length_mm"), 500.0)
+                    if abs(f_v) > 1e-6:
+                        if itype == "focusing_mirror":
+                            cos_i = max(math.cos(math.radians(_f(ih.get("inc_angle_deg"), 0.0))), 1e-3)
+                            f_eff = f_v * cos_i
+                        else:
+                            f_eff = f_v
+                        m_mat = np.array([[1.0, 0.0], [-1.0 / f_eff, 1.0]], dtype=np.float64) @ m_mat
+                elif itype == "grating" and sk is not None:
+                    sn = seg_by_to_hit.get(chain_his[k + 1])
+                    if sn is not None:
+                        n_g = deg2vec(_f(iel.get("angle_deg"), 0.0))
+                        cos_a = max(abs(float(np.dot(-deg2vec(float(sk.get("dir_deg", 0.0))), n_g))), 1e-3)
+                        cos_b = max(abs(float(np.dot(deg2vec(float(sn.get("dir_deg", 0.0))), n_g))), 1e-3)
+                        mag_t = cos_b / cos_a
+                        m_mat = np.array([[mag_t, 0.0], [0.0, 1.0 / mag_t]], dtype=np.float64) @ m_mat
+        return abs(float(m_mat[0, 1]))
+
+    severity_rank = {"OK": 0, "SHORT_LEVER": 1, "UNDERDETERMINED": 2}
+    order_eids: List[str] = []
+    worst_by_eid: Dict[str, Dict[str, Any]] = {}
+
+    for hi, h in enumerate(hits):
+        if h.get("status") == "BLOCKED":
+            continue
+        etype = str(h.get("type") or "")
+        eid = str(h.get("element_id") or "")
+        if etype not in ALIGNMENT_CRITICAL_TYPES or not eid:
+            continue
+
+        # Walk ancestor chain safely back to laser_source
+        chain_his: List[int] = [hi]
+        cur = parent_idx[hi] if 0 <= hi < len(parent_idx) else None
+        visited: set[int] = {hi}
+        while isinstance(cur, int) and not isinstance(cur, bool) and 0 <= cur < len(hits) and cur not in visited:
+            visited.add(cur)
+            chain_his.append(cur)
+            cur = parent_idx[cur] if 0 <= cur < len(parent_idx) else None
+        chain_his.reverse()  # source-side -> ... -> hi
+
+        # Collect distinct upstream steering mirrors in propagation order (preserving last hit index per mirror)
+        mirror_by_id: Dict[str, Tuple[str, int, float, float]] = {}
+        mirror_order: List[str] = []
+        for pos_idx, ahi in enumerate(chain_his[:-1]):
+            ah = hits[ahi]
+            if ah.get("status") != "BLOCKED" and str(ah.get("type") or "") in STEERING_MIRROR_TYPES:
+                mid = str(ah.get("element_id") or "")
+                if mid:
+                    mel = el_by_id.get(mid) or {}
+                    if mid not in mirror_by_id:
+                        mirror_order.append(mid)
+                    mirror_by_id[mid] = (
+                        mid,
+                        pos_idx,
+                        _f(mel.get("x"), float(ah.get("x", 0.0))),
+                        _f(mel.get("y"), float(ah.get("y", 0.0))),
+                    )
+        chain_mirrors = [mirror_by_id[mid] for mid in mirror_order]
+        chain_mirrors.sort(key=lambda item: item[1])
+
+        n_m = len(chain_mirrors)
+        lever_mm: Optional[float] = None
+        geom_lever_mm: Optional[float] = None
+        if n_m >= 2:
+            m1, m2 = chain_mirrors[-2], chain_mirrors[-1]
+            geom_lever_mm = math.hypot(m2[2] - m1[2], m2[3] - m1[3])
+            lever_mm = _effective_lever_arm_mm(chain_his, m1[1], m2[1])
+            if lever_mm < 5.0:
+                st = "UNDERDETERMINED"
+                msg = (
+                    f"Optically conjugate steering mirrors ({m1[0]} and {m2[0]}, effective |B12|={lever_mm:.1f} mm vs "
+                    f"geometric {geom_lever_mm:.0f} mm) before '{h.get('label', eid)}': no independent position control."
+                )
+            elif lever_mm < 50.0:
+                st = "SHORT_LEVER"
+                msg = (
+                    f"Short effective steering lever arm (|B12|={lever_mm:.1f} mm < 50 mm between {m1[0]} and {m2[0]}) "
+                    f"before '{h.get('label', eid)}': beam walking requires large tilts."
+                )
+            else:
+                st = "OK"
+                msg = (
+                    f"2-mirror beam walking available ({m1[0]} + {m2[0]}, {lever_mm:.0f} mm effective lever arm) "
+                    f"before '{h.get('label', eid)}'."
+                )
+        else:
+            st = "UNDERDETERMINED"
+            msg = (
+                f"Underdetermined alignment ({n_m}/2 upstream steering mirrors) before '{h.get('label', eid)}': "
+                f"cannot independently walk beam position and pointing angle."
+            )
+
+        rec = {
+            "element_id": eid,
+            "label": str(h.get("label") or eid),
+            "type": etype,
+            "steering_mirrors": [m[0] for m in chain_mirrors],
+            "steering_count": int(n_m),
+            "lever_arm_mm": round(lever_mm, 1) if lever_mm is not None else None,
+            "geometric_lever_mm": round(geom_lever_mm, 1) if geom_lever_mm is not None else None,
+            "branch_count": 1,
+            "status": st,
+            "message": msg,
+        }
+        if eid not in worst_by_eid:
+            order_eids.append(eid)
+            worst_by_eid[eid] = rec
+        else:
+            prev = worst_by_eid[eid]
+            bc = int(prev.get("branch_count", 1)) + 1
+            prev_rank = severity_rank.get(str(prev["status"]), 0)
+            cur_rank = severity_rank.get(st, 0)
+            prev_lv = float(prev["lever_arm_mm"]) if prev["lever_arm_mm"] is not None else -1.0
+            cur_lv = float(rec["lever_arm_mm"]) if rec["lever_arm_mm"] is not None else -1.0
+            if cur_rank > prev_rank or (cur_rank == prev_rank and cur_lv < prev_lv):
+                rec["branch_count"] = bc
+                worst_by_eid[eid] = rec
+            else:
+                prev["branch_count"] = bc
+
+    return [worst_by_eid[eid] for eid in order_eids]
+
+
 def optimize_scene(
     scene: Dict[str, Any],
     goal: str,
     target_dia_mm: Optional[float] = None,
     snap_efl: bool = False,
     detector_id: Optional[str] = None,
+    mirror_ids: Optional[Sequence[str]] = None,
+    target_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Deterministic, fail-closed optical layout optimizer supporting three physics goals:
+    Deterministic, fail-closed optical layout optimizer supporting four physics goals:
       1. `compress_gdd`: Tunes parallel Treacy grating-pair slant separation L so net
          cumulative GDD on that beam chain -> 0 fs^2 while rigidly translating downstream
          optics and preserving every downstream hit.
@@ -4815,6 +5043,9 @@ def optimize_scene(
       3. `target_beam_diameter`: Re-tunes a 2-lens relay telescope (L1, L2) focal length f2
          and confocal separation (f1 + f2) to hit `target_dia_mm` (with optional standard
          off-the-shelf EFL catalog snapping).
+      4. `beam_walk`: Analytical 2-mirror kinematic beam-walking solver computing exact
+         (M1, M2) mirror angles on rotated mirror planes so a displaced/tilted source beam
+         passes dead-center through both Near-field and Far-field alignment targets.
     """
     g_norm = str(goal or "").strip().lower().replace("-", "_").replace(" ", "_")
     goal_aliases = {
@@ -4829,18 +5060,56 @@ def optimize_scene(
         "beam_diameter": "target_beam_diameter",
         "beam_size": "target_beam_diameter",
         "relay_diameter": "target_beam_diameter",
+        "beam_walk": "beam_walk",
+        "beamwalk": "beam_walk",
+        "walk_beam": "beam_walk",
+        "walk": "beam_walk",
+        "align_beam": "beam_walk",
+        "steering_pair": "beam_walk",
     }
     if g_norm not in goal_aliases:
         raise ValueError(
-            f"Unsupported optimization goal '{goal}'. Use one of: compress_gdd, dm_strehl, target_beam_diameter."
+            f"Unsupported optimization goal '{goal}'. Use one of: compress_gdd, dm_strehl, target_beam_diameter, beam_walk."
         )
     canon_goal = goal_aliases[g_norm]
     snap_efl_bool = parse_bool_flag(snap_efl, default=False)
-    _validate_scene_finite_numbers(scene)
+    validate_scene_structure_and_finiteness(scene)
+
+    # Validate beam_walk pair parameters strictly up front (before any early fail-closed returns)
+    req_m_pair: Optional[Tuple[str, str]] = None
+    req_t_pair: Optional[Tuple[str, str]] = None
+    if mirror_ids is not None:
+        if (
+            not isinstance(mirror_ids, (list, tuple))
+            or len(mirror_ids) != 2
+            or not all(isinstance(x, str) and x.strip() for x in mirror_ids)
+        ):
+            raise ValueError("mirror_ids must be a 2-element list/tuple of non-empty element id strings [m1_id, m2_id].")
+        req_m_pair = (mirror_ids[0].strip(), mirror_ids[1].strip())
+        if req_m_pair[0] == req_m_pair[1]:
+            raise ValueError("mirror_ids must contain two distinct element IDs.")
+    if target_ids is not None:
+        if (
+            not isinstance(target_ids, (list, tuple))
+            or len(target_ids) != 2
+            or not all(isinstance(x, str) and x.strip() for x in target_ids)
+        ):
+            raise ValueError("target_ids must be a 2-element list/tuple of non-empty element id strings [near_id, far_id].")
+        req_t_pair = (target_ids[0].strip(), target_ids[1].strip())
+        if req_t_pair[0] == req_t_pair[1]:
+            raise ValueError("target_ids must contain two distinct element IDs.")
 
     base_scene = copy.deepcopy(scene)
     elements: List[Dict[str, Any]] = list(base_scene.get("elements") or [])
-    el_by_id: Dict[str, Dict[str, Any]] = {str(e.get("id") or ""): e for e in elements if e.get("id")}
+    el_by_id: Dict[str, Dict[str, Any]] = {}
+    for idx_e, el_i in enumerate(elements):
+        raw_id = el_i.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip() or raw_id != raw_id.strip():
+            raise ValueError(f"Scene element[{idx_e}] must have a non-empty string 'id' with no leading/trailing whitespace.")
+        sid = raw_id
+        if sid in el_by_id:
+            raise ValueError(f"Scene contains duplicate element id '{sid}'.")
+        el_by_id[sid] = el_i
     table = base_scene.get("table") or {}
     width_mm = _f(table.get("width_mm"), 1200.0)
     height_mm = _f(table.get("height_mm"), 600.0)
@@ -4848,6 +5117,534 @@ def optimize_scene(
     base_trace = trace_scene(base_scene, include_profile=True, include_mech=True)
     base_hits = base_trace.get("hits") or []
     base_segs = base_trace.get("segments") or []
+
+    # ------------------------------------------------------------------
+    # GOAL 0: Analytical 2-Mirror Kinematic Beam-Walking Solver
+    # ------------------------------------------------------------------
+    if canon_goal == "beam_walk":
+        def _bw_fail(msg_err: str) -> Dict[str, Any]:
+            return {
+                "ok": False,
+                "converged": False,
+                "goal": canon_goal,
+                "error": msg_err,
+                "scene": base_scene,
+                "trace": base_trace,
+            }
+
+        base_parents, _ = _trace_hit_ancestors(base_segs, base_hits)
+        base_seg_by_to: Dict[int, Dict[str, Any]] = {
+            s["to_hit_idx"]: s
+            for s in base_segs
+            if isinstance(s.get("to_hit_idx"), int) and not isinstance(s.get("to_hit_idx"), bool)
+        }
+
+        def _root_source_for_hit(hi: int) -> Tuple[str, float]:
+            cur = hi
+            seen: set[int] = set()
+            first_hi = hi
+            while isinstance(cur, int) and not isinstance(cur, bool) and 0 <= cur < len(base_hits) and cur not in seen:
+                seen.add(cur)
+                first_hi = cur
+                cur = base_parents[cur] if 0 <= cur < len(base_parents) else None
+            s0 = base_seg_by_to.get(first_hi)
+            if s0 is not None:
+                return str(s0.get("from_id") or ""), float(s0.get("wavelength_nm", 800.0))
+            return "", 800.0
+
+        def _pick_nearest_along_ray(
+            origin: np.ndarray,
+            u_dir: np.ndarray,
+            candidates: List[Dict[str, Any]],
+            min_dot: float = 0.65,
+        ) -> Optional[Dict[str, Any]]:
+            best_el_c = None
+            best_key = None
+            for cand in candidates:
+                cp = np.array([_f(cand.get("x"), 0.0), _f(cand.get("y"), 0.0)], dtype=np.float64)
+                v = cp - origin
+                dist = float(np.linalg.norm(v))
+                if dist < 5.0:
+                    continue
+                proj = float(np.dot(v, u_dir))
+                if proj <= 5.0:
+                    continue
+                cos_a = proj / dist
+                if cos_a < min_dot:
+                    continue
+                perp = float(math.hypot(v[0] - proj * u_dir[0], v[1] - proj * u_dir[1]))
+                key = (0 if perp <= max(35.0, 0.75 * _f(cand.get("diameter_mm"), 50.8)) else 1, round(perp, 2), dist)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_el_c = cand
+            return best_el_c
+
+        # 1. Select kinematic steering mirror pair (M1, M2) independent of elements[] array order
+        if req_m_pair is not None:
+            m1_id, m2_id = req_m_pair
+            if m1_id not in el_by_id or m2_id not in el_by_id:
+                return _bw_fail(f"Requested steering mirror pair {mirror_ids!r} not found.")
+            if str(el_by_id[m1_id].get("type") or "") not in STEERING_MIRROR_TYPES or str(el_by_id[m2_id].get("type") or "") not in STEERING_MIRROR_TYPES:
+                return _bw_fail("Both beam-walk steering optics must be flat_mirror or d_mirror elements.")
+        else:
+            # Group traced main steering-mirror hits per root laser source so multi-source
+            # element reordering never mixes mirrors from unrelated sources.
+            mirrors_by_src: Dict[str, List[str]] = {}
+            for hi_m, h in enumerate(base_hits):
+                if h.get("branch") == "main" and str(h.get("type") or "") in STEERING_MIRROR_TYPES and h.get("status") != "BLOCKED":
+                    mid = str(h.get("element_id") or "")
+                    if mid:
+                        rsrc, _ = _root_source_for_hit(hi_m)
+                        seq_m = mirrors_by_src.setdefault(rsrc, [])
+                        if mid not in seq_m:
+                            seq_m.append(mid)
+            valid_2m_chains = sorted(
+                ((rsrc, seq_m) for rsrc, seq_m in mirrors_by_src.items() if len(seq_m) >= 2),
+                key=lambda item: item[0],
+            )
+            if valid_2m_chains:
+                m1_id, m2_id = valid_2m_chains[0][1][0], valid_2m_chains[0][1][1]
+            else:
+                flat_cands = [e for e in elements if str(e.get("type") or "") in STEERING_MIRROR_TYPES]
+                if len(flat_cands) < 2:
+                    return _bw_fail("2-mirror beam walking requires at least two steering mirrors (M1 + M2).")
+                single_chains = sorted(
+                    ((rsrc, seq_m) for rsrc, seq_m in mirrors_by_src.items() if len(seq_m) == 1),
+                    key=lambda item: item[0],
+                )
+                if single_chains:
+                    m1_id = single_chains[0][1][0]
+                    m1_tmp = el_by_id[m1_id]
+                    m1_hi0 = next((i for i, h in enumerate(base_hits) if h.get("branch") == "main" and str(h.get("element_id") or "") == m1_id), None)
+                    s_m1 = base_seg_by_to.get(m1_hi0) if m1_hi0 is not None else None
+                    u_in_tmp = deg2vec(float(s_m1["dir_deg"])) if s_m1 is not None else deg2vec(0.0)
+                    n1_tmp = deg2vec(_f(m1_tmp.get("angle_deg"), 0.0))
+                    u_out1 = u_in_tmp - 2.0 * float(np.dot(u_in_tmp, n1_tmp)) * n1_tmp
+                    u_out1 /= max(float(np.linalg.norm(u_out1)), 1e-12)
+                    c1_tmp = np.array([_f(m1_tmp.get("x"), 0.0), _f(m1_tmp.get("y"), 0.0)], dtype=np.float64)
+                    others = [e for e in flat_cands if str(e["id"]) != m1_id]
+                    m2_pick = _pick_nearest_along_ray(c1_tmp, u_out1, others, min_dot=0.25) or min(
+                        others, key=lambda e: math.hypot(_f(e.get("x"), 0.0) - c1_tmp[0], _f(e.get("y"), 0.0) - c1_tmp[1])
+                    )
+                    m2_id = str(m2_pick["id"])
+                else:
+                    sources_sorted = sorted((e for e in elements if e.get("type") == "laser_source"), key=lambda e: str(e["id"]))
+                    if not sources_sorted:
+                        return _bw_fail("No active laser source found for beam walking.")
+                    src0 = sources_sorted[0]
+                    o_s = np.array([_f(src0.get("x"), 0.0), _f(src0.get("y"), 0.0)], dtype=np.float64)
+                    u_s = deg2vec(_f(src0.get("angle_deg"), 0.0))
+                    m1_pick = _pick_nearest_along_ray(o_s, u_s, flat_cands, min_dot=0.5) or min(
+                        flat_cands, key=lambda e: math.hypot(_f(e.get("x"), 0.0) - o_s[0], _f(e.get("y"), 0.0) - o_s[1])
+                    )
+                    m1_id = str(m1_pick["id"])
+                    c1_tmp = np.array([_f(m1_pick.get("x"), 0.0), _f(m1_pick.get("y"), 0.0)], dtype=np.float64)
+                    n1_tmp = deg2vec(_f(m1_pick.get("angle_deg"), 0.0))
+                    u_out1 = u_s - 2.0 * float(np.dot(u_s, n1_tmp)) * n1_tmp
+                    u_out1 /= max(float(np.linalg.norm(u_out1)), 1e-12)
+                    others = [e for e in flat_cands if str(e["id"]) != m1_id]
+                    m2_pick = _pick_nearest_along_ray(c1_tmp, u_out1, others, min_dot=0.25) or min(
+                        others, key=lambda e: math.hypot(_f(e.get("x"), 0.0) - c1_tmp[0], _f(e.get("y"), 0.0) - c1_tmp[1])
+                    )
+                    m2_id = str(m2_pick["id"])
+
+        m1_el, m2_el = el_by_id[m1_id], el_by_id[m2_id]
+        c_m1 = np.array([_f(m1_el.get("x"), 0.0), _f(m1_el.get("y"), 0.0)], dtype=np.float64)
+        c_m2 = np.array([_f(m2_el.get("x"), 0.0), _f(m2_el.get("y"), 0.0)], dtype=np.float64)
+        lever_mm = float(np.linalg.norm(c_m2 - c_m1))
+        if lever_mm < 10.0:
+            return _bw_fail(f"Steering mirrors '{m1_id}' and '{m2_id}' are too close ({lever_mm:.1f} mm) for beam walking.")
+
+        # 2. Identify exact incoming ray into M1, its root source ID, and wavelength
+        m1_base_hi = next(
+            (i for i, h in enumerate(base_hits) if h.get("branch") == "main" and str(h.get("element_id") or "") == m1_id),
+            None,
+        )
+        in_seg_m1 = base_seg_by_to.get(m1_base_hi) if m1_base_hi is not None else None
+        if in_seg_m1 is None or m1_base_hi is None:
+            sources = [e for e in elements if e.get("type") == "laser_source"]
+            if not sources:
+                return _bw_fail("No active laser source found for beam walking.")
+            src_el = min(
+                sources,
+                key=lambda s: math.hypot(_f(s.get("x"), 0.0) - c_m1[0], _f(s.get("y"), 0.0) - c_m1[1]),
+            )
+            o_in = np.array([_f(src_el.get("x"), 0.0), _f(src_el.get("y"), 0.0)], dtype=np.float64)
+            u_in = deg2vec(_f(src_el.get("angle_deg"), 0.0))
+            root_src_id = str(src_el["id"])
+            wl_nm = max(_f((src_el.get("params") or {}).get("wavelength_nm"), 800.0), 1.0)
+        else:
+            o_in = np.array([float(in_seg_m1["x1"]), float(in_seg_m1["y1"])], dtype=np.float64)
+            u_in = deg2vec(float(in_seg_m1["dir_deg"]))
+            root_src_id, wl_nm = _root_source_for_hit(m1_base_hi)
+
+        # 3. Select Near-field & Far-field alignment targets (optical ancestry first, then geometric forward projection — never elements[] order!)
+        if req_t_pair is not None:
+            near_id, far_id = req_t_pair
+            if near_id not in el_by_id or far_id not in el_by_id:
+                return _bw_fail(f"Requested alignment target pair {target_ids!r} not found.")
+            if near_id in (m1_id, m2_id) or far_id in (m1_id, m2_id):
+                return _bw_fail("Alignment targets must be distinct from the steering mirrors.")
+            near_el, far_el = el_by_id[near_id], el_by_id[far_id]
+        else:
+            traced_down: List[Dict[str, Any]] = []
+            seen_td: set[str] = {m1_id, m2_id}
+            m2_base_hi = next(
+                (
+                    i for i, h in enumerate(base_hits)
+                    if h.get("branch") == "main"
+                    and str(h.get("element_id") or "") == m2_id
+                    and h.get("status") != "BLOCKED"
+                    and (not root_src_id or _root_source_for_hit(i)[0] == root_src_id)
+                ),
+                None,
+            )
+            if m2_base_hi is not None:
+                cur_par = m2_base_hi
+                for _hop in range(len(elements) + 2):
+                    child_hi = next(
+                        (
+                            i for i, h in enumerate(base_hits)
+                            if base_parents[i] == cur_par
+                            and h.get("branch") == "main"
+                        ),
+                        None,
+                    )
+                    if child_hi is None:
+                        break
+                    cid = str(base_hits[child_hi].get("element_id") or "")
+                    if cid and cid not in seen_td and cid in el_by_id:
+                        cel = el_by_id[cid]
+                        if str(cel.get("type") or "") not in ("laser_source", "chamber"):
+                            seen_td.add(cid)
+                            traced_down.append(cel)
+                    if base_hits[child_hi].get("status") == "BLOCKED":
+                        break
+                    cur_par = child_hi
+
+            other_optics = [
+                e for e in elements
+                if str(e["id"]) not in (m1_id, m2_id)
+                and str(e.get("type") or "") not in ("laser_source", "chamber")
+            ]
+            if len(other_optics) < 2:
+                return _bw_fail("2-mirror beam walking requires at least two downstream reference optics after M2.")
+
+            u_12_nom = (c_m2 - c_m1) / max(lever_mm, 1e-9)
+            n_m2_nom = deg2vec(_f(m2_el.get("angle_deg"), 0.0))
+            u_m2_nom = u_12_nom - 2.0 * float(np.dot(u_12_nom, n_m2_nom)) * n_m2_nom
+            u_m2_nom /= max(float(np.linalg.norm(u_m2_nom)), 1e-12)
+
+            near_el = traced_down[0] if len(traced_down) >= 1 else _pick_nearest_along_ray(c_m2, u_m2_nom, other_optics, min_dot=0.5)
+            if near_el is None:
+                return _bw_fail("Could not identify a downstream near-field reference optic after M2.")
+            near_id = str(near_el["id"])
+
+            if len(traced_down) >= 2:
+                far_el = traced_down[1]
+            else:
+                c_n0 = np.array([_f(near_el.get("x"), 0.0), _f(near_el.get("y"), 0.0)], dtype=np.float64)
+                nt0 = str(near_el.get("type") or "")
+                u_in_n0 = (c_n0 - c_m2) / max(float(np.linalg.norm(c_n0 - c_m2)), 1e-9)
+                if nt0 in ("flat_mirror", "d_mirror", "deformable_mirror", "hole_mirror", "focusing_mirror", "oap"):
+                    nn0 = deg2vec(_f(near_el.get("angle_deg"), 0.0))
+                    u_out_n0 = u_in_n0 - 2.0 * float(np.dot(u_in_n0, nn0)) * nn0
+                    u_out_n0 /= max(float(np.linalg.norm(u_out_n0)), 1e-12)
+                elif nt0 == "grating":
+                    nn0 = deg2vec(_f(near_el.get("angle_deg"), 0.0))
+                    tn0 = np.array([-nn0[1], nn0[0]], dtype=np.float64)
+                    gp0 = near_el.get("params") or {}
+                    d0_nm = 1.0e6 / max(_f(gp0.get("groove_density_lpmm"), 1200.0), 10.0)
+                    ord0 = int(round(_f(gp0.get("order"), -1)))
+                    sin_a0 = float(np.dot(-u_in_n0, tn0))
+                    sin_b0 = (ord0 * wl_nm / d0_nm) - sin_a0
+                    if abs(sin_b0) < 0.999:
+                        cos_b0 = math.sqrt(max(1.0 - sin_b0 * sin_b0, 1e-9))
+                        u_out_n0 = cos_b0 * nn0 + sin_b0 * tn0
+                    else:
+                        u_out_n0 = u_in_n0
+                else:
+                    u_out_n0 = u_in_n0
+                far_cands = [e for e in other_optics if str(e["id"]) != near_id]
+                far_el = _pick_nearest_along_ray(c_n0, u_out_n0, far_cands, min_dot=0.75)
+                if far_el is None:
+                    return _bw_fail(f"Could not identify a downstream far-field reference optic after '{near_id}'.")
+            far_id = str(far_el["id"])
+
+        c_near = np.array([_f(near_el.get("x"), 0.0), _f(near_el.get("y"), 0.0)], dtype=np.float64)
+        c_far = np.array([_f(far_el.get("x"), 0.0), _f(far_el.get("y"), 0.0)], dtype=np.float64)
+        v_nf = c_far - c_near
+        dist_nf = float(np.linalg.norm(v_nf))
+        if dist_nf < 5.0:
+            return _bw_fail(f"Alignment targets '{near_id}' and '{far_id}' are too close ({dist_nf:.1f} mm).")
+        u_nf = v_nf / dist_nf
+
+        # Type-specific exact inversion for required incoming ray direction u_tgt into near_el
+        v_m2_near = c_near - c_m2
+        u_m2_near = v_m2_near / max(float(np.linalg.norm(v_m2_near)), 1e-9)
+        near_type = str(near_el.get("type") or "")
+        specular_targets = ("flat_mirror", "d_mirror", "deformable_mirror", "hole_mirror", "focusing_mirror", "oap")
+        transmissive_targets = ("lens", "aperture", "filter", "etalon", "waveplate", "camera", "target")
+
+        if near_type in specular_targets:
+            n_near = deg2vec(_f(near_el.get("angle_deg"), 0.0))
+            if float(np.dot(u_nf, n_near)) <= 1e-4:
+                return _bw_fail(f"Far target '{far_id}' lies behind reflective front surface of '{near_id}'.")
+            u_tgt = u_nf - 2.0 * float(np.dot(u_nf, n_near)) * n_near
+            u_tgt /= max(float(np.linalg.norm(u_tgt)), 1e-12)
+            if float(np.dot(u_tgt, n_near)) >= -1e-4:
+                return _bw_fail(f"Target reflective optic '{near_id}' normal cannot steer beam onto '{far_id}'.")
+        elif near_type == "grating":
+            n_near = deg2vec(_f(near_el.get("angle_deg"), 0.0))
+            t_near = np.array([-n_near[1], n_near[0]], dtype=np.float64)
+            cos_b = float(np.dot(u_nf, n_near))
+            if cos_b <= 1e-4:
+                return _bw_fail(f"Far target '{far_id}' lies behind front surface of grating '{near_id}'.")
+            sin_b = float(np.dot(u_nf, t_near))
+            gp = near_el.get("params") or {}
+            d_nm = 1.0e6 / max(_f(gp.get("groove_density_lpmm"), 1200.0), 10.0)
+            order_m = int(round(_f(gp.get("order"), -1)))
+            sin_a = (order_m * wl_nm / d_nm) - sin_b
+            if abs(sin_a) >= 0.999:
+                return _bw_fail(f"No valid grating incidence angle on '{near_id}' diffracts onto '{far_id}'.")
+            cos_a = math.sqrt(max(1.0 - sin_a * sin_a, 1e-9))
+            u_tgt = -(cos_a * n_near + sin_a * t_near)
+            u_tgt /= max(float(np.linalg.norm(u_tgt)), 1e-12)
+        elif near_type in ("beamsplitter", "pbs"):
+            n_near = deg2vec(_f(near_el.get("angle_deg"), 0.0))
+            n_eff_m2 = -n_near if float(np.dot(u_m2_near, n_near)) > 0.0 else n_near
+            u_refl_m2 = u_m2_near - 2.0 * float(np.dot(u_m2_near, n_eff_m2)) * n_eff_m2
+            u_refl_m2 /= max(float(np.linalg.norm(u_refl_m2)), 1e-12)
+            dot_trans = float(np.dot(u_m2_near, u_nf))
+            dot_refl = float(np.dot(u_refl_m2, u_nf))
+            if dot_refl > dot_trans + 1e-6 and dot_refl > 0.5:
+                n_eff = n_near if float(np.dot(u_nf, n_near)) >= 0.0 else -n_near
+                u_tgt = u_nf - 2.0 * float(np.dot(u_nf, n_eff)) * n_eff
+                u_tgt /= max(float(np.linalg.norm(u_tgt)), 1e-12)
+            else:
+                u_tgt = u_nf
+        elif near_type in transmissive_targets:
+            u_tgt = u_nf
+        else:
+            return _bw_fail(
+                f"First target '{near_id}' (type '{near_type}') is not supported by analytical beam_walk; "
+                f"select transmissive, specular-reflective, or grating alignment targets."
+            )
+
+        # 4. Exact rotated-plane fixed-point solver for (H1, H2, ang1, ang2)
+        def _mirror_normal_pair(u_inc: np.ndarray, u_out: np.ndarray) -> Optional[np.ndarray]:
+            n_raw = u_out - u_inc
+            n_len = float(np.linalg.norm(n_raw))
+            if n_len < 1e-6:
+                return None
+            n_h = n_raw / n_len
+            if float(np.dot(u_inc, n_h)) >= -1e-4:
+                return None
+            return n_h
+
+        def _ray_plane_hit(ro: np.ndarray, rd: np.ndarray, pc: np.ndarray, pn: np.ndarray) -> Optional[Tuple[float, np.ndarray, float]]:
+            denom = float(np.dot(rd, pn))
+            if abs(denom) < 1e-8:
+                return None
+            t = float(np.dot(pc - ro, pn)) / denom
+            if t <= 1e-4:
+                return None
+            pt = ro + t * rd
+            t_hat = np.array([-pn[1], pn[0]], dtype=np.float64)
+            off = float(np.dot(pt - pc, t_hat))
+            return t, pt, off
+
+        h1 = c_m1.copy()
+        h2 = c_m2.copy()
+        n1_sol: Optional[np.ndarray] = None
+        n2_sol: Optional[np.ndarray] = None
+        off1_sol = 0.0
+        off2_sol = 0.0
+        fp_ok = False
+        for _ in range(18):
+            v12 = h2 - h1
+            d12 = float(np.linalg.norm(v12))
+            if d12 < 1.0:
+                break
+            u12 = v12 / d12
+            n1_c = _mirror_normal_pair(u_in, u12)
+            n2_c = _mirror_normal_pair(u12, u_tgt)
+            if n1_c is None or n2_c is None:
+                break
+            r1 = _ray_plane_hit(o_in, u_in, c_m1, n1_c)
+            r2 = _ray_plane_hit(c_near, -u_tgt, c_m2, n2_c)
+            if r1 is None or r2 is None:
+                break
+            _, h1_new, off1_c = r1
+            _, h2_new, off2_c = r2
+            delta_h = float(np.linalg.norm(h1_new - h1) + np.linalg.norm(h2_new - h2))
+            h1, h2 = h1_new, h2_new
+            n1_sol, n2_sol = n1_c, n2_c
+            off1_sol, off2_sol = off1_c, off2_c
+            if delta_h < 1e-9:
+                fp_ok = True
+                break
+
+        if not fp_ok or n1_sol is None or n2_sol is None:
+            return _bw_fail(f"2-mirror beam-walk geometry ({m1_id} -> {m2_id} -> {near_id} -> {far_id}) has no valid front-surface reflection solution.")
+
+        d_m1 = max(_f(m1_el.get("diameter_mm"), 25.4), 2.0)
+        d_m2 = max(_f(m2_el.get("diameter_mm"), 25.4), 2.0)
+        if abs(off1_sol) > 0.48 * d_m1:
+            return _bw_fail(f"Incoming beam misses steering mirror '{m1_id}' aperture (offset {off1_sol:+.2f} mm vs radius {0.5*d_m1:.1f} mm).")
+        if abs(off2_sol) > 0.48 * d_m2:
+            return _bw_fail(f"Walked beam falls outside steering mirror '{m2_id}' aperture (offset {off2_sol:+.2f} mm vs radius {0.5*d_m2:.1f} mm).")
+
+        ang1_old = _f(m1_el.get("angle_deg"), 0.0)
+        ang2_old = _f(m2_el.get("angle_deg"), 0.0)
+        ang1_new = round(normalize_angle_deg(vec2deg(n1_sol)), 5)
+        ang2_new = round(normalize_angle_deg(vec2deg(n2_sol)), 5)
+
+        def _hit_offset_mm_from_hit(hh: Optional[Dict[str, Any]], c_pt: np.ndarray) -> Optional[float]:
+            if hh is None:
+                return None
+            return float(math.hypot(float(hh["x"]) - float(c_pt[0]), float(hh["y"]) - float(c_pt[1])))
+
+        base_near_h = next(
+            (
+                h for i, h in enumerate(base_hits)
+                if str(h.get("element_id") or "") == near_id and h.get("branch") == "main" and h.get("status") != "BLOCKED"
+                and (not root_src_id or _root_source_for_hit(i)[0] == root_src_id)
+            ),
+            None,
+        )
+        base_far_h = next(
+            (
+                h for i, h in enumerate(base_hits)
+                if str(h.get("element_id") or "") == far_id and h.get("branch") == "main" and h.get("status") != "BLOCKED"
+                and (not root_src_id or _root_source_for_hit(i)[0] == root_src_id)
+            ),
+            None,
+        )
+        before_near = _hit_offset_mm_from_hit(base_near_h, c_near)
+        before_far = _hit_offset_mm_from_hit(base_far_h, c_far)
+
+        cand_scene = copy.deepcopy(base_scene)
+        for el in cand_scene.get("elements") or []:
+            if str(el.get("id") or "") == m1_id:
+                el["angle_deg"] = ang1_new
+            elif str(el.get("id") or "") == m2_id:
+                el["angle_deg"] = ang2_new
+
+        cand_trace = trace_scene(cand_scene, include_profile=True, include_mech=True)
+        cand_hits = cand_trace.get("hits") or []
+        cand_segs = cand_trace.get("segments") or []
+
+        # Single verified hit-index chain: extract (m1_hi, m2_hi, near_hi, far_hi) from ONE traced ray ancestry
+        cand_parents, _ = _trace_hit_ancestors(cand_segs, cand_hits)
+        cand_seg_by_to: Dict[int, Dict[str, Any]] = {
+            s["to_hit_idx"]: s
+            for s in cand_segs
+            if isinstance(s.get("to_hit_idx"), int) and not isinstance(s.get("to_hit_idx"), bool)
+        }
+        matched_quad: Optional[Tuple[int, int, int, int]] = None
+        for f_hi, fh in enumerate(cand_hits):
+            if str(fh.get("element_id") or "") != far_id or fh.get("branch") != "main" or fh.get("status") == "BLOCKED":
+                continue
+            chain_his: List[int] = [f_hi]
+            cur_hi = cand_parents[f_hi] if 0 <= f_hi < len(cand_parents) else None
+            seen_hi: set[int] = {f_hi}
+            while isinstance(cur_hi, int) and not isinstance(cur_hi, bool) and 0 <= cur_hi < len(cand_hits) and cur_hi not in seen_hi:
+                seen_hi.add(cur_hi)
+                chain_his.append(cur_hi)
+                cur_hi = cand_parents[cur_hi] if 0 <= cur_hi < len(cand_parents) else None
+            chain_his.reverse()
+            if root_src_id:
+                s_root = cand_seg_by_to.get(chain_his[0])
+                if s_root is None or str(s_root.get("from_id") or "") != root_src_id:
+                    continue
+            if any(cand_hits[idx_c].get("status") == "BLOCKED" for idx_c in chain_his):
+                continue
+            targets_seq = (m1_id, m2_id, near_id, far_id)
+            picked: List[int] = []
+            t_pos = 0
+            for idx_c in chain_his:
+                if str(cand_hits[idx_c].get("element_id") or "") == targets_seq[t_pos]:
+                    picked.append(idx_c)
+                    t_pos += 1
+                    if t_pos == len(targets_seq):
+                        break
+            if len(picked) == 4:
+                matched_quad = (picked[0], picked[1], picked[2], picked[3])
+                break
+
+        if matched_quad is None:
+            return _bw_fail(
+                f"Fail-closed abort: walked beam failed to follow unbroken main-ray lineage "
+                f"{m1_id} -> {m2_id} -> {near_id} -> {far_id}."
+            )
+
+        m1_hi, m2_hi, near_hi, far_hi = matched_quad
+        h_m1_c, h_m2_c, h_near_c, h_far_c = cand_hits[m1_hi], cand_hits[m2_hi], cand_hits[near_hi], cand_hits[far_hi]
+        in_near_seg = cand_seg_by_to.get(near_hi)
+        if in_near_seg is None:
+            return _bw_fail("Fail-closed abort: walked beam segment into near target missing.")
+
+        after_near = _hit_offset_mm_from_hit(h_near_c, c_near)
+        after_far = _hit_offset_mm_from_hit(h_far_c, c_far)
+        assert after_near is not None and after_far is not None
+
+        # Absolute clear-aperture footprint (unrounded!) & safety enforcement on BOTH steering mirrors AND BOTH targets
+        cand_el_map = {str(e["id"]): e for e in cand_scene["elements"]}
+        for chk_id, chk_h in ((m1_id, h_m1_c), (m2_id, h_m2_c), (near_id, h_near_c), (far_id, h_far_c)):
+            ca_f = float(chk_h.get("ca_fill_pct_raw", chk_h.get("ca_fill_pct", 999.0)))
+            st_c = str(chk_h.get("status") or "OK")
+            is_int_foc = is_intentional_focus_target_hit(chk_h, cand_el_map.get(chk_id))
+            if ca_f > 95.0:
+                return _bw_fail(
+                    f"Fail-closed abort: walked beam clips '{chk_id}' clear aperture ({ca_f:.3f}% > 95.0%)."
+                )
+            if st_c == "BLOCKED" or (st_c == "DANGER" and not is_int_foc):
+                return _bw_fail(
+                    f"Fail-closed abort: '{chk_id}' entered {st_c} state after beam walk (CA {ca_f:.2f}%, LIDT {float(chk_h.get('lidt_pct', 0.0)):.1f}%)."
+                )
+
+        u_actual = deg2vec(float(in_near_seg["dir_deg"]))
+        pt_err_deg = math.degrees(math.acos(float(np.clip(np.dot(u_actual, u_tgt), -1.0, 1.0))))
+        safety_reasons = _audit_optimizer_safety(base_trace, cand_trace, elements=cand_scene["elements"])
+        if safety_reasons:
+            return _bw_fail(f"Fail-closed abort: {', '.join(safety_reasons)}.")
+        if after_near > 0.15 or after_far > 0.15 or pt_err_deg > 0.05:
+            return _bw_fail(
+                f"Fail-closed abort: residual beam-walk error too large "
+                f"(near {after_near:.3f} mm, far {after_far:.3f} mm, pointing {pt_err_deg:.3f} deg)."
+            )
+
+        b_near_s = f"{before_near:.2f} mm" if before_near is not None else "MISSED"
+        b_far_s = f"{before_far:.2f} mm" if before_far is not None else "MISSED"
+        msg = (
+            f"2-mirror beam walk ({m1_id}: {ang1_old:.2f}°->{ang1_new:.3f}°, "
+            f"{m2_id}: {ang2_old:.2f}°->{ang2_new:.3f}°) aligned '{near_id}' ({b_near_s} -> {after_near:.3f} mm) "
+            f"and '{far_id}' ({b_far_s} -> {after_far:.3f} mm, pointing {pt_err_deg:.4f}°)."
+        )
+        return {
+            "ok": True,
+            "converged": True,
+            "goal": canon_goal,
+            "message": msg,
+            "mirror_ids": [m1_id, m2_id],
+            "target_ids": [near_id, far_id],
+            "lever_arm_mm": round(lever_mm, 2),
+            "angles_before_deg": {m1_id: round(ang1_old, 4), m2_id: round(ang2_old, 4)},
+            "angles_after_deg": {m1_id: ang1_new, m2_id: ang2_new},
+            "mirror_offsets_mm": {m1_id: round(off1_sol, 3), m2_id: round(off2_sol, 3)},
+            "before": {
+                "near_offset_mm": round(before_near, 4) if before_near is not None else None,
+                "far_offset_mm": round(before_far, 4) if before_far is not None else None,
+            },
+            "after": {
+                "near_offset_mm": round(after_near, 4),
+                "far_offset_mm": round(after_far, 4),
+                "pointing_err_deg": round(pt_err_deg, 5),
+            },
+            "scene": cand_scene,
+            "trace": cand_trace,
+        }
 
     # ------------------------------------------------------------------
     # GOAL 1: Treacy Grating-Pair Zero-GDD Compressor Auto-Tuner
@@ -5025,7 +5822,7 @@ def optimize_scene(
         cand_scene = _make_shifted(best_dl)
         cand_trace = trace_scene(cand_scene, include_profile=True, include_mech=True)
         cand_chain = _extract_grating_chain_state(cand_trace, g1_id, g2_id)
-        unsafe_reasons = _audit_optimizer_safety(base_trace, cand_trace)
+        unsafe_reasons = _audit_optimizer_safety(base_trace, cand_trace, elements=cand_scene["elements"])
         if cand_chain is None:
             unsafe_reasons.append("grating pair beam path broken after translation")
         elif req_downstream and cand_chain["downstream_ids"][:len(req_downstream)] != req_downstream:
@@ -5260,7 +6057,7 @@ def optimize_scene(
         s_after = float(psf_after["metrics"]["strehl"])
         wfe_before_w = float(psf_before["metrics"]["wfe_rms_waves"])
         wfe_after_w = float(psf_after["metrics"]["wfe_rms_waves"])
-        safety_issues = _audit_optimizer_safety(base_trace, cand_trace)
+        safety_issues = _audit_optimizer_safety(base_trace, cand_trace, elements=cand_scene["elements"])
         if (
             not math.isfinite(s_after)
             or not math.isfinite(wfe_after_w)
@@ -5519,7 +6316,7 @@ def optimize_scene(
             if dia_c is None or sc_c is None or tr_c is None:
                 last_err = err_c or last_err
                 continue
-            s_iss = _audit_optimizer_safety(base_trace, tr_c)
+            s_iss = _audit_optimizer_safety(base_trace, tr_c, elements=sc_c["elements"])
             if s_iss:
                 last_err = ", ".join(s_iss)
                 continue
@@ -5587,7 +6384,7 @@ def optimize_scene(
                 "scene": base_scene,
                 "trace": base_trace,
             }
-        safety_reasons = _audit_optimizer_safety(base_trace, cand_trace)
+        safety_reasons = _audit_optimizer_safety(base_trace, cand_trace, elements=cand_scene["elements"])
         if safety_reasons:
             return {
                 "ok": False,

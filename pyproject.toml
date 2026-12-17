@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "optibench-cad"
-version = "2.0.1"
-description = "Open-source browser-based optical table CAD with exact reflection, M^2 Gaussian ABCD beam propagation, Sellmeier dispersion/B-integral, parity-aware DM wavefront optimization, 2D-FFT focal PSF, Monte Carlo alignment tolerance, raw 16-bit TIFF & annular beam comparison, physics-verified AI Copilot, free stdio MCP server, OptiBench-Gym RLVR benchmark API, and SVG/PNG/DXF/BOM export."
+version = "2.1.0"
+description = "Open-source browser-based optical table CAD with exact reflection, M^2 Gaussian ABCD beam propagation, Sellmeier dispersion/B-integral, 2-mirror kinematic beam-walking & Alignment DOF audit, parity-aware DM wavefront optimization, 2D-FFT focal PSF, Monte Carlo alignment tolerance, raw 16-bit TIFF & annular beam comparison, physics-verified AI Copilot, free stdio MCP server, OptiBench-Gym RLVR benchmark API, and SVG/PNG/DXF/BOM export."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

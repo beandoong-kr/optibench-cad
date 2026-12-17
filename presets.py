@@ -347,6 +347,7 @@ def _preset_oap_ultrafast_beamline() -> Dict[str, Any]:
                 "lidt_j_cm2": 999.0,
                 "params": {
                     "role": "main_focus",
+                    "intentional_focus_target": True,
                     "part_hint": "3-Axis Motorized Focal Target / Knife-Edge Stage",
                 },
             },
@@ -527,33 +528,36 @@ def _preset_mach_zehnder() -> Dict[str, Any]:
 
 def _preset_adaptive_optics_bench() -> Dict[str, Any]:
     """Preset 4: Textbook Near-Normal Closed-Loop Adaptive Optics Focusing Bench (635 nm)."""
-    # Near-normal Z-fold AO layout (DM AOI = 7.47 deg <= 10 deg, 72.8% DM pupil fill, 2:1 4f DM->WFS pupil relay):
-    #   SRC(100,525)->0 -> M1(500,525) -> DM(125,425, AOI=7.47 deg) -> BS(300,425):
-    #     10% R up -> L_wfs1(300,350, f=250, d1=250) -> M2_wfs(300,150) -> L_wfs2(475,150, f=125, sep=375) -> SHWFS(600,150, d2=125)
-    #     90% T right -> L_focus(800,425, f=300) -> CAM_focus(1100,425)
-    ang_m1 = compute_auto_aim_angle(0.0, 500.0, 525.0, 125.0, 425.0)
-    dir_m1_dm = math.degrees(math.atan2(425.0 - 525.0, 125.0 - 500.0))
-    ang_dm = compute_auto_aim_angle(dir_m1_dm, 125.0, 425.0, 300.0, 425.0)
-    ang_bs = compute_auto_aim_angle(0.0, 300.0, 425.0, 300.0, 350.0)
-    ang_m2w = compute_auto_aim_angle(-90.0, 300.0, 150.0, 475.0, 150.0)
+    # 2-mirror input steering pair (M1+M2 for independent position & pointing beam walking)
+    # -> near-normal DM (AOI = 7.76 deg <= 10 deg, 72.9% CA fill) -> 10:90 BS:
+    #   Main (90% T): L_focus(800,375, f=300) -> CAM_focus(1100,375)
+    #   WFS (10% R): 2:1 4f pupil relay L_wfs1(300,300, f=250, d1=250) -> M2_wfs(300,100)
+    #                -> L_wfs2(475,100, f=125, sep=375) -> SHWFS(600,100, d2=125, 6.5 mm conj. pupil)
+    ang_m1 = compute_auto_aim_angle(0.0, 575.0, 600.0, 575.0, 500.0)
+    ang_m2 = compute_auto_aim_angle(-90.0, 575.0, 500.0, 125.0, 375.0)
+    dir_m2_dm = math.degrees(math.atan2(375.0 - 500.0, 125.0 - 575.0))
+    ang_dm = compute_auto_aim_angle(dir_m2_dm, 125.0, 375.0, 300.0, 375.0)
+    ang_bs = compute_auto_aim_angle(0.0, 300.0, 375.0, 300.0, 300.0)
+    ang_m2w = compute_auto_aim_angle(-90.0, 300.0, 100.0, 475.0, 100.0)
 
     return {
         "id": "adaptive_optics_focusing_635nm",
         "name": "Adaptive Optics Closed-Loop Focusing Bench (635 nm)",
         "description": (
-            "Textbook near-normal closed-loop adaptive optics bench: a 13-mm collimated 635-nm "
-            "diode beam illuminates a deformable mirror at 7.5-deg incidence (73% clear-aperture "
-            "fill), splits 10% through a 2:1 4f pupil relay (f=250/125 mm) to a conjugate "
-            "Shack-Hartmann WFS, and focuses 90% (f=300 mm) onto a far-field Strehl camera."
+            "Textbook closed-loop adaptive optics bench: a 13-mm collimated 635-nm diode beam "
+            "enters via a 2-mirror steering pair (M1+M2 for independent position/angle beam "
+            "walking) onto a near-normal deformable mirror (7.8-deg AOI, 73% CA fill), splits "
+            "10% through a 2:1 4f pupil relay (f=250/125 mm) to a DM-conjugate Shack-Hartmann "
+            "WFS, and focuses 90% (f=300 mm) onto a far-field Strehl camera."
         ),
-        "table": {"width_mm": 1250.0, "height_mm": 600.0, "grid_mm": 25.0},
+        "table": {"width_mm": 1250.0, "height_mm": 675.0, "grid_mm": 25.0},
         "elements": [
             {
                 "id": "src_diode",
                 "type": "laser_source",
                 "label": "635-nm Collimated Diode",
                 "x": 100.0,
-                "y": 525.0,
+                "y": 600.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 38.0,
                 "clear_aperture_mm": 22.0,
@@ -577,25 +581,42 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "id": "m1_ao",
                 "type": "flat_mirror",
                 "label": "M1 Input Steering Mirror",
-                "x": 500.0,
-                "y": 525.0,
+                "x": 575.0,
+                "y": 600.0,
                 "angle_deg": round(ang_m1, 3),
-                "diameter_mm": 38.1,
-                "clear_aperture_mm": 34.0,
+                "diameter_mm": 50.8,
+                "clear_aperture_mm": 45.0,
                 "thickness_mm": 9.5,
                 "focal_length_mm": None,
                 "lidt_j_cm2": 1.0,
                 "params": {
                     "reflectivity_pct": 99.5,
-                    "part_hint": "38.1-mm Protected-Silver Near-Normal Steering Mirror",
+                    "part_hint": "50.8-mm Protected-Silver Kinematic Steering Mirror 1 (Near-Field)",
+                },
+            },
+            {
+                "id": "m2_ao",
+                "type": "flat_mirror",
+                "label": "M2 Input Steering Mirror",
+                "x": 575.0,
+                "y": 500.0,
+                "angle_deg": round(ang_m2, 3),
+                "diameter_mm": 50.8,
+                "clear_aperture_mm": 45.0,
+                "thickness_mm": 9.5,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "reflectivity_pct": 99.5,
+                    "part_hint": "50.8-mm Protected-Silver Kinematic Steering Mirror 2 (Far-Field)",
                 },
             },
             {
                 "id": "dm_main",
                 "type": "deformable_mirror",
-                "label": "Deformable Mirror (DM, 7.5°)",
+                "label": "Deformable Mirror (DM, 7.8°)",
                 "x": 125.0,
-                "y": 425.0,
+                "y": 375.0,
                 "angle_deg": round(ang_dm, 3),
                 "diameter_mm": 25.4,
                 "clear_aperture_mm": 18.0,
@@ -617,7 +638,7 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "type": "beamsplitter",
                 "label": "10:90 WFS Sampler",
                 "x": 300.0,
-                "y": 425.0,
+                "y": 375.0,
                 "angle_deg": round(ang_bs, 3),
                 "diameter_mm": 38.1,
                 "clear_aperture_mm": 34.0,
@@ -635,7 +656,7 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "type": "lens",
                 "label": "Focusing Lens (f=300 mm)",
                 "x": 800.0,
-                "y": 425.0,
+                "y": 375.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 50.8,
                 "clear_aperture_mm": 45.0,
@@ -656,7 +677,7 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "type": "camera",
                 "label": "Far-Field Focus CMOS",
                 "x": 1100.0,
-                "y": 425.0,
+                "y": 375.0,
                 "angle_deg": 180.0,
                 "diameter_mm": 36.0,
                 "clear_aperture_mm": 24.0,
@@ -673,7 +694,7 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "type": "lens",
                 "label": "WFS Relay L1 (f=250 mm)",
                 "x": 300.0,
-                "y": 350.0,
+                "y": 300.0,
                 "angle_deg": -90.0,
                 "diameter_mm": 38.1,
                 "clear_aperture_mm": 34.0,
@@ -690,7 +711,7 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "type": "flat_mirror",
                 "label": "M2 WFS Relay Fold",
                 "x": 300.0,
-                "y": 150.0,
+                "y": 100.0,
                 "angle_deg": round(ang_m2w, 3),
                 "diameter_mm": 38.1,
                 "clear_aperture_mm": 34.0,
@@ -707,7 +728,7 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "type": "lens",
                 "label": "WFS Relay L2 (f=125 mm)",
                 "x": 475.0,
-                "y": 150.0,
+                "y": 100.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 38.1,
                 "clear_aperture_mm": 34.0,
@@ -724,7 +745,7 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "type": "camera",
                 "label": "Shack-Hartmann WFS (Conj.)",
                 "x": 600.0,
-                "y": 150.0,
+                "y": 100.0,
                 "angle_deg": 180.0,
                 "diameter_mm": 36.0,
                 "clear_aperture_mm": 24.0,
@@ -742,21 +763,26 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
 
 def _preset_grating_compressor() -> Dict[str, Any]:
     """Preset 5: Treacy Grating-Pair Ultrafast Compressor & Dispersion Audit Bench (800 nm)."""
-    # G1 at (600, 150), angle_deg=135, 1200 l/mm, m=+1 -> diffracts at 149.649 deg
-    # G2 at slant L=260 mm along 149.649 deg -> (375.6, 281.4), angle_deg=-45, m=+1 -> exits at 0.000 deg!
-    dir_12_rad = math.radians(149.649)
+    # 2-mirror input steering pair: SRC(75,425)->0 -> M1(175,425)->-90 -> M2(175,150)->0
+    # -> Win_FS(325,150) -> G1(600,150, angle=135, 1200 l/mm, m=+1 -> 149.649 deg)
+    # -> G2 at slant L=260 mm along 149.649 deg -> (375.6, 281.4), angle=-45, m=+1 -> exits at 0.000 deg!
+    ang_m1c = compute_auto_aim_angle(0.0, 175.0, 425.0, 175.0, 150.0)
+    ang_m2c = compute_auto_aim_angle(-90.0, 175.0, 150.0, 325.0, 150.0)
+    # Exact grating equation at G1 (1200 l/mm, 800 nm, m=+1, angle=135 deg -> alpha=45 deg)
+    sin_b_exact = (800.0 / (1.0e6 / 1200.0)) - math.sin(math.radians(45.0))
+    dir_12_rad = math.radians(135.0) + math.asin(sin_b_exact)
     l_slant = 260.0
-    g2_x = round(600.0 + l_slant * math.cos(dir_12_rad), 2)
-    g2_y = round(150.0 + l_slant * math.sin(dir_12_rad), 2)
+    g2_x = round(600.0 + l_slant * math.cos(dir_12_rad), 4)
+    g2_y = round(150.0 + l_slant * math.sin(dir_12_rad), 4)
 
     return {
         "id": "grating_compressor_dispersion_800nm",
         "name": "Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs)",
         "description": (
             "Ultrafast chirped-pulse compression bench in vacuum: positively chirped 800-nm pulse "
-            "(+362,000 fs^2, 33.5 ps) passes safely through a 15-mm Fused Silica dispersion window, "
-            "then enters a parallel 1200 l/mm Treacy diffraction-grating pair delivering negative GDD "
-            "(-362,647 fs^2) to recompress near 30 fs before focusing onto a diagnostic target."
+            "(+362,000 fs^2, 33.5 ps) is aligned via a 2-mirror steering pair (M1+M2) through a "
+            "15-mm Fused Silica dispersion window into a parallel 1200 l/mm Treacy grating pair "
+            "delivering negative GDD (-362,650 fs^2) to recompress near 30 fs before focusing."
         ),
         "table": {"width_mm": 1250.0, "height_mm": 500.0, "grid_mm": 25.0, "ambient": "vacuum"},
         "elements": [
@@ -764,8 +790,8 @@ def _preset_grating_compressor() -> Dict[str, Any]:
                 "id": "src_cpa",
                 "type": "laser_source",
                 "label": "Chirped 800-nm Ultrafast Source",
-                "x": 100.0,
-                "y": 150.0,
+                "x": 75.0,
+                "y": 425.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 40.0,
                 "clear_aperture_mm": 25.0,
@@ -785,10 +811,44 @@ def _preset_grating_compressor() -> Dict[str, Any]:
                 },
             },
             {
+                "id": "m1_comp",
+                "type": "flat_mirror",
+                "label": "M1 Input Steering Mirror",
+                "x": 175.0,
+                "y": 425.0,
+                "angle_deg": round(ang_m1c, 3),
+                "diameter_mm": 38.1,
+                "clear_aperture_mm": 34.0,
+                "thickness_mm": 9.5,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "reflectivity_pct": 99.8,
+                    "part_hint": "38.1-mm Low-GDD Broadband HR Steering Mirror 1 (Near-Field)",
+                },
+            },
+            {
+                "id": "m2_comp",
+                "type": "flat_mirror",
+                "label": "M2 Input Steering Mirror",
+                "x": 175.0,
+                "y": 150.0,
+                "angle_deg": round(ang_m2c, 3),
+                "diameter_mm": 38.1,
+                "clear_aperture_mm": 34.0,
+                "thickness_mm": 9.5,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "reflectivity_pct": 99.8,
+                    "part_hint": "38.1-mm Low-GDD Broadband HR Steering Mirror 2 (Far-Field)",
+                },
+            },
+            {
                 "id": "win_fs",
                 "type": "filter",
                 "label": "Fused Silica Window (15 mm)",
-                "x": 275.0,
+                "x": 325.0,
                 "y": 150.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 50.8,
@@ -876,6 +936,7 @@ def _preset_grating_compressor() -> Dict[str, Any]:
                 "lidt_j_cm2": 5.0,
                 "params": {
                     "role": "main_focus",
+                    "intentional_focus_target": True,
                     "part_hint": "Compressed Ultrafast Interaction Focus / Autocorrelator Target",
                 },
             },
@@ -1044,20 +1105,24 @@ def _preset_hole_mirror_etalon_prism() -> Dict[str, Any]:
 
 def _preset_pbs_qwp_isolator_dcut_bench() -> Dict[str, Any]:
     """Preset 7: Polarization Isolator (PBS + QWP) & D-Cut Pickoff Diagnostic Bench (800 nm)."""
-    # P-pol source -> PBS(300,175) transmits P -> QWP@45(475,175) -> Retro Mirror(725,175)
-    # -> returns through QWP@45 as pure S -> PBS reflects S down to D-Mirror(300,350)
-    # -> Lens(550,350, f=200) -> Camera(750,350, 5.5 um pixel Nyquist check)
-    ang_dmir = compute_auto_aim_angle(90.0, 300.0, 350.0, 550.0, 350.0)
+    # 2-mirror input steering pair: SRC(75,400)->0 -> M1(175,400)->-90 -> M2(175,175)->0
+    # -> PBS(350,175) transmits P -> QWP@45(525,175) -> Retro Mirror(775,175)
+    # -> returns through QWP@45 as pure S -> PBS reflects S down to D-Mirror(350,350)
+    # -> Lens(600,350, f=200) -> Camera(800,350, 5.5 um pixel Nyquist check)
+    ang_m1i = compute_auto_aim_angle(0.0, 175.0, 400.0, 175.0, 175.0)
+    ang_m2i = compute_auto_aim_angle(-90.0, 175.0, 175.0, 350.0, 175.0)
+    ang_dmir = compute_auto_aim_angle(90.0, 350.0, 350.0, 600.0, 350.0)
     return {
         "id": "pbs_qwp_isolator_dcut_800nm",
         "name": "Polarization Isolator (PBS + QWP) & D-Cut Pickoff (800 nm)",
         "description": (
-            "Double-pass polarization optical isolator (P-pol -> PBS -> QWP at 45 deg -> normal "
-            "retro-mirror -> QWP -> S-pol reflected 99.5% into diagnostic port), followed by a "
-            "sharp-edge D-cut pickoff mirror, f=200 mm lens, and Nyquist-audited CMOS camera."
+            "Double-pass polarization optical isolator aligned via a 2-mirror input steering pair "
+            "(P-pol -> M1/M2 -> PBS -> QWP at 45 deg -> normal retro-mirror -> QWP -> S-pol "
+            "reflected 99.5% into diagnostic port), followed by a sharp-edge D-cut pickoff mirror, "
+            "f=200 mm lens, and Nyquist-audited CMOS camera."
         ),
         "table": {
-            "width_mm": 1000.0,
+            "width_mm": 1050.0,
             "height_mm": 500.0,
             "grid_mm": 25.0,
             "hotspot_factor": 1.0,
@@ -1068,8 +1133,8 @@ def _preset_pbs_qwp_isolator_dcut_bench() -> Dict[str, Any]:
                 "id": "src_pol",
                 "type": "laser_source",
                 "label": "P-Polarized 800-nm Source",
-                "x": 100.0,
-                "y": 175.0,
+                "x": 75.0,
+                "y": 400.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 40.0,
                 "clear_aperture_mm": 25.0,
@@ -1089,10 +1154,44 @@ def _preset_pbs_qwp_isolator_dcut_bench() -> Dict[str, Any]:
                 },
             },
             {
+                "id": "m1_iso",
+                "type": "flat_mirror",
+                "label": "M1 Input Steering Mirror",
+                "x": 175.0,
+                "y": 400.0,
+                "angle_deg": round(ang_m1i, 3),
+                "diameter_mm": 25.4,
+                "clear_aperture_mm": 22.0,
+                "thickness_mm": 6.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "reflectivity_pct": 99.8,
+                    "part_hint": "25.4-mm Broadband HR Kinematic Steering Mirror 1 (Near-Field)",
+                },
+            },
+            {
+                "id": "m2_iso",
+                "type": "flat_mirror",
+                "label": "M2 Input Steering Mirror",
+                "x": 175.0,
+                "y": 175.0,
+                "angle_deg": round(ang_m2i, 3),
+                "diameter_mm": 25.4,
+                "clear_aperture_mm": 22.0,
+                "thickness_mm": 6.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "reflectivity_pct": 99.8,
+                    "part_hint": "25.4-mm Broadband HR Kinematic Steering Mirror 2 (Far-Field)",
+                },
+            },
+            {
                 "id": "pbs_iso",
                 "type": "pbs",
                 "label": "PBS Cube (1000:1)",
-                "x": 300.0,
+                "x": 350.0,
                 "y": 175.0,
                 "angle_deg": -135.0,
                 "diameter_mm": 25.4,
@@ -1112,7 +1211,7 @@ def _preset_pbs_qwp_isolator_dcut_bench() -> Dict[str, Any]:
                 "id": "qwp_45",
                 "type": "waveplate",
                 "label": "Zero-Order QWP (45 deg)",
-                "x": 475.0,
+                "x": 525.0,
                 "y": 175.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 25.4,
@@ -1132,7 +1231,7 @@ def _preset_pbs_qwp_isolator_dcut_bench() -> Dict[str, Any]:
                 "id": "m_retro",
                 "type": "flat_mirror",
                 "label": "Retro-Reflection Mirror",
-                "x": 725.0,
+                "x": 775.0,
                 "y": 175.0,
                 "angle_deg": 180.0,
                 "diameter_mm": 50.8,
@@ -1149,7 +1248,7 @@ def _preset_pbs_qwp_isolator_dcut_bench() -> Dict[str, Any]:
                 "id": "dmir_pick",
                 "type": "d_mirror",
                 "label": "D-Cut Pickoff Mirror",
-                "x": 300.0,
+                "x": 350.0,
                 "y": 350.0,
                 "angle_deg": round(ang_dmir, 3),
                 "diameter_mm": 50.8,
@@ -1168,7 +1267,7 @@ def _preset_pbs_qwp_isolator_dcut_bench() -> Dict[str, Any]:
                 "id": "l_diag",
                 "type": "lens",
                 "label": "Diagnostic Lens (f=200 mm)",
-                "x": 550.0,
+                "x": 600.0,
                 "y": 350.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 50.8,
@@ -1191,7 +1290,7 @@ def _preset_pbs_qwp_isolator_dcut_bench() -> Dict[str, Any]:
                 "id": "cam_iso",
                 "type": "camera",
                 "label": "Isolated Port CMOS (5.5 um)",
-                "x": 750.0,
+                "x": 800.0,
                 "y": 350.0,
                 "angle_deg": 180.0,
                 "diameter_mm": 36.0,

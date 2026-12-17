@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench-Gym v2.0 — Verifiable Optical Design RLVR / Agent Benchmark API
+OptiBench-Gym v2.1 — Verifiable Optical Design RLVR / Agent Benchmark API
 =========================================================================
 Zero-dependency, Gymnasium-style reinforcement learning and AI-agent
 benchmark environment built directly on top of OptiBench CAD's deterministic
@@ -99,6 +99,18 @@ TASK_CATALOG: Dict[str, Dict[str, Any]] = {
         ),
         "required_ids": ("src_diode", "dm_main", "lens_focus", "cam_focal"),
     },
+    "beam_walk_alignment": {
+        "id": "beam_walk_alignment",
+        "title": "2-Mirror Kinematic Beam Walking (Position + Pointing Alignment)",
+        "preset_id": "relay_4f_spatial_filter_800nm",
+        "goal_description": (
+            "Walk the perturbed laser beam using ONLY the two upstream steering mirrors "
+            "('m1_fold.angle_deg' and 'm2_fold.angle_deg') so the main beam passes dead-center "
+            "through both 'l1_input' (<= 0.25 mm) and the 150-um 'pinhole_sf' (<= 0.05 mm, "
+            "<= 0.10 deg pointing error) and reaches 'cam_exit' with zero clipping violations."
+        ),
+        "required_ids": ("src_ti_saph", "m1_fold", "m2_fold", "l1_input", "pinhole_sf", "l2_collim", "cam_exit"),
+    },
 }
 
 # Strict per-task mutable degrees-of-freedom allowlist:
@@ -124,6 +136,10 @@ _TASK_MUTABLE_ALLOWLIST: Dict[str, Dict[str, Tuple[Tuple[str, ...], Tuple[str, .
     "dm_strehl_recovery": {
         "dm_main": ((), ("defocus_rad", "astig_rad", "astig45_rad", "coma_rad", "spherical_rad")),
     },
+    "beam_walk_alignment": {
+        "m1_fold": (("angle_deg",), ()),
+        "m2_fold": (("angle_deg",), ()),
+    },
 }
 
 _ALLOWED_GYM_OPS = frozenset({
@@ -141,6 +157,8 @@ _STRING_ACTION_KEYS = frozenset({
     "label", "part_hint", "material", "polarization", "retarder", "type",
 })
 
+_STRING_PAIR_ACTION_KEYS = frozenset({"mirror_ids", "target_ids"})
+
 _NP_INT_TYPES = (
     np.int8, np.int16, np.int32, np.int64,
     np.uint8, np.uint16, np.uint32, np.uint64,
@@ -149,7 +167,7 @@ _NP_FLOAT_TYPES = (np.float16, np.float32, np.float64)
 
 
 def list_tasks() -> List[Dict[str, Any]]:
-    """Return metadata for all 5 verifiable optical design benchmark tasks."""
+    """Return metadata for all 6 verifiable optical design benchmark tasks."""
     return [
         {
             "id": t["id"],
@@ -288,6 +306,15 @@ def _validate_actions_strict(actions: List[Dict[str, Any]]) -> List[str]:
         # Validate top-level action fields
         for k, v in act.items():
             if k == "params" or k in _STRING_ACTION_KEYS:
+                continue
+            if k in _STRING_PAIR_ACTION_KEYS:
+                if (
+                    not isinstance(v, (list, tuple))
+                    or len(v) != 2
+                    or not all(isinstance(x, str) and x.strip() for x in v)
+                    or v[0].strip() == v[1].strip()
+                ):
+                    errs.append(f"Anti-cheat: action[{idx}].{k} must be a 2-element list of distinct non-empty strings.")
                 continue
             if k in _EXPLICIT_BOOL_KEYS:
                 if not isinstance(v, (bool, np.bool_)):
@@ -566,6 +593,19 @@ class OptiBenchEnv:
                         break
                 else:
                     lp["defocus_rad"] = 0.85
+        elif self.task == "beam_walk_alignment":
+            src = _find_el(sc, "src_ti_saph")
+            assert src is not None
+            if self.randomize:
+                sgn_y = float(rng.choice([-1.0, 1.0]))
+                sgn_a = float(rng.choice([-1.0, 1.0]))
+                dy_mm = sgn_y * round(float(rng.uniform(1.8, 2.8)), 3)
+                da_deg = sgn_a * round(float(rng.uniform(0.55, 1.15)), 3)
+            else:
+                dy_mm = 2.5
+                da_deg = 1.1
+            src["y"] = round(pe._f(src.get("y"), 150.0) + dy_mm, 3)
+            src["angle_deg"] = round(pe.normalize_angle_deg(pe._f(src.get("angle_deg"), 0.0) + da_deg), 3)
 
         self._init_scene = copy.deepcopy(sc)
         self._init_ver = ce.verify_scene_physics(self._init_scene)
@@ -666,7 +706,7 @@ class OptiBenchEnv:
             sep_l1_l2 = math.hypot(pe._f(l2_el.get("x"), 0.0) - pe._f(l1_el.get("x"), 0.0), pe._f(l2_el.get("y"), 0.0) - pe._f(l1_el.get("y"), 0.0))
             confocal = (10.0 <= f1 <= 2000.0) and (10.0 <= f2 <= 2000.0) and (abs(sep_l1_l2 - (f1 + f2)) <= max(5.0, 0.03 * (f1 + f2)))
             collimated = (div_mrad <= 1.0) and (rel_w_change <= 0.015)
-            no_clip = all(float(hits[i].get("ca_fill_pct", 0.0)) <= 95.0 for i in valid_chain)
+            no_clip = all(float(hits[i].get("ca_fill_pct_raw", hits[i].get("ca_fill_pct", 0.0))) <= 95.0 for i in valid_chain)
             err = abs(dia - self._target_dia_mm)
             score = max(0.0, 1.0 - err / max(self._target_dia_mm, 1.0)) * (1.0 if (collimated and confocal) else 0.4)
             solved = phys_ok and confocal and collimated and no_clip and (dia > 0.0) and (err <= 0.25)
@@ -706,7 +746,7 @@ class OptiBenchEnv:
             oaa_err = abs(2.0 * float(hits[oap_hi].get("inc_angle_deg", 0.0)) - 90.0) if oap_hi is not None else 90.0
             in_seg = next((s for s in segs if s.get("to_hit_idx") == valid_hi), None) if valid_hi is not None else None
             deliv_pct = 100.0 * (float(in_seg.get("energy_mj", 0.0)) / e0) if in_seg is not None else 0.0
-            tgt_fill = float(hits[valid_hi].get("ca_fill_pct", 999.0)) if valid_hi is not None else 999.0
+            tgt_fill = float(hits[valid_hi].get("ca_fill_pct_raw", hits[valid_hi].get("ca_fill_pct", 999.0))) if valid_hi is not None else 999.0
             tgt_off = math.hypot(float(hits[valid_hi]["x"]) - pe._f(tgt_el.get("x"), 0.0), float(hits[valid_hi]["y"]) - pe._f(tgt_el.get("y"), 0.0)) if valid_hi is not None else 999.0
             min_w = float(summary.get("min_waist_um", 9999.0))
             score = (0.45 if hit_tgt else 0.0) + 0.35 * max(0.0, 1.0 - oaa_err / 15.0) + 0.20 * min(1.0, deliv_pct / 90.0)
@@ -745,11 +785,11 @@ class OptiBenchEnv:
                 return False, 0.0, {"gdd_fs2": None, "output_pulse_fs": None, "lineage_valid": False, "physics_passed": phys_ok}, ver
             gdd = float(in_seg.get("gdd_fs2", hits[valid_hi].get("gdd_fs2", 0.0)))
             tau = float(in_seg.get("pulse_fs", hits[valid_hi].get("pulse_fs", 9999.0)))
-            cam_fill = float(hits[valid_hi].get("ca_fill_pct", 999.0))
+            cam_fill = float(hits[valid_hi].get("ca_fill_pct_raw", hits[valid_hi].get("ca_fill_pct", 999.0)))
             cam_off = math.hypot(float(hits[valid_hi]["x"]) - pe._f(cam_el.get("x"), 0.0), float(hits[valid_hi]["y"]) - pe._f(cam_el.get("y"), 0.0))
             stage_dist = math.hypot(pe._f(cam_el.get("x"), 0.0) - pe._f(lf_el.get("x"), 0.0), pe._f(cam_el.get("y"), 0.0) - pe._f(lf_el.get("y"), 0.0))
             f_focus = pe._f(lf_el.get("focal_length_mm"), 300.0)
-            geom_ok = (cam_fill <= 95.0) and (cam_off <= 2.0) and (abs(stage_dist - f_focus) <= 15.0) and all(float(hits[i].get("ca_fill_pct", 0.0)) <= 95.0 for i in valid_chain_t)
+            geom_ok = (cam_fill <= 95.0) and (cam_off <= 2.0) and (abs(stage_dist - f_focus) <= 15.0) and all(float(hits[i].get("ca_fill_pct_raw", hits[i].get("ca_fill_pct", 0.0))) <= 95.0 for i in valid_chain_t)
             score = max(0.0, 1.0 - abs(gdd) / 40000.0) * (1.0 if geom_ok else 0.4)
             solved = phys_ok and geom_ok and (abs(gdd) <= 50.0) and (tau <= 31.5)
             metrics = {
@@ -792,6 +832,76 @@ class OptiBenchEnv:
                 "pickoff_throughput_pct": round(pick_pct, 2),
                 "return_isolation_db": round(iso_db, 2),
                 "double_pass_valid": True,
+                "physics_passed": phys_ok,
+            }
+            return solved, float(np.clip(score, 0.0, 1.0)), metrics, ver
+
+        if self.task == "beam_walk_alignment":
+            l1_el = _find_el(scene, "l1_input") or {}
+            ph_el = _find_el(scene, "pinhole_sf") or {}
+            c_l1 = np.array([pe._f(l1_el.get("x"), 0.0), pe._f(l1_el.get("y"), 0.0)], dtype=np.float64)
+            c_ph = np.array([pe._f(ph_el.get("x"), 0.0), pe._f(ph_el.get("y"), 0.0)], dtype=np.float64)
+            v_tgt = c_ph - c_l1
+            u_tgt = v_tgt / max(float(np.linalg.norm(v_tgt)), 1e-9)
+
+            l1_hi = None
+            for i, h in enumerate(hits):
+                if str(h.get("element_id") or "") == "l1_input" and h.get("branch") == "main" and h.get("status") != "BLOCKED":
+                    _, anc_ids, anc_ok = _hit_ancestry_chain(tr, i)
+                    if anc_ok and _contains_ordered_subseq(anc_ids, ("src_ti_saph", "m1_fold", "m2_fold", "l1_input")):
+                        l1_hi = i
+                        break
+
+            ph_hi = None
+            for i, h in enumerate(hits):
+                if str(h.get("element_id") or "") == "pinhole_sf" and h.get("branch") == "main" and h.get("status") != "BLOCKED":
+                    _, anc_ids, anc_ok = _hit_ancestry_chain(tr, i)
+                    if anc_ok and _contains_ordered_subseq(anc_ids, ("src_ti_saph", "m1_fold", "m2_fold", "l1_input", "pinhole_sf")):
+                        ph_hi = i
+                        break
+
+            cam_hi = None
+            valid_chain_bw: List[int] = []
+            for i, h in enumerate(hits):
+                if str(h.get("element_id") or "") == "cam_exit" and h.get("branch") == "main" and h.get("status") != "BLOCKED":
+                    chain_his, anc_ids, anc_ok = _hit_ancestry_chain(tr, i)
+                    if anc_ok and _contains_ordered_subseq(anc_ids, ("src_ti_saph", "m1_fold", "m2_fold", "l1_input", "pinhole_sf", "l2_collim", "cam_exit")):
+                        cam_hi = i
+                        valid_chain_bw = chain_his
+                        break
+
+            near_off = float(math.hypot(float(hits[l1_hi]["x"]) - float(c_l1[0]), float(hits[l1_hi]["y"]) - float(c_l1[1]))) if l1_hi is not None else 999.0
+            far_off = float(math.hypot(float(hits[ph_hi]["x"]) - float(c_ph[0]), float(hits[ph_hi]["y"]) - float(c_ph[1]))) if ph_hi is not None else 999.0
+            in_l1_seg = next((s for s in segs if s.get("to_hit_idx") == l1_hi), None) if l1_hi is not None else None
+            if in_l1_seg is not None:
+                u_in_l1 = pe.deg2vec(float(in_l1_seg["dir_deg"]))
+                pt_err_deg = math.degrees(math.acos(float(np.clip(np.dot(u_in_l1, u_tgt), -1.0, 1.0))))
+            else:
+                pt_err_deg = 90.0
+
+            ph_ca = max(pe._f(ph_el.get("clear_aperture_mm"), 0.15), 0.005)
+            ph_beam_r = 0.5 * float(hits[ph_hi].get("beam_dia_mm", 0.0)) if ph_hi is not None else 999.0
+            ph_fits = (ph_hi is not None) and ((far_off + ph_beam_r) <= 0.5 * ph_ca) and (far_off <= 0.05)
+            no_clip = (cam_hi is not None) and all(float(hits[i].get("ca_fill_pct_raw", hits[i].get("ca_fill_pct", 0.0))) <= 95.0 for i in valid_chain_bw)
+            s_near = max(0.0, 1.0 - near_off / 15.0) if l1_hi is not None else 0.0
+            s_far = max(0.0, 1.0 - far_off / 15.0) if ph_hi is not None else 0.0
+            s_pt = max(0.0, 1.0 - pt_err_deg / 3.0) if in_l1_seg is not None else 0.0
+            s_cam = 1.0 if (no_clip and ph_fits) else 0.0
+            score = 0.30 * s_near + 0.30 * s_far + 0.20 * s_pt + 0.20 * s_cam
+            solved = (
+                phys_ok
+                and (cam_hi is not None)
+                and no_clip
+                and ph_fits
+                and (near_off <= 0.25)
+                and (pt_err_deg <= 0.10)
+            )
+            metrics = {
+                "near_offset_mm": round(near_off, 4) if l1_hi is not None else None,
+                "far_offset_mm": round(far_off, 4) if ph_hi is not None else None,
+                "pointing_err_deg": round(pt_err_deg, 5) if in_l1_seg is not None else None,
+                "lineage_valid": bool(cam_hi is not None),
+                "no_clip": bool(no_clip),
                 "physics_passed": phys_ok,
             }
             return solved, float(np.clip(score, 0.0, 1.0)), metrics, ver
@@ -985,7 +1095,7 @@ class OptiBenchEnv:
 
 
 def oracle_policy(obs: Dict[str, Any], info: Dict[str, Any]) -> Union[str, List[Dict[str, Any]]]:
-    """Deterministic physics-grounded reference policy verifying all 5 benchmark tasks are solvable."""
+    """Deterministic physics-grounded reference policy verifying all 6 benchmark tasks are solvable."""
     task = obs.get("task", "")
     tm = obs.get("task_metrics") or {}
     if task == "beam_expander_12mm":
@@ -999,6 +1109,8 @@ def oracle_policy(obs: Dict[str, Any], info: Dict[str, Any]) -> Union[str, List[
         return [{"op": "update_element", "target": "qwp_45", "params": {"fast_axis_deg": 45.0}}]
     if task == "dm_strehl_recovery":
         return [{"op": "optimize_layout", "goal": "dm_strehl"}]
+    if task == "beam_walk_alignment":
+        return [{"op": "optimize_layout", "goal": "beam_walk"}]
     return []
 
 
