@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.0 — Standard Optical Bench Presets (presets.py)
+OptiBench CAD v1.5 — Standard Optical Bench Presets (presets.py)
 
-Four universal, textbook optical-table layouts designed for laser optics,
-ultrafast photonics, interferometry, and adaptive optics:
+Six universal, textbook optical-table layouts designed for laser optics,
+ultrafast photonics, interferometry, adaptive optics, pulse compression, and
+narrowband spectroscopy:
   1. 4f Spatial Filter & 2x Relay Telescope (800 nm)
-  2. 90-deg OAP Ultrafast Focusing Beamline (800 nm, 100 mJ, 30 fs)
-  3. Mach-Zehnder Interferometer (632.8 nm He-Ne)
-  4. Adaptive Optics Closed-Loop Focusing Bench (635 nm)
+  2. 90-deg OAP Ultrafast Focusing Beamline (800 nm, 100 mJ, 30 fs, vacuum)
+  3. Mach-Zehnder Interferometer (632.8 nm CW He-Ne)
+  4. Adaptive Optics Closed-Loop Focusing Bench (635 nm CW)
+  5. Treacy Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs)
+  6. Annular Hole-Mirror, Prism & Etalon Diagnostic Bench (800 nm)
 
 All mirror normals are derived analytically via `compute_auto_aim_angle` so
 every optical axis intersects downstream apertures cleanly with zero back-side
@@ -121,17 +124,17 @@ def _preset_4f_spatial_filter() -> Dict[str, Any]:
             {
                 "id": "pinhole_sf",
                 "type": "aperture",
-                "label": "Spatial Filter Pinhole",
+                "label": "Spatial Filter Pinhole (150 um)",
                 "x": 675.0,
                 "y": 400.0,
                 "angle_deg": 0.0,
                 "diameter_mm": 30.0,
-                "clear_aperture_mm": 2.0,
+                "clear_aperture_mm": 0.15,
                 "thickness_mm": 3.0,
                 "focal_length_mm": None,
                 "lidt_j_cm2": 10.0,
                 "params": {
-                    "part_hint": "Precision Pinhole / Fourier-Plane Spatial Filter",
+                    "part_hint": "150-um Precision Pinhole / Fourier-Plane Spatial Filter",
                 },
             },
             {
@@ -189,11 +192,11 @@ def _preset_oap_ultrafast_beamline() -> Dict[str, Any]:
         "id": "oap_ultrafast_focusing_800nm",
         "name": "90-deg OAP Ultrafast Focusing Beamline (800 nm, 100 mJ, 30 fs)",
         "description": (
-            "High-peak-power ultrafast beamline (800 nm, 100 mJ, 30 fs, 2w = 24 mm) "
-            "with a 2% diagnostic leak sampler and a 90-deg off-axis parabolic mirror "
-            "(f = 250 mm) inside a vacuum target chamber, auditing mirror fluence and peak intensity."
+            "High-peak-power vacuum ultrafast beamline (800 nm, 100 mJ, 30 fs, 2w = 20 mm) "
+            "with a 50-um pellicle 2% diagnostic leak sampler and a 90-deg off-axis parabolic "
+            "mirror (f = 250 mm) inside a vacuum target chamber, auditing fluence, B-integral, and peak intensity."
         ),
-        "table": {"width_mm": 1350.0, "height_mm": 650.0, "grid_mm": 25.0},
+        "table": {"width_mm": 1350.0, "height_mm": 650.0, "grid_mm": 25.0, "ambient": "vacuum"},
         "elements": [
             {
                 "id": "src_ultrafast",
@@ -255,19 +258,20 @@ def _preset_oap_ultrafast_beamline() -> Dict[str, Any]:
             {
                 "id": "bs_sampler",
                 "type": "beamsplitter",
-                "label": "2% Diagnostic Sampler",
+                "label": "2% Pellicle Sampler (50 um)",
                 "x": 600.0,
                 "y": 450.0,
                 "angle_deg": round(ang_bs, 3),
                 "diameter_mm": 76.2,
                 "clear_aperture_mm": 68.0,
-                "thickness_mm": 6.0,
+                "thickness_mm": 0.05,
                 "focal_length_mm": None,
                 "lidt_j_cm2": 0.6,
                 "params": {
                     "R_pct": 2.0,
                     "T_pct": 98.0,
-                    "part_hint": "Wedged Fused-Silica Beam Sampler (2% R / 98% T)",
+                    "material": "fused_silica",
+                    "part_hint": "50-um Ultrathin Fused-Silica Pellicle Sampler (2% R / 98% T, Low B-Integral)",
                 },
             },
             {
@@ -383,13 +387,15 @@ def _preset_mach_zehnder() -> Dict[str, Any]:
                 "lidt_j_cm2": 99.0,
                 "params": {
                     "wavelength_nm": 632.8,
-                    "energy_mj": 0.01,
+                    "cw": True,
+                    "power_mw": 5.0,
+                    "energy_mj": 0.0,
                     "pulse_fs": 1.0e9,
                     "w0_mm": 2.5,
                     "z0_mm": 0.0,
                     "m2": 1.05,
-                    "rep_hz": 1000.0,
-                    "part_hint": "Stabilized 632.8-nm CW He-Ne Laser (5 mm beam)",
+                    "rep_hz": 0.0,
+                    "part_hint": "Stabilized 632.8-nm CW He-Ne Laser (5 mW, 5 mm beam)",
                 },
             },
             {
@@ -551,13 +557,15 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
                 "lidt_j_cm2": 99.0,
                 "params": {
                     "wavelength_nm": 635.0,
-                    "energy_mj": 1.0e-5,
+                    "cw": True,
+                    "power_mw": 1.2,
+                    "energy_mj": 0.0,
                     "pulse_fs": 1.0e9,
                     "w0_mm": 5.0,
                     "z0_mm": 0.0,
                     "m2": 1.05,
-                    "rep_hz": 1000.0,
-                    "part_hint": "635-nm Fiber-Collimated Diode Laser (2w = 10 mm)",
+                    "rep_hz": 0.0,
+                    "part_hint": "635-nm Fiber-Collimated CW Diode Laser (1.2 mW, 2w = 10 mm)",
                 },
             },
             {
@@ -684,11 +692,12 @@ def _preset_grating_compressor() -> Dict[str, Any]:
         "id": "grating_compressor_dispersion_800nm",
         "name": "Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs)",
         "description": (
-            "Ultrafast chirped-pulse compression bench: positively chirped 800-nm pulse passes "
-            "through a 15-mm Fused Silica dispersion window, then enters a parallel 1200 l/mm "
-            "Treacy diffraction-grating pair delivering negative GDD before focusing onto a diagnostic target."
+            "Ultrafast chirped-pulse compression bench in vacuum: positively chirped 800-nm pulse "
+            "(+362,000 fs^2, 33.5 ps) passes safely through a 15-mm Fused Silica dispersion window, "
+            "then enters a parallel 1200 l/mm Treacy diffraction-grating pair delivering negative GDD "
+            "(-362,647 fs^2) to recompress near 30 fs before focusing onto a diagnostic target."
         ),
-        "table": {"width_mm": 1250.0, "height_mm": 500.0, "grid_mm": 25.0},
+        "table": {"width_mm": 1250.0, "height_mm": 500.0, "grid_mm": 25.0, "ambient": "vacuum"},
         "elements": [
             {
                 "id": "src_cpa",
@@ -710,8 +719,8 @@ def _preset_grating_compressor() -> Dict[str, Any]:
                     "z0_mm": 0.0,
                     "m2": 1.05,
                     "rep_hz": 1000.0,
-                    "initial_gdd_fs2": 678000.0,
-                    "part_hint": "Positively Chirped 800-nm CPA Output (30 fs TL, +678,000 fs^2)",
+                    "initial_gdd_fs2": 362000.0,
+                    "part_hint": "Positively Chirped 800-nm CPA Output (30 fs TL, +362,000 fs^2)",
                 },
             },
             {

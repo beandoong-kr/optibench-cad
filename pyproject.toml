@@ -1,19 +1,18 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "optibench-cad"
-version = "1.4.0"
-description = "Open-source browser-based optical table CAD with exact reflection, M^2 Gaussian ABCD beam propagation, 2D-FFT focal PSF analysis, physics-verified AI Copilot, free stdio MCP server, and SVG/PNG/DXF/BOM export."
+version = "1.5.0"
+description = "Open-source browser-based optical table CAD with exact reflection, M^2 Gaussian ABCD beam propagation, Sellmeier dispersion/B-integral, 2D-FFT focal PSF analysis, physics-verified AI Copilot, free stdio MCP server, and SVG/PNG/DXF/BOM export."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.10"
 keywords = ["optics", "laser", "cad", "gaussian-beam", "ray-tracing", "psf", "dxf", "photonics", "mcp"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Topic :: Scientific/Engineering :: Physics",
 ]
@@ -33,3 +32,10 @@ optibench-mcp = "mcp_server:main"
 
 [tool.setuptools]
 py-modules = ["physics_engine", "presets", "exporters", "copilot_engine", "mcp_server", "server"]
+packages = ["optibench_cad_static"]
+
+[tool.setuptools.package-dir]
+optibench_cad_static = "static"
+
+[tool.setuptools.package-data]
+optibench_cad_static = ["*.html", "*.js", "*.css"]

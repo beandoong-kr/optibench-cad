@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-OptiBench CAD v1.0 — Publication SVG/PNG, AutoCAD DXF & BOM CSV Exporters
+OptiBench CAD v1.5 — Publication SVG/PNG, AutoCAD DXF & BOM CSV Exporters
 =========================================================================
 Consumes Scene JSON and `physics_engine.trace_scene(scene)` Trace Result JSON
 to produce four publication- and engineering-ready deliverables:
@@ -1535,7 +1535,7 @@ def export_dxf(scene: Dict[str, Any], trace: Dict[str, Any]) -> str:
     ]
 
     dxf: List[str] = [
-        _dxf_pair(999, "OptiBench CAD v1.0 Engineering Layout (Units: mm, Y_cad = H - y_table)"),
+        _dxf_pair(999, "OptiBench CAD v1.5 Engineering Layout (Units: mm, Y_cad = H - y_table)"),
         _dxf_pair(0, "SECTION"),
         _dxf_pair(2, "HEADER"),
         _dxf_pair(9, "$ACADVER"),
@@ -1696,18 +1696,32 @@ _DEFAULT_PART_HINTS: Dict[str, str] = {
     "focusing_mirror": "Concave Spherical High-R Mirror",
     "oap": "Off-Axis Parabolic Mirror (High-LIDT Coating)",
     "deformable_mirror": "40+ Actuator Reflective Deformable Mirror",
+    "grating": "Reflective Diffraction Grating",
+    "hole_mirror": "Annular HR Mirror with Central Through-Hole",
+    "prism": "Dispersing Optical Prism",
     "beamsplitter": "AR-Coated Optical Plate Beamsplitter",
-    "lens": "Achromatic Doublet / NIR Objective Lens",
+    "lens": "Achromatic Doublet / Focusing Lens",
     "camera": "12/16-bit Scientific CMOS Wavefront/Focal Sensor",
     "target": "Interaction Target / Precision Workpiece Stage",
     "aperture": "Precision Iris / Hard-Edge Aperture",
     "filter": "Optical Bandpass Filter / Spectral Window",
+    "etalon": "Solid Fabry-Perot Etalon",
     "chamber": "Aluminum Vacuum Chamber Enclosure",
 }
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe_cell(val: Any) -> str:
+    """Neutralize spreadsheet formula injection on string CSV fields."""
+    txt = _clean_text(val)
+    if txt and (txt[0] in _CSV_FORMULA_PREFIXES or txt.lstrip()[:1] in ("=", "+", "-", "@")):
+        return "'" + txt
+    return txt
+
 
 def export_bom_csv(trace: Dict[str, Any], scene: Optional[Dict[str, Any]] = None) -> str:
-    """Export UTF-8-SIG BOM CSV (Excel-safe UTF-8 with BOM) for Bill of Materials."""
+    """Export UTF-8-SIG BOM CSV (Excel-safe UTF-8 with BOM & formula-injection defense) for Bill of Materials."""
     bom_rows: List[Dict[str, Any]] = list((trace or {}).get("bom") or [])
     hits: List[Dict[str, Any]] = list((trace or {}).get("hits") or [])
 
@@ -1741,6 +1755,8 @@ def export_bom_csv(trace: Dict[str, Any], scene: Optional[Dict[str, Any]] = None
                 "focal_length_mm": el.get("focal_length_mm") or (el.get("params") or {}).get("efl_mm") or "",
                 "beam_dia_mm": h.get("beam_dia_mm", ""),
                 "fluence_j_cm2": h.get("peak_fluence_j_cm2", ""),
+                "irradiance_w_cm2": h.get("peak_irradiance_w_cm2", ""),
+                "cw": h.get("cw", False),
                 "lidt_pct": h.get("lidt_pct", ""),
                 "status": h.get("status", "UNHIT"),
                 "part_hint": _DEFAULT_PART_HINTS.get(etype, "Precision Optical Mount"),
@@ -1759,6 +1775,7 @@ def export_bom_csv(trace: Dict[str, Any], scene: Optional[Dict[str, Any]] = None
         "Focal Length (mm)",
         "Incident Beam 2w (mm)",
         "Peak Fluence (J/cm^2)",
+        "CW Irradiance (W/cm^2)",
         "LIDT Usage (%)",
         "Safety Status",
         "Recommended Part Class",
@@ -1773,7 +1790,7 @@ def export_bom_csv(trace: Dict[str, Any], scene: Optional[Dict[str, Any]] = None
                 return "-"
             return format(f, fmt)
         except (TypeError, ValueError):
-            return _clean_text(val)
+            return _csv_safe_cell(val)
 
     sio = io.StringIO()
     writer = csv.writer(sio, lineterminator="\r\n")
@@ -1792,26 +1809,29 @@ def export_bom_csv(trace: Dict[str, Any], scene: Optional[Dict[str, Any]] = None
         ca_val = r.get("ca_mm", r.get("clear_aperture_mm", ""))
         fl_val = r.get("focal_length_mm", "")
         bd_val = r.get("beam_dia_mm", r.get("incident_2w_mm", ""))
-        fl_j = r.get("fluence_j_cm2", r.get("peak_fluence_j_cm2", ""))
+        is_cw = bool(r.get("cw"))
+        fl_j = "" if is_cw else r.get("fluence_j_cm2", r.get("peak_fluence_j_cm2", ""))
+        irr_w = r.get("irradiance_w_cm2", r.get("peak_irradiance_w_cm2", "")) if is_cw else ""
         lidt_p = r.get("lidt_pct", "")
         status = str(r.get("status") or "OK")
-        hint = _clean_text(r.get("part_hint") or _DEFAULT_PART_HINTS.get(etype, "Optical Component"))
+        hint = _csv_safe_cell(r.get("part_hint") or _DEFAULT_PART_HINTS.get(etype, "Optical Component"))
 
         writer.writerow([
-            _clean_text(r.get("id", "")),
-            _clean_text(r.get("label", "")),
-            _clean_text(etype),
+            _csv_safe_cell(r.get("id", "")),
+            _csv_safe_cell(r.get("label", "")),
+            _csv_safe_cell(etype),
             _fmt_num(x_val, ".1f"),
             _fmt_num(y_val, ".1f"),
-            _clean_text(hole_idx),
+            _csv_safe_cell(hole_idx),
             _fmt_num(r.get("angle_deg", 0.0), ".2f"),
             _fmt_num(r.get("diameter_mm", ""), ".1f"),
             _fmt_num(ca_val, ".1f"),
             _fmt_num(fl_val, ".1f") if fl_val not in (None, "", 0, 0.0) else "-",
             _fmt_num(bd_val, ".2f"),
             _fmt_num(fl_j, ".4g"),
+            _fmt_num(irr_w, ".4g"),
             _fmt_num(lidt_p, ".1f"),
-            _clean_text(status),
+            _csv_safe_cell(status),
             hint,
         ])
 

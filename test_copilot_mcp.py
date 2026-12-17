@@ -3,15 +3,22 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import copilot_engine as ce
+import mcp_server
 import presets
+import server
 
 
 class TestCopilotAndMCP(unittest.TestCase):
@@ -251,6 +258,193 @@ class TestCopilotAndMCP(unittest.TestCase):
             any(any(a.get("op") == "update_element" and a.get("target") == "et_fp" and a.get("angle_deg") == 0.0 for a in (o.get("actions") or [])) for o in r_tilt["options"]),
             f"Expected 1-click etalon tilt reset option, got: {r_tilt['options']}",
         )
+
+    def test_fix_safety_never_mutates_lidt_spec(self) -> None:
+        # Raise laser energy so M1 genuinely exceeds its 1.0 J/cm^2 LIDT
+        sc_hi, _ = ce.apply_actions(self.scene, [{"op": "set_laser", "energy_mj": 500.0}])
+        m1_before = next(e for e in sc_hi["elements"] if e["id"] == "m1_fold")["lidt_j_cm2"]
+        ver_before = ce.verify_scene_physics(sc_hi)
+        self.assertGreater(ver_before["optical_danger_count"], 0)
+
+        r_fix = ce.run_copilot("fix safety", sc_hi, mode="local")
+        m1_after = next(e for e in r_fix["scene"]["elements"] if e["id"] == "m1_fold")["lidt_j_cm2"]
+        self.assertEqual(m1_after, m1_before, msg="fix_safety must never edit an optic's LIDT spec to silence alarms")
+        self.assertTrue(any("do not alter LIDT rating" in line for line in r_fix["action_log"]))
+
+    def test_llm_fail_closed_when_repair_loop_exhausted(self) -> None:
+        def always_broken_llm(_messages):
+            return {
+                "explanation": "Rotated M1 backward.",
+                "actions": [{"op": "update_element", "target": "m1_fold", "angle_deg": -45.0}],
+            }
+
+        orig_m1_ang = next(e for e in self.scene["elements"] if e["id"] == "m1_fold")["angle_deg"]
+        res = ce.run_copilot(
+            "Break M1 permanently",
+            self.scene,
+            mode="openai",
+            llm_caller=always_broken_llm,
+            max_repair_rounds=1,
+        )
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["applied"])
+        self.assertFalse(res["verification"]["passed"])
+        # Original scene must be preserved intact (fail-closed)
+        returned_m1_ang = next(e for e in res["scene"]["elements"] if e["id"] == "m1_fold")["angle_deg"]
+        self.assertAlmostEqual(returned_m1_ang, orig_m1_ang, places=3)
+        self.assertIn("candidate_scene", res)
+
+    def test_ssrf_env_key_isolation_and_codex_arg_validation(self) -> None:
+        old_key = os.environ.get("OPTIBENCH_LLM_API_KEY")
+        os.environ["OPTIBENCH_LLM_API_KEY"] = "secret-env-key-do-not-leak"
+        try:
+            # URL containing '127.0.0.1' in path is NOT localhost and must NOT receive env API key
+            r_evil = ce.run_copilot(
+                "test",
+                self.scene,
+                mode="openai",
+                llm_config={"base_url": "https://evil.example/127.0.0.1/v1"},
+            )
+            self.assertFalse(r_evil["ok"])
+            self.assertIn("No API key", r_evil["error"])
+
+            # Non-http(s) scheme rejected
+            r_file = ce.run_copilot(
+                "test",
+                self.scene,
+                mode="openai",
+                llm_config={"base_url": "file:///etc/passwd", "api_key": "k"},
+            )
+            self.assertFalse(r_file["ok"])
+        finally:
+            if old_key is None:
+                os.environ.pop("OPTIBENCH_LLM_API_KEY", None)
+            else:
+                os.environ["OPTIBENCH_LLM_API_KEY"] = old_key
+
+        # Codex CLI command-injection attempts rejected
+        r_bad_eff = ce.run_copilot(
+            "test",
+            self.scene,
+            mode="codex_cli",
+            llm_config={"reasoning_effort": "low & calc"},
+        )
+        self.assertFalse(r_bad_eff["ok"])
+        self.assertIn("Invalid reasoning_effort", r_bad_eff["error"])
+
+        r_bad_mdl = ce.run_copilot(
+            "test",
+            self.scene,
+            mode="codex_cli",
+            llm_config={"model": "gpt-5; whoami"},
+        )
+        self.assertFalse(r_bad_mdl["ok"])
+        self.assertIn("Invalid model", r_bad_mdl["error"])
+
+    def test_mcp_export_path_traversal_confined(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            old_dir = os.environ.get("OPTIBENCH_EXPORT_DIR")
+            os.environ["OPTIBENCH_EXPORT_DIR"] = tmpdir
+            try:
+                esc_out = mcp_server.handle_tool_call(
+                    "export_layout",
+                    {"format": "svg", "output_path": "../../escape_attempt.svg"},
+                )
+                self.assertIn("error", esc_out)
+                self.assertFalse((Path(tmpdir).parent.parent / "escape_attempt.svg").exists())
+
+                ok_out = mcp_server.handle_tool_call(
+                    "export_layout",
+                    {"format": "bom", "output_path": "nested/safe_bom.csv"},
+                )
+                self.assertNotIn("error", ok_out)
+                self.assertTrue(Path(ok_out["saved_to"]).is_file())
+                self.assertTrue(Path(ok_out["saved_to"]).resolve().is_relative_to(Path(tmpdir).resolve()))
+            finally:
+                if old_dir is None:
+                    os.environ.pop("OPTIBENCH_EXPORT_DIR", None)
+                else:
+                    os.environ["OPTIBENCH_EXPORT_DIR"] = old_dir
+
+    def test_http_server_security_hardening(self) -> None:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.CadHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def _req(method: str, path: str, body: bytes = b"", headers: dict | None = None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                data = resp.read()
+                conn.close()
+                return resp.status, data
+
+            # 1. DNS-rebinding Host header blocked
+            st, _ = _req("GET", "/api/health", headers={"Host": "attacker.example"})
+            self.assertEqual(st, 403)
+
+            # 2. Cross-origin POST blocked
+            st, _ = _req(
+                "POST",
+                "/api/trace",
+                body=b"{}",
+                headers={"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 403)
+
+            # 3. Non-JSON Content-Type CSRF POST blocked
+            st, _ = _req(
+                "POST",
+                "/api/trace",
+                body=b"{}",
+                headers={"Host": f"127.0.0.1:{port}", "Content-Type": "text/plain"},
+            )
+            self.assertEqual(st, 415)
+
+            # 4. Oversized payload rejected with 413
+            st, _ = _req(
+                "POST",
+                "/api/trace",
+                body=b"",
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Content-Type": "application/json",
+                    "Content-Length": str(server.MAX_POST_BYTES + 1024),
+                },
+            )
+            self.assertEqual(st, 413)
+
+            # 5. Static traversal blocked
+            st, _ = _req("GET", "/static/../server.py", headers={"Host": f"127.0.0.1:{port}"})
+            self.assertEqual(st, 404)
+
+            # 6. Valid localhost JSON POST succeeds and never leaks stack traces on malformed input
+            payload = json.dumps(self.scene).encode("utf-8")
+            st, raw = _req(
+                "POST",
+                "/api/trace",
+                body=payload,
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Content-Type": "application/json",
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertIn("summary", json.loads(raw.decode("utf-8")))
+
+            st_bad, raw_bad = _req(
+                "POST",
+                "/api/trace",
+                body=b"not-json",
+                headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_bad, 400)
+            self.assertNotIn(b"Traceback", raw_bad)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

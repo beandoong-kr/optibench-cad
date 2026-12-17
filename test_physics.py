@@ -176,7 +176,7 @@ class TestOptiBenchPhysics(unittest.TestCase):
         expected_um = (wl_nm * 1e-3) * f_mm / (math.pi * w0_mm)
         self.assertAlmostEqual(res["summary"]["min_waist_um"], expected_um, delta=0.3)
 
-    def test_all_four_presets_clean_trace(self) -> None:
+    def test_all_six_presets_clean_trace(self) -> None:
         all_p = presets.list_presets()
         self.assertEqual(len(all_p), 6)
         for p in all_p:
@@ -348,6 +348,233 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertTrue(et_t["filter_audit"]["warn_tilt"])
         self.assertLess(et_t["filter_audit"]["blueshift_nm"], -1.0)
         self.assertEqual(et_t["status"], "WARN")
+
+    def test_treacy_exact_gdd_and_initial_chirp_propagation(self) -> None:
+        # Exact Treacy (1969) single-pass GDD at 800 nm, 1200 l/mm, alpha_1 = 45 deg, slant L = 260 mm:
+        # sin(theta_d) = 800/833.3333 - sin(45 deg) = 0.252893 -> cos(theta_d) = 0.967494 -> GDD = -362,647 fs^2
+        p_grt = presets.list_presets()[4]
+        tr = pe.trace_scene(p_grt)
+        g1_hit = next(h for h in tr["hits"] if h["element_id"] == "g1_comp")
+        g2_hit = next(h for h in tr["hits"] if h["element_id"] == "g2_comp")
+        gdd_delta = g2_hit["gdd_fs2"] - g1_hit["gdd_fs2"]
+        self.assertAlmostEqual(gdd_delta, -362647.0, delta=400.0)
+        self.assertGreater(tr["summary"]["total_tod_fs3"], 400000.0)
+
+        # Segment 1 (chirped +362,000 fs^2 CPA pulse before compressor) must be stretched (~33.5 ps), NOT 30 fs!
+        seg0 = tr["segments"][0]
+        self.assertGreater(seg0["pulse_fs"], 30000.0)
+        self.assertLess(seg0["peak_intensity_w_cm2"], 1.0e10)
+        win_hit = next(h for h in tr["hits"] if h["element_id"] == "win_fs")
+        self.assertLess(win_hit["b_integral_rad"], 0.02)
+
+    def test_cw_irradiance_and_psf_wavelength_propagation(self) -> None:
+        # 1.2 mW CW 635 nm diode focused by f=50 mm from w0=1.45 mm (M^2=1.1) -> w_f ~= 7.67 um
+        # Exact CW peak irradiance I = 2P/(pi*w_f^2) ~= 1.30e3 W/cm^2 (never 1e6 W/cm^2 from fake 1 us pulse)
+        scene = {
+            "table": {"width_mm": 400.0, "height_mm": 200.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src",
+                    "type": "laser_source",
+                    "label": "635 nm CW",
+                    "x": 50.0,
+                    "y": 100.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 25.0,
+                    "clear_aperture_mm": 20.0,
+                    "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "power_mw": 1.2, "w0_mm": 1.45, "m2": 1.1},
+                },
+                {
+                    "id": "l1",
+                    "type": "lens",
+                    "label": "L1 (f=50)",
+                    "x": 150.0,
+                    "y": 100.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 25.4,
+                    "clear_aperture_mm": 22.0,
+                    "thickness_mm": 4.0,
+                    "focal_length_mm": 50.0,
+                    "params": {"transmission_pct": 100.0},
+                },
+                {
+                    "id": "cam",
+                    "type": "camera",
+                    "label": "Focus Cam",
+                    "x": 200.0,
+                    "y": 100.0,
+                    "angle_deg": 180.0,
+                    "diameter_mm": 30.0,
+                    "clear_aperture_mm": 24.0,
+                    "thickness_mm": 18.0,
+                    "params": {},
+                },
+            ],
+        }
+        res = pe.trace_scene(scene)
+        self.assertTrue(res["summary"]["cw"])
+        self.assertAlmostEqual(res["summary"]["min_waist_um"], 7.67, delta=0.25)
+        self.assertAlmostEqual(res["summary"]["max_intensity_w_cm2"], 1300.0, delta=60.0)
+        l1_hit = next(h for h in res["hits"] if h["element_id"] == "l1")
+        self.assertEqual(l1_hit["wavelength_nm"], 635.0)
+        self.assertTrue(l1_hit["cw"])
+        self.assertEqual(l1_hit["peak_fluence_j_cm2"], 0.0)
+        # PSF must inherit traced hit wavelength (635 nm), not default 800 nm
+        psf = pe.render_focal_psf_preview(l1_hit, scene["elements"][1])
+        self.assertAlmostEqual(psf["metrics"]["wavelength_nm"], 635.0, places=1)
+        expected_airy = 1.22 * 0.635 * (50.0 / l1_hit["beam_dia_mm"])
+        self.assertAlmostEqual(psf["metrics"]["airy_radius_um"], expected_airy, delta=0.2)
+
+    def test_bom_severity_precedence_hole_mirror_rear_pass_and_b_integral_danger(self) -> None:
+        # 1. Hole mirror rear pass-through inside central hole vs blocked rear annulus
+        hm_scene = {
+            "table": {"width_mm": 500.0, "height_mm": 250.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src",
+                    "type": "laser_source",
+                    "label": "Src",
+                    "x": 50.0,
+                    "y": 125.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 20.0,
+                    "clear_aperture_mm": 15.0,
+                    "thickness_mm": 30.0,
+                    "params": {"wavelength_nm": 800.0, "energy_mj": 0.01, "pulse_fs": 100.0, "w0_mm": 1.0, "m2": 1.0},
+                },
+                {
+                    "id": "hm_rear",
+                    "type": "hole_mirror",
+                    "label": "Hole Mirror Rear",
+                    "x": 200.0,
+                    "y": 125.0,
+                    "angle_deg": 0.0,  # facing +x, so +x ray arrives from rear!
+                    "diameter_mm": 50.8,
+                    "clear_aperture_mm": 45.0,
+                    "thickness_mm": 9.5,
+                    "params": {"hole_dia_mm": 12.0},
+                },
+                {
+                    "id": "cam",
+                    "type": "camera",
+                    "label": "Cam",
+                    "x": 380.0,
+                    "y": 125.0,
+                    "angle_deg": 180.0,
+                    "diameter_mm": 30.0,
+                    "clear_aperture_mm": 24.0,
+                    "thickness_mm": 15.0,
+                    "params": {},
+                },
+            ],
+        }
+        tr_pass = pe.trace_scene(hm_scene)
+        self.assertEqual(tr_pass["summary"]["blocked_count"], 0)
+        self.assertTrue(any(h["element_id"] == "cam" for h in tr_pass["hits"]))
+
+        # Shift ray by 15 mm into rear solid annulus -> must be BLOCKED!
+        hm_scene["elements"][0]["y"] = 140.0
+        tr_blk = pe.trace_scene(hm_scene)
+        self.assertEqual(tr_blk["summary"]["blocked_count"], 1)
+        self.assertFalse(any(h["element_id"] == "cam" for h in tr_blk["hits"]))
+
+        # 2. High B-integral (>= 3 rad) must escalate to DANGER both in solid optic and in air
+        p_oap = presets.list_presets()[1]
+        p_oap["table"]["ambient"] = "air"  # remove vacuum -> 3 TW beam in air -> B >> 3 rad!
+        for el in p_oap["elements"]:
+            if el["id"] == "bs_sampler":
+                el["thickness_mm"] = 6.0  # 6 mm solid UVFS at 3 TW -> B > 20 rad
+        tr_hi_b = pe.trace_scene(p_oap)
+        bs_hit = next(h for h in tr_hi_b["hits"] if h["element_id"] == "bs_sampler")
+        self.assertEqual(bs_hit["status"], "DANGER")
+        self.assertGreater(bs_hit["b_integral_rad"], 10.0)
+        self.assertTrue(any("High nonlinear B-integral" in n for n in bs_hit["notes"]))
+
+        # 3. BOM worst-status precedence: safe 'main' branch hit must never overwrite 'BLOCKED' split hit
+        prec_scene = {
+            "table": {"width_mm": 600.0, "height_mm": 400.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src",
+                    "type": "laser_source",
+                    "label": "Src",
+                    "x": 50.0,
+                    "y": 200.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 20.0,
+                    "clear_aperture_mm": 15.0,
+                    "thickness_mm": 30.0,
+                    "params": {"wavelength_nm": 800.0, "energy_mj": 0.001, "pulse_fs": 50.0, "w0_mm": 2.0, "m2": 1.0},
+                },
+                {
+                    "id": "bs",
+                    "type": "beamsplitter",
+                    "label": "BS",
+                    "x": 150.0,
+                    "y": 200.0,
+                    "angle_deg": 135.0,  # reflects +y downward to m_low; transmits +x to m_dual
+                    "diameter_mm": 40.0,
+                    "clear_aperture_mm": 35.0,
+                    "thickness_mm": 4.0,
+                    "params": {"R_pct": 50.0, "T_pct": 50.0, "primary_port": "T"},
+                },
+                {
+                    "id": "m_low",
+                    "type": "flat_mirror",
+                    "label": "M_low",
+                    "x": 150.0,
+                    "y": 300.0,
+                    "angle_deg": -45.0,  # sends split beam right (+x) toward m_ret
+                    "diameter_mm": 40.0,
+                    "clear_aperture_mm": 35.0,
+                    "thickness_mm": 6.0,
+                    "params": {},
+                },
+                {
+                    "id": "m_ret",
+                    "type": "flat_mirror",
+                    "label": "M_ret",
+                    "x": 450.0,
+                    "y": 300.0,
+                    "angle_deg": -135.0,  # sends split beam up (-y) toward m_back
+                    "diameter_mm": 40.0,
+                    "clear_aperture_mm": 35.0,
+                    "thickness_mm": 6.0,
+                    "params": {},
+                },
+                {
+                    "id": "m_top",
+                    "type": "flat_mirror",
+                    "label": "M_top",
+                    "x": 450.0,
+                    "y": 200.0,
+                    "angle_deg": 135.0,  # sends split beam left (-x) into the BACK of m_dual!
+                    "diameter_mm": 40.0,
+                    "clear_aperture_mm": 35.0,
+                    "thickness_mm": 6.0,
+                    "params": {},
+                },
+                {
+                    "id": "m_dual",
+                    "type": "flat_mirror",
+                    "label": "Dual Hit Mirror",
+                    "x": 300.0,
+                    "y": 200.0,
+                    "angle_deg": -135.0,  # front faces (-x, -y): main +x hits FRONT OK, return -x hits BACK BLOCKED!
+                    "diameter_mm": 40.0,
+                    "clear_aperture_mm": 35.0,
+                    "thickness_mm": 6.0,
+                    "params": {},
+                },
+            ],
+        }
+        tr_prec = pe.trace_scene(prec_scene)
+        m_hits = [h for h in tr_prec["hits"] if h["element_id"] == "m_dual"]
+        self.assertTrue(any(h["status"] == "OK" and h["branch"] == "main" for h in m_hits))
+        self.assertTrue(any(h["status"] == "BLOCKED" and h["branch"] == "split" for h in m_hits))
+        bom_dual = next(b for b in tr_prec["bom"] if b["id"] == "m_dual")
+        self.assertEqual(bom_dual["status"], "BLOCKED")
 
 
 if __name__ == "__main__":

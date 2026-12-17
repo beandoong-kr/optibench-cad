@@ -15,7 +15,7 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![4f Spatial Filter & 2x Relay Telescope (Dark Theme)](docs/preview_4f_dark.png) | ![90-deg OAP Ultrafast Focusing Beamline (Paper Theme)](docs/preview_oap_paper.png) |
 
-### Interactive CAD UI, Ultrafast Dispersion & Physics-Verified AI Copilot (v1.3–v1.4)
+### Interactive CAD UI, Ultrafast Dispersion & Physics-Verified AI Copilot (v1.3–v1.5)
 
 | High-Contrast 1:1 Beam Envelope & Standard EFL Snap | 3× Vis Toggle & Collimation-Preserving AI Copilot Snap |
 |---|---|
@@ -36,9 +36,9 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 - **Physically Rigorous Ray, Gaussian Beam & Ultrafast Dispersion Kernel (`physics_engine.py`)**
   - Exact vector law of reflection $\mathbf{k}_{\text{out}} = \mathbf{k}_{\text{in}} - 2(\mathbf{k}_{\text{in}} \cdot \hat{\mathbf{n}})\hat{\mathbf{n}}$ on front high-reflectivity coatings, plus opaque rear-substrate blocking (`status='BLOCKED'`, 0% back-side transmission) on all reflective optics (`flat_mirror`, `focusing_mirror`, `oap`, `deformable_mirror`, `grating`, `hole_mirror`).
   - $M^2$-embedded complex Gaussian $q$-parameter ABCD propagation across free space, lenses, beamsplitters, off-axis spherical mirrors ($f_t = f\cos\theta$, $f_s = f/\cos\theta$), off-axis parabolic mirrors (OAP), anamorphic diffraction gratings ($M_t = \cos\beta/\cos\alpha$), Sellmeier dispersing prisms, and central-hole annular mirrors.
-  - **Ultrafast Sellmeier Material Dispersion (GDD/TOD), Pulse Broadening & Nonlinear B-Integral**: Real-time tracking across `Fused Silica`, `N-BK7`, `CaF₂`, `Sapphire`, `Air`, and `Vacuum` (automatically 0 inside vacuum chambers), exact Treacy parallel grating-pair negative GDD compression, and `B ≥ 1 rad` self-focusing warnings.
+  - **Ultrafast Sellmeier Material Dispersion (GDD/TOD), Pulse Broadening & Nonlinear B-Integral**: Real-time tracking across `Fused Silica`, `N-BK7`, `CaF₂`, `Sapphire`, `Air` (exact ray-box vacuum-chamber clipping + Gouy-angle focal quadrature), and `Vacuum`, exact single-pass Treacy parallel grating-pair negative GDD/positive TOD compression, initial CPA chirp propagation, and tiered `B ≥ 1 rad` (`WARN`) / `B ≥ 3 rad` (`DANGER`) self-focusing alerts.
   - **Narrowband Interference Filter & Fabry-Pérot Etalon Audit**: Angle-tilt resonance blueshift $\lambda(\theta)$, converging-beam ($f/\#$) cone broadening, effective passband $\mathrm{FWHM}_{\text{eff}}$, FSR/finesse, and peak transmission degradation alerts.
-  - Real-time clear-aperture clipping, surface fluence ($\mathrm{J/cm^2}$), LIDT percentage, peak focal intensity ($\mathrm{W/cm^2}$), normalized vector potential $a_0$, and 2D OBB mechanical mount-collision / passing beam-edge clearance auditing.
+  - Real-time clear-aperture clipping (including decentered ray offset & sagittal width, `WARN > 75%`, `DANGER ≥ 125%`), native CW irradiance ($I = 2P/(\pi w_t w_s)$) vs. pulsed surface fluence ($\mathrm{J/cm^2}$) and LIDT percentage, peak focal intensity ($\mathrm{W/cm^2}$), normalized vector potential $a_0$, and 2D OBB mechanical mount-collision / passing beam-edge clearance auditing.
 - **Live 2D-FFT Focal-Plane PSF & Strehl Analyzer**
   - Side-by-side 128×128 2D-FFT comparison of diffraction-limited Airy PSF vs. Zernike-aberrated focal PSF (Defocus, Astigmatism, Coma, Spherical) with Strehl ratio, RMS wavefront error, Airy radius ($1.22\lambda f/D$), and encircled energy radii ($EE_{50}$, $EE_{80}$).
 - **Precision Engineering Web UI (`static/`)**
@@ -46,7 +46,7 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 - **Physics-Verified Natural-Language AI Copilot (`copilot_engine.py`, `Ctrl+K`)**
   - **Codex CLI Mode (Local, Zero API Key)**: Automatically detects a locally signed-in `codex` CLI on `PATH` and runs read-only ephemeral sessions with automatic physics verification for free-form multilingual optical design.
   - **Built-In Mode (0-Cost, No Key)**: Instant rule-based natural-language parser for common optical bench commands (`set wavelength 532 nm`, `add lens at 850,400 f=250`, `auto-aim m1 to m2`, `snap efl`, `check clearance`, `fix safety`, `load preset oap`).
-  - **OpenAI / Ollama Mode (BYOK)**: Works with OpenAI API or any local OpenAI-compatible server (`http://127.0.0.1:11434/v1` for Ollama) with an automatic **Physics Verification Repair Loop** — if an LLM proposes a reversed mirror (`BLOCKED`) or violates optical LIDT, the physics kernel feeds the exact violation back to the LLM to self-repair before applying changes. API keys stay strictly in browser `sessionStorage` and are never written to disk.
+  - **OpenAI / Ollama Mode (BYOK)**: Works with OpenAI API or any local OpenAI-compatible server (`http://127.0.0.1:11434/v1` for Ollama) with a **fail-closed Physics Verification Repair Loop** — if an LLM proposes a reversed mirror (`BLOCKED`), clipping, collision, or LIDT/B-integral violation, the physics kernel feeds the exact violation back to the LLM to self-repair; if verification still fails after retries, candidate mutations are rejected rather than committed to the live bench. API keys stay strictly in browser `sessionStorage` and are never written to disk or forwarded across arbitrary base URLs.
 - **Free Local MCP Server (`mcp_server.py`)**
   - Zero-dependency Python stdio JSON-RPC 2.0 Model Context Protocol server (`0` external hosting cost). Connect Codex CLI, Claude, Cursor, or any MCP-compatible agent to design, trace, audit, compute focal PSFs, and export layouts while the browser canvas updates live via `/api/live-scene`.
 - **Four One-Click Exporters (`exporters.py`)**
@@ -55,11 +55,11 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
   - **AutoCAD R12 DXF** (real-mm coordinates with layered geometry: `TABLE`, `GRID`, `OPTICS_BODY`, `OPTICS_COATING`, `MAIN_BEAM`, `SPLIT_BEAMS`, `CHAMBER`, `LABELS`)
   - **BOM CSV** (UTF-8-SIG spreadsheet-ready bill of materials with M6 hole coordinates, beam diameter, fluence, LIDT %, and safety status)
 - **Six Built-in Textbook Optical Bench Presets (`presets.py`)**
-  1. 4f Spatial Filter & 2× Relay Telescope (800 nm)
-  2. 90° OAP Ultrafast Focusing Beamline (800 nm, 100 mJ, 30 fs)
-  3. Mach-Zehnder Interferometer (632.8 nm He-Ne)
-  4. Adaptive Optics Closed-Loop Focusing Bench (635 nm)
-  5. Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs, 1200 l/mm Treacy Pair)
+  1. 4f Spatial Filter & 2× Relay Telescope (800 nm, 150 µm pinhole)
+  2. 90° OAP Ultrafast Focusing Beamline (800 nm, 100 mJ, 30 fs, vacuum beamline + 50 µm pellicle sampler)
+  3. Mach-Zehnder Interferometer (632.8 nm, 5 mW CW He-Ne)
+  4. Adaptive Optics Closed-Loop Focusing Bench (635 nm, 1.2 mW CW diode)
+  5. Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs TL, 1200 l/mm Treacy Pair in vacuum)
   6. Annular Hole-Mirror, Prism & Etalon Diagnostic Bench (800 nm)
 
 ---
@@ -113,7 +113,7 @@ python -m unittest discover -s . -p "test_*.py" -v
 |---|---|---|
 | `/` | `GET` | Precision CAD web application |
 | `/api/health` | `GET` | Server health & loaded module status |
-| `/api/presets` | `GET` | Four built-in optical bench presets |
+| `/api/presets` | `GET` | Six built-in optical bench presets |
 | `/api/live-scene` | `GET` / `POST` | Live scene state sync for MCP & browser (`?since=<ver>`) |
 | `/api/copilot` | `POST` | Natural-language CAD command with physics verification loop |
 | `/api/trace` | `POST` | Trace scene JSON (rays, Gaussian beam profile, safety audit, BOM) |
@@ -121,7 +121,19 @@ python -m unittest discover -s . -p "test_*.py" -v
 | `/api/export/svg` | `POST` | Download vector SVG layout |
 | `/api/export/png` | `POST` | Download 300-DPI PNG layout |
 | `/api/export/dxf` | `POST` | Download AutoCAD R12 DXF (units: mm) |
-| `/api/export/bom` | `POST` | Download UTF-8-SIG BOM CSV |
+| `/api/export/bom` | `POST` | Download UTF-8-SIG BOM CSV (with spreadsheet formula neutralization) |
+
+---
+
+## Physics Scope & Modeling Assumptions
+
+OptiBench CAD is engineered for rapid, physically honest 2D optical-table layout design, beam-envelope verification, and safety auditing:
+
+- **Paraxial 2D Planar Geometry**: All optical axes lie in the $x\text{–}y$ breadboard plane; lenses and mirrors are modeled as thin paraxial ABCD elements (with oblique spherical astigmatism $f_t = f\cos\theta$, $f_s = f/\cos\theta$ and stigmatic OAPs at design OAA).
+- **Gaussian Beam & Dispersion**: Tracks $M^2$-embedded complex $q_t, q_s$, Sellmeier material GDD/TOD, single-pass parallel Treacy grating-pair GDD/TOD, and cumulative Kerr B-integral (vacuum chambers and `table.ambient = "vacuum"` suppress air dispersion and $n_2$ automatically). Optical path length (`OPL`) reports geometric path length in millimeters.
+- **CW vs. Pulsed Radiometry**: CW sources (`cw: true`, `power_mw`) compute exact peak irradiance $I = 2P/(\pi w_t w_s)$ and audit against CW irradiance limits; pulsed sources compute surface fluence $F = 2E\cos\theta/(\pi w_t w_s)$ and Gaussian-pulse peak intensity $I_0 = 0.9394\,E/(\tau_{\text{FWHM}}\cdot\frac{\pi}{2}w_t w_s)$.
+- **Dispersive & Spectral Optics**: Prisms use Sellmeier minimum-deviation deflection; Fabry-Pérot etalons evaluate FSR, finesse, tilt blueshift, and $f/\#$ cone broadening assuming on-resonance peak alignment at normal incidence; 2D-FFT focal PSFs model circular Gaussian-apodized pupils with user-supplied Zernike phase weights at the traced hit wavelength.
+- **Local Security Model**: `server.py` enforces loopback `Host` header validation, same-origin `POST` checks, `application/json` `Content-Type`, a 2 MiB JSON payload cap, and confined static-file resolution; `mcp_server.py` confines optional `output_path` exports inside `OPTIBENCH_EXPORT_DIR` (default `./_exports`).
 
 ---
 

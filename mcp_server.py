@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.1 — Free, Zero-Dependency Local MCP Server (mcp_server.py)
+OptiBench CAD v1.5 — Free, Zero-Dependency Local MCP Server (mcp_server.py)
 ===========================================================================
 Implements the Model Context Protocol (MCP, JSON-RPC 2.0 over stdio) using only
 the Python standard library so any MCP-compatible AI client (Codex CLI, Claude,
@@ -11,7 +11,8 @@ Live Browser Sync:
   If `server.py` is running locally (default http://127.0.0.1:8785, override via
   OPTIBENCH_URL), every edit made through MCP is mirrored to `/api/live-scene`
   so the open browser CAD canvas updates automatically in real time.
-  If `server.py` is not running, the MCP server operates seamlessly in-memory.
+  If `server.py` is not running, the MCP server operates in standalone in-memory
+  mode and explicitly reports `"live_server_online": false`.
 """
 
 from __future__ import annotations
@@ -35,7 +36,25 @@ import presets as presets_mod
 
 OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.4.0"}
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.5.0"}
+
+
+def _export_root() -> Path:
+    """Return the confined export directory for MCP file writes."""
+    raw = os.environ.get("OPTIBENCH_EXPORT_DIR", "").strip()
+    return (Path(raw) if raw else (BASE_DIR / "_exports")).resolve()
+
+
+def _resolve_confined_export_path(raw_path: str) -> Path:
+    """Resolve `raw_path` and ensure it stays strictly inside `_export_root()`."""
+    root = _export_root()
+    p = Path(raw_path)
+    cand = (p if p.is_absolute() else (root / p)).resolve()
+    if not cand.is_relative_to(root):
+        raise ValueError(
+            f"output_path must resolve inside confined export directory '{root}' (override via OPTIBENCH_EXPORT_DIR)."
+        )
+    return cand
 
 
 class LiveBridge:
@@ -43,6 +62,7 @@ class LiveBridge:
 
     def __init__(self, base_url: str = OPTIBENCH_URL) -> None:
         self.base_url = base_url
+        self.online: bool = False
         self._local_scene: Dict[str, Any] = copy.deepcopy(presets_mod.list_presets()[0])
 
     def get_scene(self) -> Dict[str, Any]:
@@ -51,9 +71,10 @@ class LiveBridge:
                 data = json.loads(resp.read().decode("utf-8"))
                 if isinstance(data.get("scene"), dict):
                     self._local_scene = data["scene"]
+                    self.online = True
                     return copy.deepcopy(self._local_scene)
         except Exception:
-            pass
+            self.online = False
         return copy.deepcopy(self._local_scene)
 
     def push_scene(self, scene: Dict[str, Any], note: str = "MCP edit") -> bool:
@@ -66,8 +87,11 @@ class LiveBridge:
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=2.0) as resp:
-                return resp.status == 200
+                ok = resp.status == 200
+                self.online = ok
+                return ok
         except Exception:
+            self.online = False
             return False
 
 
@@ -86,11 +110,11 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "load_preset",
-        "description": "Load one of the built-in presets (e.g. '4f', 'oap', 'mach', 'ao') into the live CAD canvas.",
+        "description": "Load one of the six built-in textbook presets ('4f', 'oap', 'mach', 'ao', 'grating', 'etalon') into the live CAD canvas.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "description": "Preset id or keyword ('4f', 'oap', 'mach', 'ao')."}
+                "preset": {"type": "string", "description": "Preset id or keyword ('4f', 'oap', 'mach', 'ao', 'grating', 'etalon')."}
             },
             "required": ["preset"],
         },
@@ -139,13 +163,13 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "export_layout",
-        "description": "Export the current optical bench layout as SVG, AutoCAD R12 DXF, or BOM CSV text (or save to an output_path).",
+        "description": "Export the current optical bench layout as SVG, AutoCAD R12 DXF, or BOM CSV text (optionally saving inside OPTIBENCH_EXPORT_DIR).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "format": {"type": "string", "enum": ["svg", "dxf", "bom"], "description": "Export format."},
                 "theme": {"type": "string", "enum": ["paper", "dark"], "description": "Theme for SVG export (default: paper)."},
-                "output_path": {"type": "string", "description": "Optional file path to save the exported content."},
+                "output_path": {"type": "string", "description": "Optional filename or path confined inside OPTIBENCH_EXPORT_DIR."},
             },
             "required": ["format"],
         },
@@ -161,7 +185,11 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     if name == "get_live_scene":
         sc = BRIDGE.get_scene()
         ver = ce.verify_scene_physics(sc)
-        return {"scene": sc, "verification": {k: v for k, v in ver.items() if k != "trace"}}
+        return {
+            "live_server_online": BRIDGE.online,
+            "scene": sc,
+            "verification": {k: v for k, v in ver.items() if k != "trace"},
+        }
 
     if name == "load_preset":
         sc = BRIDGE.get_scene()
@@ -199,6 +227,7 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         sc = BRIDGE.get_scene()
         ver = ce.verify_scene_physics(sc)
         return {
+            "live_server_online": BRIDGE.online,
             "verification": {k: v for k, v in ver.items() if k != "trace"},
             "hits": ver["trace"].get("hits") or [],
         }
@@ -231,9 +260,13 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             return {"error": f"Unsupported format '{fmt}'"}
         out_p = args.get("output_path")
         if out_p:
-            Path(out_p).parent.mkdir(parents=True, exist_ok=True)
-            Path(out_p).write_text(content, encoding="utf-8")
-            return {"format": fmt, "saved_to": str(out_p), "bytes": len(content.encode("utf-8"))}
+            try:
+                safe_p = _resolve_confined_export_path(str(out_p))
+            except ValueError as exc:
+                return {"error": str(exc)}
+            safe_p.parent.mkdir(parents=True, exist_ok=True)
+            safe_p.write_text(content, encoding="utf-8")
+            return {"format": fmt, "saved_to": str(safe_p), "bytes": len(content.encode("utf-8"))}
         return {"format": fmt, "bytes": len(content.encode("utf-8")), "preview": content[:2000]}
 
     return {"error": f"Unknown tool '{name}'"}

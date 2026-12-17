@@ -38,7 +38,7 @@ class TestOptiBenchExporters(unittest.TestCase):
         self.assertIn("AC1009", dxf)
         self.assertIn("ENTITIES", dxf)
         self.assertIn("MAIN_BEAM", dxf)
-        self.assertIn("OptiBench CAD v1.0", dxf)
+        self.assertIn("OptiBench CAD v1.5", dxf)
         self.assertTrue(dxf.strip().endswith("EOF"))
 
     def test_bom_csv_export_columns(self) -> None:
@@ -48,6 +48,39 @@ class TestOptiBenchExporters(unittest.TestCase):
         header = [c.lower() for c in reader[0]]
         self.assertTrue(any("label" in c or "element" in c for c in header))
         self.assertTrue(any("x" in c for c in header))
+        self.assertTrue(any("irradiance" in c for c in header))
+
+    def test_bom_csv_formula_injection_neutralized(self) -> None:
+        fake_trace = {
+            "bom": [
+                {
+                    "id": "=evil_id",
+                    "label": "=CMD|' /C calc'!A0",
+                    "type": "lens",
+                    "x_mm": 100.0,
+                    "y_mm": 200.0,
+                    "hole_idx": "C04-R08",
+                    "angle_deg": -45.0,
+                    "diameter_mm": 25.4,
+                    "ca_mm": 22.0,
+                    "focal_length_mm": -100.0,
+                    "beam_dia_mm": 5.0,
+                    "fluence_j_cm2": 0.01,
+                    "lidt_pct": 1.0,
+                    "status": "OK",
+                    "part_hint": "+SUM(A1:A5)",
+                }
+            ]
+        }
+        csv_txt = exporters.export_bom_csv(fake_trace)
+        rows = list(csv.reader(io.StringIO(csv_txt.lstrip("\ufeff"))))
+        data_row = rows[1]
+        self.assertTrue(data_row[0].startswith("'="))
+        self.assertTrue(data_row[1].startswith("'="))
+        self.assertTrue(data_row[-1].startswith("'+"))
+        # Signed numeric columns remain valid numbers
+        self.assertEqual(data_row[6], "-45.00")
+        self.assertEqual(data_row[9], "-100.0")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.0 — Optical Bench Physics Engine (physics_engine.py)
+OptiBench CAD v1.5 — Optical Bench Physics Engine (physics_engine.py)
 
 Provides 2D metric optical-table ray tracing, M^2-embedded complex Gaussian
 q-parameter ABCD beam propagation, opaque back-surface blocking for reflective
@@ -96,7 +96,7 @@ OPTICAL_MATERIALS: Dict[str, Dict[str, Any]] = {
         "n2_cm2_w": 3.1e-16,
     },
     "air": {
-        "name": "Dry Air (1 atm, 20 C)",
+        "name": "Dry Air (1 atm, 15 C)",
         "edlen": True,
         "n2_cm2_w": 3.0e-19,
     },
@@ -238,16 +238,65 @@ def analyze_spectral_filter_hit(
     }
 
 
-def _point_in_any_chamber(x: float, y: float, elements: List[Dict[str, Any]]) -> bool:
+def _segment_air_subintervals(
+    ray_o: np.ndarray,
+    ray_d: np.ndarray,
+    seg_len: float,
+    elements: List[Dict[str, Any]],
+    ambient: str = "air",
+) -> List[Tuple[float, float]]:
+    """Return exact [s0, s1] sub-intervals of [0, seg_len] lying in air (outside vacuum chambers)."""
+    if str(ambient or "air").strip().lower() == "vacuum" or seg_len <= 1e-6:
+        return []
+    vac_intervals: List[Tuple[float, float]] = []
     for el in elements:
         if el.get("type") != "chamber":
             continue
         p = el.get("params") or {}
+        cx = _f(el.get("x"), 0.0)
+        cy = _f(el.get("y"), 0.0)
         hw = 0.5 * _f(p.get("width_mm"), 400.0)
         hh = 0.5 * _f(p.get("height_mm"), 300.0)
-        if abs(x - _f(el.get("x"), 0.0)) <= hw and abs(y - _f(el.get("y"), 0.0)) <= hh:
-            return True
-    return False
+        xmin, xmax = cx - hw, cx + hw
+        ymin, ymax = cy - hh, cy + hh
+        t_enter, t_exit = 0.0, float(seg_len)
+        hit_box = True
+        for ox, dx, bmin, bmax in ((float(ray_o[0]), float(ray_d[0]), xmin, xmax), (float(ray_o[1]), float(ray_d[1]), ymin, ymax)):
+            if abs(dx) < 1e-12:
+                if ox < bmin or ox > bmax:
+                    hit_box = False
+                    break
+            else:
+                t1 = (bmin - ox) / dx
+                t2 = (bmax - ox) / dx
+                if t1 > t2:
+                    t1, t2 = t2, t1
+                t_enter = max(t_enter, t1)
+                t_exit = min(t_exit, t2)
+                if t_enter >= t_exit:
+                    hit_box = False
+                    break
+        if hit_box and t_exit > t_enter + 1e-6:
+            vac_intervals.append((t_enter, t_exit))
+
+    if not vac_intervals:
+        return [(0.0, float(seg_len))]
+    vac_intervals.sort()
+    merged: List[Tuple[float, float]] = []
+    for a, b in vac_intervals:
+        if merged and a <= merged[-1][1] + 1e-6:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    air_intervals: List[Tuple[float, float]] = []
+    cur = 0.0
+    for a, b in merged:
+        if a > cur + 1e-6:
+            air_intervals.append((cur, a))
+        cur = max(cur, b)
+    if cur < seg_len - 1e-6:
+        air_intervals.append((cur, float(seg_len)))
+    return air_intervals
 
 
 STANDARD_EFL_MM: Tuple[float, ...] = (
@@ -710,6 +759,8 @@ class BeamRay:
     gdd_fs2: float = 0.0
     tod_fs3: float = 0.0
     b_integral_rad: float = 0.0
+    cw: bool = False
+    power_mw: float = 0.0
     prev_grating_d_nm: Optional[float] = None
     prev_grating_order: Optional[int] = None
 
@@ -748,15 +799,21 @@ def compute_peak_intensity_and_a0(
     w_t_mm: float,
     w_s_mm: float,
     wavelength_nm: float,
+    cw: bool = False,
+    power_mw: float = 0.0,
 ) -> Tuple[float, float]:
     """
-    Compute Gaussian temporal + elliptical spatial peak intensity (W/cm^2)
-    and relativistic dimensionless vector potential a_0.
+    Compute exact peak intensity (W/cm^2) and normalized vector potential a_0.
+    For CW beams (`cw=True`), uses exact Gaussian irradiance I = 2 P / (pi w_t w_s).
+    For pulsed beams, uses Gaussian temporal peak factor 2*sqrt(ln(2)/pi)*E/tau.
     """
-    e_j = max(float(energy_mj), 0.0) * 1e-3
-    tau_s = max(float(pulse_fs), 1e-3) * 1e-15
-    # Gaussian temporal peak factor: 2 * sqrt(ln 2 / pi) = 0.9394372787
-    p_peak_w = 0.9394372786996513 * (e_j / tau_s)
+    if cw:
+        p_peak_w = max(float(power_mw), 0.0) * 1e-3
+    else:
+        e_j = max(float(energy_mj), 0.0) * 1e-3
+        tau_s = max(float(pulse_fs), 1e-3) * 1e-15
+        # Gaussian temporal peak factor: 2 * sqrt(ln 2 / pi) = 0.9394372787
+        p_peak_w = 0.9394372786996513 * (e_j / tau_s)
     wt_cm = max(float(w_t_mm) * 0.1, 1e-9)
     ws_cm = max(float(w_s_mm) * 0.1, 1e-9)
     i_peak = (2.0 * p_peak_w) / (math.pi * wt_cm * ws_cm)
@@ -779,18 +836,7 @@ def intersect_ray_segment(
     Intersect ray O + t * D (t > min_t) with line segment A + u * (B - A), u in [0, 1].
     Returns (t_mm, signed_offset_from_center_mm, hit_point) if hit, else None.
     """
-    v1 = ray_o - seg_a
     v2 = seg_b - seg_a
-    v3 = np.array([-ray_d[1], ray_d[0]], dtype=np.float64)
-    denom = float(np.dot(v2, v3))
-    if abs(denom) < 1e-12:
-        return None
-    t = float(v2[0] * v1[1] - v2[1] * v1[0]) / denom
-    # Wait: verify sign of 2D cross product!
-    # Solve: ray_o + t * ray_d = seg_a + u * v2
-    # => t * ray_d - u * v2 = seg_a - ray_o = -v1
-    # Dot with v3 (where ray_d . v3 = 0): -u * (v2 . v3) = -v1 . v3 => u = (v1 . v3) / denom
-    # Cross with v2: t * (ray_d x v2) = (-v1) x v2 = v2 x v1
     cross_d_v2 = float(ray_d[0] * v2[1] - ray_d[1] * v2[0])
     if abs(cross_d_v2) < 1e-12:
         return None
@@ -834,23 +880,24 @@ def element_hit_geometry(
     ray_o: np.ndarray,
     ray_d: np.ndarray,
     el: Dict[str, Any],
-) -> Optional[Tuple[float, np.ndarray, bool]]:
+) -> Optional[Tuple[float, np.ndarray, bool, float]]:
     """
     Find earliest valid intersection of ray with optical element `el`.
     For reflective mirrors, tests BOTH the front high-reflectivity face AND the
-    opaque substrate box (front, back, and two side walls) so any back-incident
-    ray is caught on the opaque substrate and strictly BLOCKED (zero transmission!).
-    Returns (t_mm, hit_pt, is_back_blocked).
+    opaque substrate box so any back-incident ray is strictly BLOCKED (except
+    rays passing strictly through the open central hole of a `hole_mirror`).
+    Returns (t_mm, hit_pt, is_back_blocked, signed_offset_mm).
     """
     etype = str(el.get("type", ""))
     if etype in ("laser_source", "chamber"):
         return None
 
-    cx = float(el.get("x", 0.0))
-    cy = float(el.get("y", 0.0))
-    ang = float(el.get("angle_deg", 0.0))
-    dia = max(float(el.get("diameter_mm") or 25.4), 2.0)
-    thick = max(float(el.get("thickness_mm") or 6.0), 1.0)
+    cx = _f(el.get("x"), 0.0)
+    cy = _f(el.get("y"), 0.0)
+    ang = _f(el.get("angle_deg"), 0.0)
+    dia = max(_f(el.get("diameter_mm"), 25.4), 2.0)
+    thick = max(_f(el.get("thickness_mm"), 6.0), 1.0)
+    params = el.get("params") or {}
 
     C = np.array([cx, cy], dtype=np.float64)
     n_hat = deg2vec(ang)
@@ -861,31 +908,39 @@ def element_hit_geometry(
     f_b = C + half_d * t_hat
 
     if etype in REFLECTIVE_TYPES:
-        # Front face vs back substrate walls
         dot_kn = float(np.dot(ray_d, n_hat))
         front_hit = intersect_ray_segment(ray_o, ray_d, f_a, f_b)
         if dot_kn < -1e-9 and front_hit is not None:
-            # Proper front-side incidence
-            return front_hit[0], front_hit[2], False
+            return front_hit[0], front_hit[2], False, front_hit[1]
+
+        # Rear incidence through the central open hole of a hole_mirror passes unobstructed
+        if etype == "hole_mirror" and dot_kn > 1e-9 and front_hit is not None:
+            hole_half = 0.5 * float(np.clip(_f(params.get("hole_dia_mm"), 12.0), 0.5, dia * 0.9))
+            b_a = f_a - thick * n_hat
+            b_b = f_b - thick * n_hat
+            back_hit = intersect_ray_segment(ray_o, ray_d, b_a, b_b)
+            if back_hit is not None and abs(back_hit[1]) < hole_half and abs(front_hit[1]) < hole_half:
+                return None
 
         # Check all 4 faces of opaque substrate block [front, back, side1, side2]
         b_a = f_a - thick * n_hat
         b_b = f_b - thick * n_hat
         best_t = None
         best_pt = None
+        best_off = 0.0
         for sa, sb in ((f_a, f_b), (b_a, b_b), (f_a, b_a), (f_b, b_b)):
             res = intersect_ray_segment(ray_o, ray_d, sa, sb)
             if res is not None and (best_t is None or res[0] < best_t):
                 best_t = res[0]
+                best_off = res[1]
                 best_pt = res[2]
         if best_t is not None and best_pt is not None:
-            return best_t, best_pt, True
+            return best_t, best_pt, True, best_off
         return None
 
-    # Transmissive / splitter / sensor / filter / aperture plane centered at C
     res = intersect_ray_segment(ray_o, ray_d, f_a, f_b)
     if res is not None:
-        return res[0], res[2], False
+        return res[0], res[2], False, res[1]
     return None
 
 
@@ -904,6 +959,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
     width_mm = _f(table.get("width_mm"), 1200.0)
     height_mm = _f(table.get("height_mm"), 600.0)
     grid_mm = _f(table.get("grid_mm"), 25.0)
+    ambient = str(table.get("ambient") or "air").strip().lower()
     elements: List[Dict[str, Any]] = list(scene.get("elements") or [])
 
     segments: List[Dict[str, Any]] = []
@@ -920,6 +976,12 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             lam_nm = max(_f(params.get("wavelength_nm"), 800.0), 1.0)
             e_mj = max(_f(params.get("energy_mj"), 1.0), 1e-12)
             tau_fs = max(_f(params.get("pulse_fs"), 1.0e9), 1e-3)
+            rep_hz = max(_f(params.get("rep_hz"), 1000.0), 1e-3)
+            is_cw = bool(params.get("cw")) or (params.get("power_mw") is not None and params.get("pulse_fs") is None) or (tau_fs >= 1.0e6)
+            power_mw = max(_f(params.get("power_mw"), e_mj * rep_hz), 1e-9) if is_cw else (e_mj * rep_hz)
+            init_gdd = _f(params.get("initial_gdd_fs2"), 0.0)
+            init_tod = _f(params.get("initial_tod_fs3"), 0.0)
+            init_pulse = tau_fs if is_cw else stretched_pulse_fs(tau_fs, init_gdd)
             w0_mm = max(_f(params.get("w0_mm"), 3.0), 1e-4)
             z0_mm = _f(params.get("z0_mm"), 0.0)
             m2 = max(_f(params.get("m2"), 1.0), 1.0)
@@ -935,7 +997,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                     q_s=q_init,
                     wavelength_nm=lam_nm,
                     energy_mj=e_mj,
-                    pulse_fs=tau_fs,
+                    pulse_fs=init_pulse,
                     m2=m2,
                     branch="main",
                     label=str(el.get("label", "Laser")),
@@ -945,9 +1007,11 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                     last_element_id=str(el.get("id", "")),
                     source_label=str(el.get("label", "Laser")),
                     tau0_fs=tau_fs,
-                    gdd_fs2=_f(params.get("initial_gdd_fs2"), 0.0),
-                    tod_fs3=_f(params.get("initial_tod_fs3"), 0.0),
+                    gdd_fs2=init_gdd,
+                    tod_fs3=init_tod,
                     b_integral_rad=0.0,
+                    cw=is_cw,
+                    power_mw=power_mw,
                 )
             )
 
@@ -956,7 +1020,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
 
     while queue and len(segments) < MAX_SEGMENTS:
         ray = queue.pop(0)
-        if ray.depth > MAX_DEPTH or ray.energy_mj <= 0.0:
+        if ray.depth > MAX_DEPTH or (not ray.cw and ray.energy_mj <= 0.0) or (ray.cw and ray.power_mw <= 0.0):
             continue
 
         ray_o = np.array([ray.x, ray.y], dtype=np.float64)
@@ -967,6 +1031,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         best_el: Optional[Dict[str, Any]] = None
         best_pt: Optional[np.ndarray] = None
         best_back_blocked: bool = False
+        best_offset_mm: float = 0.0
 
         for el in elements:
             el_id = str(el.get("id", ""))
@@ -974,12 +1039,13 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             hres = element_hit_geometry(ray_o, ray_d, el)
             if hres is not None:
-                t_cand, pt_cand, back_blk = hres
+                t_cand, pt_cand, back_blk, off_cand = hres
                 if best_t is None or t_cand < best_t:
                     best_t = t_cand
                     best_el = el
                     best_pt = pt_cand
                     best_back_blocked = back_blk
+                    best_offset_mm = off_cand
 
         # Check if reference beam or max_distance_mm terminates at free-space focus first
         t_bound = intersect_table_bounds(ray_o, ray_d, width_mm, height_mm)
@@ -1018,31 +1084,47 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             wt_min, ws_min = w2_t, w2_s
 
         i_peak, a0_seg = compute_peak_intensity_and_a0(
-            ray.energy_mj, ray.pulse_fs, wt_min, ws_min, ray.wavelength_nm
+            ray.energy_mj, ray.pulse_fs, wt_min, ws_min, ray.wavelength_nm,
+            cw=ray.cw, power_mw=ray.power_mw,
         )
 
-        # Free-space dispersion & B-integral (0 inside vacuum chamber; dry air otherwise)
-        mid_x = 0.5 * (float(ray_o[0]) + float(best_pt[0]))
-        mid_y = 0.5 * (float(ray_o[1]) + float(best_pt[1]))
-        in_vac = _point_in_any_chamber(mid_x, mid_y, elements)
+        # Free-space dispersion & B-integral strictly over air sub-intervals outside vacuum chambers
+        air_intervals = _segment_air_subintervals(ray_o, ray_d, seg_len, elements, ambient=ambient)
+        air_len = sum(b - a for a, b in air_intervals)
         seg_gdd = 0.0
         seg_tod = 0.0
         seg_b = 0.0
-        if not in_vac and seg_len > 1e-3:
+        if air_len > 1e-4:
             air_p = material_dispersion_props("air", ray.wavelength_nm)
-            seg_gdd = air_p["gvd_fs2_mm"] * seg_len
-            seg_tod = air_p["tod_fs3_mm"] * seg_len
-            if ray.pulse_fs < 1.0e6:
-                w_avg = max(0.5 * (w1_t + w2_t), 1e-4)
-                i_avg, _ = compute_peak_intensity_and_a0(
-                    ray.energy_mj, ray.pulse_fs, w_avg, max(0.5 * (w1_s + w2_s), 1e-4), ray.wavelength_nm
-                )
-                seg_b = (2.0 * math.pi / max(ray.wavelength_nm * 1e-7, 1e-9)) * air_p["n2_cm2_w"] * i_avg * (seg_len * 0.1)
+            seg_gdd = air_p["gvd_fs2_mm"] * air_len
+            seg_tod = air_p["tod_fs3_mm"] * air_len
+            if not ray.cw and ray.pulse_fs < 1.0e6 and air_p["n2_cm2_w"] > 0.0:
+                # Gouy-angle quadrature resolves even micrometer-scale internal focal waists exactly
+                e_j = max(ray.energy_mj, 0.0) * 1e-3
+                p_peak_w = 0.9394372786996513 * e_j / max(ray.pulse_fs * 1e-15, 1e-24)
+                lam_cm = max(ray.wavelength_nm * 1e-7, 1e-9)
+                lam_eff_mm = max(ray.m2, 1.0) * ray.wavelength_nm * 1e-6
+                z_rt = max(ray.q_t.imag, 1e-6)
+                s0_t = -ray.q_t.real
+                w0_t = math.sqrt(max(lam_eff_mm * z_rt / math.pi, 1e-18))
+                n_quad = 12
+                inv_area_int_mm = 0.0
+                for sa, sb in air_intervals:
+                    psi_a = math.atan2(sa - s0_t, z_rt)
+                    psi_b = math.atan2(sb - s0_t, z_rt)
+                    dpsi = (psi_b - psi_a) / n_quad
+                    for qi in range(n_quad):
+                        psi_m = psi_a + (qi + 0.5) * dpsi
+                        cos_p = max(math.cos(psi_m), 1e-9)
+                        s_m = s0_t + z_rt * math.tan(psi_m)
+                        ws_m = gaussian_radius_mm(ray.q_s + s_m, ray.wavelength_nm, ray.m2)
+                        inv_area_int_mm += (z_rt / (w0_t * max(ws_m, 1e-9) * cos_p)) * dpsi
+                seg_b = (40.0 * air_p["n2_cm2_w"] * p_peak_w / lam_cm) * inv_area_int_mm
 
         gdd_here = ray.gdd_fs2 + seg_gdd
         tod_here = ray.tod_fs3 + seg_tod
         b_here = ray.b_integral_rad + seg_b
-        tau_here = stretched_pulse_fs(ray.tau0_fs or ray.pulse_fs, gdd_here)
+        tau_here = ray.pulse_fs if ray.cw else stretched_pulse_fs(ray.tau0_fs or ray.pulse_fs, gdd_here)
 
         end_label = str(best_el.get("label", "")) if best_el is not None else "Free Boundary"
         end_id = str(best_el.get("id", "")) if best_el is not None else ""
@@ -1062,6 +1144,8 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             "wavelength_nm": float(ray.wavelength_nm),
             "m2": float(ray.m2),
             "energy_mj": float(ray.energy_mj),
+            "cw": bool(ray.cw),
+            "power_mw": round(float(ray.power_mw), 6),
             "branch": ray.branch,
             "from_id": str(ray.last_element_id or ""),
             "to_id": end_id,
@@ -1088,11 +1172,11 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         etype = str(best_el.get("type", ""))
         el_id = str(best_el.get("id", ""))
         el_label = str(best_el.get("label", el_id))
-        el_ang = float(best_el.get("angle_deg", 0.0))
+        el_ang = _f(best_el.get("angle_deg"), 0.0)
         n_hat = deg2vec(el_ang)
-        dia_mm = max(float(best_el.get("diameter_mm") or 25.4), 1.0)
-        ca_mm = max(float(best_el.get("clear_aperture_mm") or (0.9 * dia_mm)), 0.5)
-        lidt_val = max(float(best_el.get("lidt_j_cm2") or 1.0), 1e-9)
+        dia_mm = max(_f(best_el.get("diameter_mm"), 25.4), 1.0)
+        ca_mm = max(_f(best_el.get("clear_aperture_mm"), 0.9 * dia_mm), 0.5)
+        lidt_val = max(_f(best_el.get("lidt_j_cm2"), 1.0), 1e-9)
         params = best_el.get("params") or {}
         new_opl = ray.opl_mm + seg_len
 
@@ -1102,22 +1186,34 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         if etype in REFLECTIVE_TYPES and best_back_blocked:
             cos_back = float(np.clip(-np.dot(ray_d, n_hat), -1.0, 1.0))
             inc_deg = math.degrees(math.acos(cos_back))
+            i_back, _ = compute_peak_intensity_and_a0(
+                ray.energy_mj, tau_here, w2_t, w2_s, ray.wavelength_nm, cw=ray.cw, power_mw=ray.power_mw
+            )
             e_j = ray.energy_mj * 1e-3
-            f_norm = (2.0 * e_j) / (math.pi * max(w2_t * 0.1, 1e-7) * max(w2_s * 0.1, 1e-7))
+            f_norm = 0.0 if ray.cw else (2.0 * e_j) / (math.pi * max(w2_t * 0.1, 1e-7) * max(w2_s * 0.1, 1e-7))
+            cw_lim = max(_f(params.get("cw_lidt_w_cm2"), 1.0e6), 1.0)
+            lidt_pct_blk = (100.0 * i_back / cw_lim) if ray.cw else (100.0 * f_norm / lidt_val)
             hits.append({
                 "element_id": el_id,
                 "label": el_label,
                 "type": etype,
                 "branch": ray.branch,
+                "wavelength_nm": float(ray.wavelength_nm),
+                "cw": bool(ray.cw),
+                "power_mw": round(float(ray.power_mw), 6),
                 "x": round(float(best_pt[0]), 4),
                 "y": round(float(best_pt[1]), 4),
                 "inc_angle_deg": round(inc_deg, 3),
                 "beam_dia_mm": round(2.0 * w2_t, 4),
                 "ca_fill_pct": round(100.0 * (2.0 * w2_t) / ca_mm, 2),
                 "peak_fluence_j_cm2": float(f_norm),
+                "peak_irradiance_w_cm2": float(i_back),
                 "lidt_j_cm2": float(lidt_val),
-                "lidt_pct": round(100.0 * f_norm / lidt_val, 2),
+                "lidt_pct": round(lidt_pct_blk, 2),
                 "opl_mm": round(new_opl, 3),
+                "gdd_fs2": round(float(gdd_here), 2),
+                "b_integral_rad": round(float(b_here), 4),
+                "pulse_fs": round(float(tau_here), 3),
                 "status": "BLOCKED",
                 "notes": ["Blocked by opaque hatched mirror substrate back side (0% transmission)."],
             })
@@ -1131,51 +1227,75 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         inc_deg = math.degrees(math.acos(cos_theta))
         cos_proj = max(cos_theta, 1e-3)
 
-        # Projected footprint & clear-aperture clipping check
+        # Projected footprint & clear-aperture clipping check (includes decentered impact offset + sagittal width)
         beam_dia_mm = 2.0 * w2_t
-        proj_dia_mm = beam_dia_mm / cos_proj
-        ca_fill_pct = 100.0 * proj_dia_mm / ca_mm
+        proj_dia_mm = max(beam_dia_mm / cos_proj, 2.0 * w2_s)
+        eff_dia_mm = proj_dia_mm + 2.0 * abs(best_offset_mm)
+        ca_fill_pct = 100.0 * eff_dia_mm / ca_mm
 
-        # Oblique-incidence surface peak fluence (J/cm^2)
-        e_j = max(ray.energy_mj, 0.0) * 1e-3
-        fluence_surf = (2.0 * e_j * cos_theta) / (
-            math.pi * max(w2_t * 0.1, 1e-8) * max(w2_s * 0.1, 1e-8)
+        # Oblique-incidence surface peak fluence (pulsed J/cm^2) & irradiance (CW/peak W/cm^2)
+        i_norm, _ = compute_peak_intensity_and_a0(
+            ray.energy_mj, tau_here, w2_t, w2_s, ray.wavelength_nm, cw=ray.cw, power_mw=ray.power_mw
         )
-        lidt_pct = 100.0 * fluence_surf / lidt_val
+        irrad_surf = i_norm * cos_theta
+        if ray.cw:
+            fluence_surf = 0.0
+            cw_lim = max(_f(params.get("cw_lidt_w_cm2"), 1.0e4 if etype == "camera" else 1.0e6), 1.0)
+            lidt_pct = 100.0 * irrad_surf / cw_lim
+        else:
+            e_j = max(ray.energy_mj, 0.0) * 1e-3
+            fluence_surf = (2.0 * e_j * cos_theta) / (
+                math.pi * max(w2_t * 0.1, 1e-8) * max(w2_s * 0.1, 1e-8)
+            )
+            lidt_pct = 100.0 * fluence_surf / lidt_val
 
         status = "OK"
-        if ca_fill_pct > 100.0:
-            clip_frac = math.exp(-2.0 / max((proj_dia_mm / ca_mm) ** 2, 1e-9))
-            notes.append(
-                f"Clear-aperture clipping: projected 1/e² footprint {proj_dia_mm:.2f} mm > CA {ca_mm:.1f} mm "
-                f"({100.0 * clip_frac:.2f}% wing energy clipped)."
-            )
-            status = "DANGER" if ca_fill_pct >= 125.0 else "WARN"
+        if ca_fill_pct > 75.0:
+            clip_frac = math.exp(-2.0 / max((eff_dia_mm / ca_mm) ** 2, 1e-9))
+            if ca_fill_pct > 100.0:
+                notes.append(
+                    f"Clear-aperture clipping: effective footprint {eff_dia_mm:.2f} mm > CA {ca_mm:.1f} mm "
+                    f"({100.0 * clip_frac:.2f}% wing energy clipped)."
+                )
+                status = "DANGER" if ca_fill_pct >= 125.0 else "WARN"
+            else:
+                notes.append(
+                    f"Tight clear-aperture margin: footprint fills {ca_fill_pct:.1f}% of CA {ca_mm:.1f} mm "
+                    f"(recommended <= 75% to avoid diffraction rings)."
+                )
+                if status == "OK":
+                    status = "WARN"
 
         if lidt_pct >= 100.0:
-            notes.append(
-                f"LIDT exceeded: peak fluence {fluence_surf:.3g} J/cm² is {lidt_pct:.1f}% of {lidt_val:.3g} J/cm² threshold."
-            )
+            if ray.cw:
+                notes.append(
+                    f"CW irradiance limit exceeded: {irrad_surf:.3g} W/cm² ({lidt_pct:.1f}% of CW threshold)."
+                )
+            else:
+                notes.append(
+                    f"LIDT exceeded: peak fluence {fluence_surf:.3g} J/cm² is {lidt_pct:.1f}% of {lidt_val:.3g} J/cm² threshold."
+                )
             status = "DANGER"
         elif lidt_pct >= 50.0:
-            notes.append(
-                f"Elevated fluence: {fluence_surf:.3g} J/cm² ({lidt_pct:.1f}% of LIDT)."
-            )
+            if ray.cw:
+                notes.append(f"Elevated CW irradiance: {irrad_surf:.3g} W/cm² ({lidt_pct:.1f}% of CW limit).")
+            else:
+                notes.append(f"Elevated fluence: {fluence_surf:.3g} J/cm² ({lidt_pct:.1f}% of LIDT).")
             if status == "OK":
                 status = "WARN"
 
         # Unidirectional Faraday isolator check (blocks reverse cat's-eye return beam)
         if etype == "filter" and params.get("is_isolator"):
-            fwd_deg = float(params.get("forward_angle_deg", 0.0))
+            fwd_deg = _f(params.get("forward_angle_deg"), 0.0)
             fwd_vec = deg2vec(fwd_deg)
             if float(np.dot(ray_d, fwd_vec)) < 0.0:
                 status = "BLOCKED"
-                iso_db = float(params.get("isolation_db", 35.0))
+                iso_db = _f(params.get("isolation_db"), 35.0)
                 notes.append(f"Reverse return beam rejected by Faraday isolator ({iso_db:.0f} dB cat's-eye protection).")
 
         # OAP off-axis alignment check
         if etype == "oap":
-            oaa_nom = float(params.get("oaa_deg", 90.0))
+            oaa_nom = _f(params.get("oaa_deg"), 90.0)
             actual_defl = 2.0 * inc_deg
             if abs(actual_defl - oaa_nom) > 1.5:
                 notes.append(
@@ -1224,7 +1344,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 el_gdd = mprops["gvd_fs2_mm"] * path_mm
             if params.get("tod_fs3") is None:
                 el_tod = mprops["tod_fs3_mm"] * path_mm
-            if tau_here < 1.0e6 and path_mm > 1e-4 and mprops["n2_cm2_w"] > 0.0:
+            if not ray.cw and tau_here < 1.0e6 and path_mm > 1e-4 and mprops["n2_cm2_w"] > 0.0:
                 i_loc, _ = compute_peak_intensity_and_a0(ray.energy_mj, tau_here, w2_t, w2_s, ray.wavelength_nm)
                 el_b = (2.0 * math.pi / max(ray.wavelength_nm * 1e-7, 1e-9)) * mprops["n2_cm2_w"] * i_loc * (path_mm * 0.1)
 
@@ -1232,27 +1352,39 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         tod_after = tod_here + el_tod
         b_after = b_here + el_b
         tau0_eff = ray.tau0_fs or ray.pulse_fs
-        tau_after = stretched_pulse_fs(tau0_eff, gdd_after)
+        tau_after = tau_here if ray.cw else stretched_pulse_fs(tau0_eff, gdd_after)
 
-        if b_after >= 1.0 and el_b > 0.05:
-            sev_tag = "High nonlinear B-integral" if b_after >= 3.0 else "Elevated B-integral"
-            notes.append(
-                f"{sev_tag}: cumulative B = {b_after:.2f} rad (delta +{el_b:.2f} rad in {params.get('material', 'fused_silica')}; self-focusing risk >= 1 rad)."
-            )
-            if status == "OK":
-                status = "WARN"
+        if not ray.cw and b_after >= 1.0 and (el_b > 0.01 or seg_b > 0.01):
+            src_med = params.get("material", "fused_silica") if el_b >= seg_b else "air path"
+            if b_after >= 3.0:
+                notes.append(
+                    f"DANGER High nonlinear B-integral: cumulative B = {b_after:.2f} rad "
+                    f"(delta +{el_b + seg_b:.2f} rad in {src_med}; severe self-focusing >= 3 rad)."
+                )
+                status = "DANGER"
+            else:
+                notes.append(
+                    f"Elevated B-integral: cumulative B = {b_after:.2f} rad "
+                    f"(delta +{el_b + seg_b:.2f} rad in {src_med}; self-focusing risk >= 1 rad)."
+                )
+                if status == "OK":
+                    status = "WARN"
 
         hits.append({
             "element_id": el_id,
             "label": el_label,
             "type": etype,
             "branch": ray.branch,
+            "wavelength_nm": float(ray.wavelength_nm),
+            "cw": bool(ray.cw),
+            "power_mw": round(float(ray.power_mw), 6),
             "x": round(float(best_pt[0]), 4),
             "y": round(float(best_pt[1]), 4),
             "inc_angle_deg": round(inc_deg, 3),
             "beam_dia_mm": round(beam_dia_mm, 4),
             "ca_fill_pct": round(ca_fill_pct, 2),
             "peak_fluence_j_cm2": float(fluence_surf),
+            "peak_irradiance_w_cm2": float(irrad_surf),
             "lidt_j_cm2": float(lidt_val),
             "lidt_pct": round(lidt_pct, 2),
             "opl_mm": round(new_opl, 3),
@@ -1274,11 +1406,12 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         if etype in ("flat_mirror", "deformable_mirror"):
             k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
             out_deg = normalize_angle_deg(vec2deg(k_out))
-            refl = float(params.get("reflectivity_pct", 99.5)) / 100.0
+            refl = _f(params.get("reflectivity_pct"), 99.5) / 100.0
             f_val = best_el.get("focal_length_mm")
-            if f_val is not None and abs(float(f_val)) > 1e-6:
-                qt_out = apply_focusing_power(q2_t, float(f_val) * cos_proj)
-                qs_out = apply_focusing_power(q2_s, float(f_val) / cos_proj)
+            if f_val is not None and abs(_f(f_val, 0.0)) > 1e-6:
+                fv = _f(f_val, 0.0)
+                qt_out = apply_focusing_power(q2_t, fv * cos_proj)
+                qs_out = apply_focusing_power(q2_s, fv / cos_proj)
             else:
                 qt_out, qs_out = q2_t, q2_s
             queue.append(BeamRay(
@@ -1288,12 +1421,13 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                cw=ray.cw, power_mw=ray.power_mw * refl,
             ))
 
         elif etype == "hole_mirror":
             k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
             out_deg = normalize_angle_deg(vec2deg(k_out))
-            refl = float(params.get("reflectivity_pct", 99.5)) / 100.0
+            refl = _f(params.get("reflectivity_pct"), 99.5) / 100.0
             hole_d = float(np.clip(_f(params.get("hole_dia_mm"), 12.0), 0.5, dia_mm * 0.9))
             r_h = 0.5 * hole_d * cos_proj
             f_core = 1.0 - math.exp(-2.0 * ((r_h / max(w2_t, 1e-6)) ** 2))
@@ -1310,6 +1444,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                     label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                     last_element_id=el_id, source_label=el_label,
                     tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                    cw=ray.cw, power_mw=ray.power_mw * refl * f_ann,
                 ))
             # Transmitted central core branch through hole
             if f_core > 1e-4:
@@ -1325,13 +1460,14 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                     label=f"{el_label} Core", opl_mm=new_opl, depth=ray.depth + 1,
                     last_element_id=el_id, source_label=el_label,
                     tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                    cw=ray.cw, power_mw=ray.power_mw * f_core,
                 ))
 
         elif etype == "grating":
             n_lpmm = max(_f(params.get("groove_density_lpmm"), 1200.0), 10.0)
             d_nm = 1.0e6 / n_lpmm
             order_m = int(round(_f(params.get("order"), -1)))
-            refl = float(params.get("reflectivity_pct", 90.0)) / 100.0
+            refl = _f(params.get("reflectivity_pct"), 90.0) / 100.0
             k_back = -ray_d
             sin_a = float(np.dot(k_back, t_hat))
             cos_a = max(float(np.dot(k_back, n_hat)), 1e-6)
@@ -1349,7 +1485,8 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             qt_out = (mag_t * mag_t) * q2_t
             qs_out = q2_s
 
-            # Treacy grating-pair negative GDD when arriving from a matched parallel grating
+            # Single-pass Treacy grating-pair negative GDD & positive TOD (Treacy 1969)
+            # At parallel grating G2, inter-grating diffraction angle theta_d equals G2 incidence angle alpha_2 (cos_a, sin_a).
             gdd_grating = gdd_after
             tod_grating = tod_after
             treacy_note = ""
@@ -1357,6 +1494,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 ray.prev_grating_d_nm is not None
                 and abs(ray.prev_grating_d_nm - d_nm) / d_nm < 0.02
                 and order_m != 0
+                and abs(order_m) == abs(ray.prev_grating_order or order_m)
                 and seg_len > 1.0
             ):
                 lam_um = ray.wavelength_nm * 1e-3
@@ -1365,14 +1503,14 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 c_um_fs = 0.299792458
                 gdd_pair = -(
                     (order_m ** 2) * (lam_um ** 3) * l_um
-                ) / (2.0 * math.pi * (c_um_fs ** 2) * (d_um ** 2) * max(cos_b ** 2, 1e-4))
+                ) / (2.0 * math.pi * (c_um_fs ** 2) * (d_um ** 2) * max(cos_a ** 2, 1e-4))
                 tod_pair = -gdd_pair * (3.0 * lam_um / (2.0 * math.pi * c_um_fs)) * (
-                    1.0 + (lam_um / d_um) * (sin_b / max(cos_b ** 2, 1e-4))
+                    1.0 + (order_m * lam_um / d_um) * (sin_a / max(cos_a ** 2, 1e-4))
                 )
                 gdd_grating += gdd_pair
                 tod_grating += tod_pair
                 treacy_note = f" | Treacy pair GDD {gdd_pair:+.0f} fs² (L={seg_len:.1f} mm)"
-            tau_grating = stretched_pulse_fs(tau0_eff, gdd_grating)
+            tau_grating = tau_after if ray.cw else stretched_pulse_fs(tau0_eff, gdd_grating)
             hits[-1]["gdd_fs2"] = round(float(gdd_grating), 2)
             hits[-1]["pulse_fs"] = round(float(tau_grating), 3)
             hits[-1]["notes"].append(
@@ -1388,6 +1526,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 tau0_fs=tau0_eff, gdd_fs2=gdd_grating, tod_fs3=tod_grating, b_integral_rad=b_after,
                 prev_grating_d_nm=None if ray.prev_grating_d_nm is not None else d_nm,
                 prev_grating_order=None if ray.prev_grating_d_nm is not None else order_m,
+                cw=ray.cw, power_mw=ray.power_mw * refl,
             ))
 
         elif etype == "prism":
@@ -1395,7 +1534,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             apex_rad = math.radians(apex_deg)
             mat_name = str(params.get("material") or "fused_silica")
             deflect_sign = 1.0 if _f(params.get("deflect_sign"), 1.0) >= 0 else -1.0
-            tr = float(params.get("transmission_pct", 98.0)) / 100.0
+            tr = _f(params.get("transmission_pct"), 98.0) / 100.0
             mprops = material_dispersion_props(mat_name, ray.wavelength_nm)
             n_idx = mprops["n"]
             sin_half = n_idx * math.sin(0.5 * apex_rad)
@@ -1416,13 +1555,14 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                cw=ray.cw, power_mw=ray.power_mw * tr,
             ))
 
         elif etype == "focusing_mirror":
             k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
             out_deg = normalize_angle_deg(vec2deg(k_out))
-            refl = float(params.get("reflectivity_pct", 99.5)) / 100.0
-            f_nom = float(best_el.get("focal_length_mm") or params.get("focal_length_mm") or 500.0)
+            refl = _f(params.get("reflectivity_pct"), 99.5) / 100.0
+            f_nom = _f(best_el.get("focal_length_mm") or params.get("focal_length_mm"), 500.0)
             ft = f_nom * cos_proj
             fs = f_nom / cos_proj
             qt_out = apply_focusing_power(q2_t, ft)
@@ -1438,13 +1578,14 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                cw=ray.cw, power_mw=ray.power_mw * refl,
             ))
 
         elif etype == "oap":
             k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
             out_deg = normalize_angle_deg(vec2deg(k_out))
-            refl = float(params.get("reflectivity_pct", 99.0)) / 100.0
-            efl = float(params.get("efl_mm") or best_el.get("focal_length_mm") or 300.0)
+            refl = _f(params.get("reflectivity_pct"), 99.0) / 100.0
+            efl = _f(params.get("efl_mm") or best_el.get("focal_length_mm"), 300.0)
             # Stigmatic off-axis parabolic focusing (f_t = f_s = EFL at design vertex)
             qt_out = apply_focusing_power(q2_t, efl)
             qs_out = apply_focusing_power(q2_s, efl)
@@ -1455,11 +1596,12 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                cw=ray.cw, power_mw=ray.power_mw * refl,
             ))
 
         elif etype == "lens":
-            f_lens = float(best_el.get("focal_length_mm") or params.get("efl_mm") or 100.0)
-            tr = float(params.get("transmission_pct", 99.0)) / 100.0
+            f_lens = _f(best_el.get("focal_length_mm") or params.get("efl_mm"), 100.0)
+            tr = _f(params.get("transmission_pct"), 99.0) / 100.0
             qt_out = apply_focusing_power(q2_t, f_lens)
             qs_out = apply_focusing_power(q2_s, f_lens)
             queue.append(BeamRay(
@@ -1469,11 +1611,12 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                cw=ray.cw, power_mw=ray.power_mw * tr,
             ))
 
         elif etype == "beamsplitter":
-            r_pct = float(params.get("R_pct", 50.0))
-            t_pct = float(params.get("T_pct", max(0.0, 100.0 - r_pct)))
+            r_pct = _f(params.get("R_pct"), 50.0)
+            t_pct = _f(params.get("T_pct"), max(0.0, 100.0 - r_pct))
             primary_port = str(params.get("primary_port", "T" if t_pct >= r_pct else "R")).upper()
 
             # Effective normal opposing incoming ray so BS works cleanly on both forward & return passes
@@ -1498,6 +1641,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                     opl_mm=new_opl, depth=ray.depth + 1,
                     last_element_id=el_id, source_label=el_label,
                     tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                    cw=ray.cw, power_mw=ray.power_mw * (t_pct / 100.0),
                 ))
             if r_pct > 0.01:
                 queue.append(BeamRay(
@@ -1509,31 +1653,36 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                     opl_mm=new_opl, depth=ray.depth + 1,
                     last_element_id=el_id, source_label=el_label,
                     tau0_fs=tau0_eff, gdd_fs2=gdd_here, tod_fs3=tod_here, b_integral_rad=b_here,
+                    cw=ray.cw, power_mw=ray.power_mw * (r_pct / 100.0),
                 ))
 
         elif etype in ("filter", "etalon", "aperture"):
-            tr = float(params.get("transmission_pct", 95.0 if etype in ("filter", "etalon") else 100.0)) / 100.0
+            tr = _f(params.get("transmission_pct"), 95.0 if etype in ("filter", "etalon") else 100.0) / 100.0
             out_pulse_fs = tau_after
             out_tau0_fs = tau0_eff
             # Narrowband spectral bandpass / etalon filtering of broadband ultrafast pulses
             if filter_audit is not None:
                 fwhm_eff = max(float(filter_audit["fwhm_eff_nm"]), 1e-4)
                 tr *= float(filter_audit["trans_factor"])
-                bw_pulse_nm = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * max(tau0_eff, 0.1))
-                if fwhm_eff < bw_pulse_nm:
-                    tr *= fwhm_eff / bw_pulse_nm
-                    out_tau0_fs = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * fwhm_eff)
-                    out_pulse_fs = stretched_pulse_fs(out_tau0_fs, gdd_after)
+                if not ray.cw:
+                    bw_pulse_nm = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * max(tau0_eff, 0.1))
+                    if fwhm_eff < bw_pulse_nm:
+                        tr *= fwhm_eff / bw_pulse_nm
+                        out_tau0_fs = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * fwhm_eff)
+                        out_pulse_fs = stretched_pulse_fs(out_tau0_fs, gdd_after)
             qt_out, qs_out = q2_t, q2_s
-            # Hard aperture clips Gaussian mode radius if 2w > CA
-            if etype == "aperture" and (2.0 * w2_t) > ca_mm:
-                w_clipped = 0.5 * ca_mm
-                lam_eff_mm = ray.m2 * ray.wavelength_nm * 1e-6
-                inv_r = (1.0 / q2_t).real
-                inv_im = -lam_eff_mm / (math.pi * max(w_clipped ** 2, 1e-8))
-                qt_out = 1.0 / complex(inv_r, inv_im)
-                qs_out = qt_out
-                tr *= 1.0 - math.exp(-2.0 * ((0.5 * ca_mm / max(w2_t, 1e-6)) ** 2))
+            # Smooth Gaussian aperture clipping transmission; hard mode-radius clip when 2w > CA
+            if etype == "aperture":
+                ap_ratio = (2.0 * w2_t) / max(ca_mm, 1e-6)
+                if ap_ratio > 0.7:
+                    tr *= 1.0 - math.exp(-2.0 * ((0.5 * ca_mm / max(w2_t, 1e-6)) ** 2))
+                if ap_ratio > 1.0:
+                    w_clipped = 0.5 * ca_mm
+                    lam_eff_mm = ray.m2 * ray.wavelength_nm * 1e-6
+                    inv_r = (1.0 / q2_t).real
+                    inv_im = -lam_eff_mm / (math.pi * max(w_clipped ** 2, 1e-8))
+                    qt_out = 1.0 / complex(inv_r, inv_im)
+                    qs_out = qt_out
             queue.append(BeamRay(
                 x=hx, y=hy, dir_deg=ray.dir_deg, q_t=qt_out, q_s=qs_out,
                 wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * tr,
@@ -1541,6 +1690,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
                 tau0_fs=out_tau0_fs, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                cw=ray.cw, power_mw=ray.power_mw * tr,
             ))
 
     # --- Build 240-Point Continuous Axial Profile w(z) & Fluence(z) Along Main Beam ---
@@ -1562,18 +1712,21 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 qs_z = s_ray.q_s + float(ds)
                 wt_z = gaussian_radius_mm(qt_z, s_ray.wavelength_nm, s_ray.m2)
                 ws_z = gaussian_radius_mm(qs_z, s_ray.wavelength_nm, s_ray.m2)
-                fl_z = (2.0 * e_j) / (math.pi * max(wt_z * 0.1, 1e-8) * max(ws_z * 0.1, 1e-8))
+                fl_z = 0.0 if s_ray.cw else (2.0 * e_j) / (math.pi * max(wt_z * 0.1, 1e-8) * max(ws_z * 0.1, 1e-8))
+                irrad_z = (2.0 * max(s_ray.power_mw, 0.0) * 1e-3) / (math.pi * max(wt_z * 0.1, 1e-8) * max(ws_z * 0.1, 1e-8)) if s_ray.cw else 0.0
                 lbl_here = s_target if idx_pt == len(ds_arr) - 1 else s_ray.source_label
                 profile.append({
                     "z_mm": round(z_cursor + float(ds), 3),
                     "w_mm": round(wt_z, 6),
                     "fluence_j_cm2": float(fl_z),
+                    "irradiance_w_cm2": float(irrad_z),
+                    "cw": bool(s_ray.cw),
                     "element_label": lbl_here,
                 })
             z_cursor += s_len
 
     # --- Build Bill of Materials (BOM) & Safety Table ---
-    # Index worst/primary hit per element_id
+    # Index worst hit per element_id (highest severity always wins; main branch only breaks ties)
     status_rank = {"OK": 0, "WARN": 1, "DANGER": 2, "BLOCKED": 3}
     hits_by_el: Dict[str, Dict[str, Any]] = {}
     for h in hits:
@@ -1581,7 +1734,11 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         prev = hits_by_el.get(eid)
         if prev is None or (
             status_rank.get(h["status"], 0) > status_rank.get(prev["status"], 0)
-            or (h["branch"] == "main" and prev["branch"] != "main")
+            or (
+                status_rank.get(h["status"], 0) == status_rank.get(prev["status"], 0)
+                and h["branch"] == "main"
+                and prev["branch"] != "main"
+            )
         ):
             hits_by_el[eid] = h
 
@@ -1600,17 +1757,28 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             efl = (el.get("params") or {}).get("efl_mm")
 
         h_rec = hits_by_el.get(eid)
+        b_irrad = 0.0
+        b_cw = False
         if etype == "laser_source":
-            w0_src = max(_f((el.get("params") or {}).get("w0_mm"), 3.0), 1e-4)
-            e_src_j = max(_f((el.get("params") or {}).get("energy_mj"), 1.0), 1e-12) * 1e-3
-            fl_src = (2.0 * e_src_j) / (math.pi * max(w0_src * 0.1, 1e-7) ** 2)
+            sp = el.get("params") or {}
+            w0_src = max(_f(sp.get("w0_mm"), 3.0), 1e-4)
+            is_cw_el = bool(sp.get("cw")) or (sp.get("power_mw") is not None and _f(sp.get("pulse_fs"), 50.0) >= 1.0e8)
+            if is_cw_el:
+                pw_w = max(_f(sp.get("power_mw"), 1.0), 0.0) * 1e-3
+                b_fl = 0.0
+                b_irrad = (2.0 * pw_w) / (math.pi * max(w0_src * 0.1, 1e-7) ** 2)
+                b_cw = True
+            else:
+                e_src_j = max(_f(sp.get("energy_mj"), 1.0), 1e-12) * 1e-3
+                b_fl = float((2.0 * e_src_j) / (math.pi * max(w0_src * 0.1, 1e-7) ** 2))
             b_dia = round(2.0 * w0_src, 4)
-            b_fl = float(fl_src)
             b_lidt_pct = 0.0
             b_stat = "OK"
         elif h_rec is not None:
             b_dia = h_rec["beam_dia_mm"]
             b_fl = h_rec["peak_fluence_j_cm2"]
+            b_irrad = float(h_rec.get("peak_irradiance_w_cm2", 0.0))
+            b_cw = bool(h_rec.get("cw", False))
             b_lidt_pct = h_rec["lidt_pct"]
             b_stat = h_rec["status"]
         else:
@@ -1629,9 +1797,11 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             "angle_deg": round(normalize_angle_deg(eang), 2),
             "diameter_mm": round(edia, 2),
             "ca_mm": round(eca, 2),
-            "focal_length_mm": round(float(efl), 2) if efl is not None else None,
+            "focal_length_mm": round(_f(efl, 0.0), 2) if efl is not None else None,
             "beam_dia_mm": b_dia,
             "fluence_j_cm2": b_fl,
+            "irradiance_w_cm2": b_irrad,
+            "cw": b_cw,
             "lidt_pct": b_lidt_pct,
             "status": b_stat,
             "part_hint": str((el.get("params") or {}).get("part_hint") or PART_HINTS.get(etype, "Optical Component")),
@@ -1662,7 +1832,11 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
     main_segs = [s for s in segments if s["branch"] == "main"]
     last_main = main_segs[-1] if main_segs else (eval_segs[-1] if eval_segs else None)
     src_el = next((e for e in elements if e.get("type") == "laser_source"), None)
-    init_pulse_fs = _f((src_el.get("params") or {}).get("pulse_fs"), 1.0e9) if src_el else 0.0
+    src_p = (src_el.get("params") or {}) if src_el else {}
+    is_cw_src = bool(src_p.get("cw")) or (src_p.get("power_mw") is not None and _f(src_p.get("pulse_fs"), 50.0) >= 1.0e8)
+    tl_pulse_fs = _f(src_p.get("pulse_fs"), 1.0e9) if src_el else 0.0
+    src_init_gdd = _f(src_p.get("initial_gdd_fs2"), 0.0) if src_el else 0.0
+    init_pulse_fs = tl_pulse_fs if is_cw_src else stretched_pulse_fs(tl_pulse_fs, src_init_gdd)
     total_gdd_fs2 = float(last_main.get("gdd_fs2", 0.0)) if last_main else 0.0
     total_tod_fs3 = float(last_main.get("tod_fs3", 0.0)) if last_main else 0.0
     output_pulse_fs = float(last_main.get("pulse_fs", init_pulse_fs)) if last_main else init_pulse_fs
@@ -1675,9 +1849,11 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         "min_waist_um": round(float(min_waist_um), 4),
         "max_intensity_w_cm2": float(max_int),
         "max_a0": round(float(max_a0), 5),
+        "cw": bool(is_cw_src),
         "total_gdd_fs2": round(total_gdd_fs2, 2),
         "total_tod_fs3": round(total_tod_fs3, 2),
         "initial_pulse_fs": round(init_pulse_fs, 3),
+        "transform_limited_pulse_fs": round(tl_pulse_fs, 3),
         "output_pulse_fs": round(output_pulse_fs, 3),
         "max_b_integral_rad": round(max_b_rad, 4),
         "warnings_count": int(warn_cnt),
@@ -1723,9 +1899,9 @@ def render_focal_psf_preview(
     c_com = _f(hit.get("coma_rad") if hit.get("coma_rad") is not None else params.get("coma_rad"), -0.30)
     c_sph = _f(hit.get("spherical_rad") if hit.get("spherical_rad") is not None else params.get("spherical_rad"), 0.25)
 
-    wl_nm = float(hit.get("wavelength_nm") or params.get("wavelength_nm") or 800.0)
-    f_mm = abs(float(el.get("focal_length_mm") or params.get("efl_mm") or 200.0))
-    d_eff_mm = float(hit.get("beam_dia_mm") or el.get("clear_aperture_mm") or el.get("diameter_mm") or 25.0)
+    wl_nm = _f(hit.get("wavelength_nm") or params.get("wavelength_nm"), 800.0)
+    f_mm = abs(_f(el.get("focal_length_mm") or params.get("efl_mm"), 200.0))
+    d_eff_mm = _f(hit.get("beam_dia_mm") or el.get("clear_aperture_mm") or el.get("diameter_mm"), 25.0)
     d_eff_mm = max(d_eff_mm, 0.5)
     f_num = f_mm / d_eff_mm
     airy_um = 1.22 * (wl_nm * 1e-3) * f_num  # 1.22 * lambda(um) * f/#

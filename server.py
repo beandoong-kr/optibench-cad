@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.1 — Precision Optical Bench CAD Backend Server
+OptiBench CAD v1.5 — Precision Optical Bench CAD Backend Server
 ================================================================
 Zero external web-framework dependencies (Python stdlib ThreadingHTTPServer).
 Default endpoint: http://127.0.0.1:8785
@@ -9,7 +9,7 @@ API Endpoints:
   GET  /                         -> static/index.html
   GET  /static/<file>            -> static assets (CSS/JS)
   GET  /api/health               -> backend health & module availability
-  GET  /api/presets              -> 4 standard textbook optical bench presets
+  GET  /api/presets              -> 6 standard textbook optical bench presets
   GET  /api/live-scene           -> current live scene (with ?since=<ver> for MCP sync)
   POST /api/live-scene           -> push updated live scene (browser or MCP server)
   POST /api/copilot              -> natural-language optical design & physics verification
@@ -24,6 +24,7 @@ API Endpoints:
 from __future__ import annotations
 
 import copy
+import importlib.resources as importlib_resources
 import json
 import mimetypes
 import os
@@ -38,12 +39,29 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
+
+
+def _resolve_static_dir() -> Path:
+    local = BASE_DIR / "static"
+    if (local / "index.html").is_file():
+        return local
+    try:
+        pkg_dir = Path(str(importlib_resources.files("optibench_cad_static")))
+        if (pkg_dir / "index.html").is_file():
+            return pkg_dir
+    except Exception:
+        pass
+    return local
+
+
+STATIC_DIR = _resolve_static_dir()
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 HOST = os.environ.get("OPTIBENCH_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OPTIBENCH_PORT", "8785"))
+MAX_POST_BYTES = 2 * 1024 * 1024  # 2 MiB JSON request cap
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _LIVE_LOCK = threading.Lock()
 _LIVE_STATE: Dict[str, Any] = {
@@ -137,11 +155,83 @@ def _load_presets() -> List[Dict[str, Any]]:
     return normalized
 
 
+class _PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body exceeds MAX_POST_BYTES."""
+
+
 class CadHandler(BaseHTTPRequestHandler):
-    server_version = "OptiBench-CAD/1.0"
+    server_version = "OptiBench-CAD/1.5"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return  # silent access log
+
+    def _allowed_hostnames(self) -> set[str]:
+        allowed = set(LOOPBACK_HOSTS)
+        try:
+            srv_host = str(self.server.server_address[0]).strip().lower()
+            if srv_host and srv_host not in ("0.0.0.0", "::"):
+                allowed.add(srv_host)
+        except Exception:
+            pass
+        return allowed
+
+    def _server_port(self) -> int:
+        try:
+            return int(self.server.server_address[1])
+        except Exception:
+            return PORT
+
+    def _check_host_header(self) -> bool:
+        """Protect against DNS rebinding by allowing only local/bound Host headers."""
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if not host_hdr:
+            return True
+        try:
+            parsed = urllib.parse.urlsplit(f"//{host_hdr}")
+            hostname = (parsed.hostname or "").lower()
+        except Exception:
+            hostname = ""
+        if hostname not in self._allowed_hostnames():
+            self._send_json({"ok": False, "error": "Forbidden Host header"}, 403)
+            return False
+        return True
+
+    def _check_post_security(self) -> bool:
+        """Enforce localhost Origin, Sec-Fetch-Site, and application/json Content-Type on POST."""
+        if not self._check_host_header():
+            return False
+        sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_site == "cross-site":
+            self._send_json({"ok": False, "error": "Cross-site POST requests are forbidden"}, 403)
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            if origin.lower() == "null":
+                self._send_json({"ok": False, "error": "Null Origin POST requests are forbidden"}, 403)
+                return False
+            try:
+                p_org = urllib.parse.urlparse(origin)
+                org_host = (p_org.hostname or "").lower()
+                org_port = p_org.port
+            except Exception:
+                org_host, org_port = "", None
+            if (
+                p_org.scheme not in ("http", "https")
+                or org_host not in self._allowed_hostnames()
+                or (org_port is not None and org_port != self._server_port())
+            ):
+                self._send_json({"ok": False, "error": "Cross-origin POST requests are forbidden"}, 403)
+                return False
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json({"ok": False, "error": "Content-Type must be application/json"}, 415)
+            return False
+        return True
+
+    def _send_error_json(self, exc: Exception, status: int = 500) -> None:
+        if os.environ.get("OPTIBENCH_DEBUG") == "1":
+            traceback.print_exc(file=sys.stderr)
+        self._send_json({"ok": False, "error": str(exc)}, status)
 
     def _send_bytes(
         self,
@@ -153,6 +243,7 @@ class CadHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         if download_name:
             self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
         self.send_header("Content-Length", str(len(data)))
@@ -164,13 +255,26 @@ class CadHandler(BaseHTTPRequestHandler):
         self._send_bytes(raw, "application/json; charset=utf-8", status=status)
 
     def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or "0")
-        if length <= 0:
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if length < 0:
+            raise ValueError("Negative Content-Length header")
+        if length > MAX_POST_BYTES:
+            raise _PayloadTooLargeError(f"Request payload exceeds {MAX_POST_BYTES} byte limit")
+        if length == 0:
             return {}
-        raw = self.rfile.read(min(length, 16 * 1024 * 1024))
-        return json.loads(raw.decode("utf-8"))
+        raw = self.rfile.read(length)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON request body must be an object")
+        return data
 
     def do_GET(self) -> None:
+        if not self._check_host_header():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -187,7 +291,7 @@ class CadHandler(BaseHTTPRequestHandler):
             try:
                 root_res = STATIC_DIR.resolve()
                 target = (STATIC_DIR / rel).resolve()
-                if not str(target).startswith(str(root_res)) or not target.is_file():
+                if not target.is_relative_to(root_res) or not target.is_file():
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
                 ctype, _ = mimetypes.guess_type(str(target))
@@ -199,7 +303,7 @@ class CadHandler(BaseHTTPRequestHandler):
                     ctype = "image/svg+xml; charset=utf-8"
                 self._send_bytes(target.read_bytes(), ctype or "application/octet-stream")
             except Exception as exc:
-                self._send_json({"error": str(exc)}, 500)
+                self._send_error_json(exc, 500)
             return
 
         if path == "/api/health":
@@ -218,8 +322,9 @@ class CadHandler(BaseHTTPRequestHandler):
                 codex_ready = False
             self._send_json({
                 "ok": True,
-                "app": "OptiBench CAD v1.1",
-                "port": PORT,
+                "app": "OptiBench CAD v1.5",
+                "version": "1.5.0",
+                "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,
             })
@@ -229,7 +334,7 @@ class CadHandler(BaseHTTPRequestHandler):
             try:
                 self._send_json({"presets": _load_presets()})
             except Exception as exc:
-                self._send_json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         if path == "/api/live-scene":
@@ -247,19 +352,24 @@ class CadHandler(BaseHTTPRequestHandler):
                         pass
                 self._send_json({"changed": True, **snap})
             except Exception as exc:
-                self._send_json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if not self._check_post_security():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
         try:
             body = self._read_json_body()
+        except _PayloadTooLargeError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 413)
+            return
         except Exception as exc:
-            self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+            self._send_json({"ok": False, "error": f"Invalid JSON body: {exc}"}, 400)
             return
 
         if path == "/api/live-scene":
@@ -275,7 +385,7 @@ class CadHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json({"ok": True, "version": ver})
             except Exception as exc:
-                self._send_json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         if path == "/api/copilot":
@@ -294,12 +404,12 @@ class CadHandler(BaseHTTPRequestHandler):
                     llm_config=llm_cfg,
                     direct_actions=direct_acts,
                 )
-                if res.get("ok") and res.get("actions"):
+                if res.get("ok") and res.get("applied", True) and res.get("actions"):
                     ver = _set_live_scene(res["scene"], updated_by="copilot", note=prompt[:80])
                     res["live_version"] = ver
                 self._send_json(res, status=200 if res.get("ok") else 400)
             except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         if path == "/api/trace":
@@ -310,7 +420,7 @@ class CadHandler(BaseHTTPRequestHandler):
                 result = physics_engine.trace_scene(scene)
                 self._send_json(result)
             except Exception as exc:
-                self._send_json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         if path == "/api/focal-psf":
@@ -357,7 +467,7 @@ class CadHandler(BaseHTTPRequestHandler):
                 }
                 self._send_json(payload)
             except Exception as exc:
-                self._send_json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         if path == "/api/export/svg":
@@ -374,7 +484,7 @@ class CadHandler(BaseHTTPRequestHandler):
                 fname = _safe_filename(f"{scene.get('name', 'optibench')}_{theme}", "svg")
                 self._send_bytes(raw, "image/svg+xml; charset=utf-8", download_name=fname)
             except Exception as exc:
-                self._send_json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         if path == "/api/export/png":
@@ -391,7 +501,7 @@ class CadHandler(BaseHTTPRequestHandler):
                 fname = _safe_filename(f"{scene.get('name', 'optibench')}_{theme}_{dpi}dpi", "png")
                 self._send_bytes(bytes(png_bytes), "image/png", download_name=fname)
             except Exception as exc:
-                self._send_json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         if path == "/api/export/dxf":
@@ -406,7 +516,7 @@ class CadHandler(BaseHTTPRequestHandler):
                 fname = _safe_filename(scene.get("name", "optibench"), "dxf")
                 self._send_bytes(raw, "application/dxf; charset=utf-8", download_name=fname)
             except Exception as exc:
-                self._send_json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         if path == "/api/export/bom":
@@ -416,7 +526,7 @@ class CadHandler(BaseHTTPRequestHandler):
 
                 scene = body.get("scene") if isinstance(body.get("scene"), dict) else body
                 trace = physics_engine.trace_scene(scene)
-                csv_out = exporters.export_bom_csv(trace)
+                csv_out = exporters.export_bom_csv(trace, scene)
                 if isinstance(csv_out, str):
                     if not csv_out.startswith("\ufeff"):
                         csv_out = "\ufeff" + csv_out
@@ -426,7 +536,7 @@ class CadHandler(BaseHTTPRequestHandler):
                 fname = _safe_filename(f"{scene.get('name', 'optibench')}_BOM", "csv")
                 self._send_bytes(raw, "text/csv; charset=utf-8", download_name=fname)
             except Exception as exc:
-                self._send_json({"error": str(exc), "trace": traceback.format_exc()}, 500)
+                self._send_error_json(exc, 500)
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)
@@ -435,7 +545,7 @@ class CadHandler(BaseHTTPRequestHandler):
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="OptiBench CAD v1.0 Local Web Server")
+    parser = argparse.ArgumentParser(description="OptiBench CAD v1.5 Local Web Server")
     parser.add_argument("--host", default=HOST, help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=PORT, help="Bind port (default: 8785)")
     args = parser.parse_args()

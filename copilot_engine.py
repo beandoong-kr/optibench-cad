@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.1 — Natural-Language Optical CAD Copilot Engine (copilot_engine.py)
+OptiBench CAD v1.5 — Natural-Language Optical CAD Copilot Engine (copilot_engine.py)
 ====================================================================================
 Translates natural-language optical bench instructions into structured, deterministic
 CAD mutations, executes `physics_engine.trace_scene` immediately to verify every change
-(reflection law, opaque rear-surface blocking, clear-aperture clipping, LIDT safety),
-and runs an automatic Physics Verification Repair Loop when using an LLM backend.
+(reflection law, opaque rear-surface blocking, clear-aperture clipping, B-integral,
+and LIDT safety), and runs a fail-closed Physics Verification Repair Loop for LLM backends.
 
 Supported modes (zero external web/SDK dependencies; Python stdlib only):
-  1. "local"  : Zero-cost offline natural-language parser (works with no API key)
-  2. "openai" : Any OpenAI-compatible /chat/completions endpoint
-                (OpenAI API, local Ollama http://127.0.0.1:11434/v1, LM Studio, vLLM)
+  1. "local"     : Zero-cost offline natural-language parser (works with no API key)
+  2. "codex_cli" : Local authenticated Codex CLI in read-only ephemeral mode
+  3. "openai"    : Any OpenAI-compatible /chat/completions endpoint
+                   (OpenAI API, local Ollama http://127.0.0.1:11434/v1, LM Studio, vLLM)
 """
 
 from __future__ import annotations
@@ -24,11 +25,16 @@ import shutil
 import subprocess
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import physics_engine as pe
 import presets as presets_mod
+
+_VALID_REASONING_EFFORTS = frozenset({"low", "medium", "high"})
+_VALID_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,80}$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 DEFAULT_SPEC: Dict[str, Dict[str, Any]] = {
     "laser_source":      {"dia": 40.0,  "ca": 25.0,  "thick": 60.0, "f": None,  "lidt": 99.0},
@@ -108,7 +114,9 @@ def _f(val: Any, default: float) -> float:
         return float(default)
 
 
-def _find_element(elements: List[Dict[str, Any]], query: str) -> Optional[Dict[str, Any]]:
+def _find_element(
+    elements: List[Dict[str, Any]], query: str, allow_fuzzy: bool = True
+) -> Optional[Dict[str, Any]]:
     q = (query or "").strip().lower()
     if not q:
         return None
@@ -120,6 +128,8 @@ def _find_element(elements: List[Dict[str, Any]], query: str) -> Optional[Dict[s
     for el in elements:
         if str(el.get("label", "")).lower() == q:
             return el
+    if not allow_fuzzy:
+        return None
     # 3. Substring on ID or label
     for el in elements:
         if q in str(el.get("id", "")).lower() or q in str(el.get("label", "")).lower():
@@ -202,15 +212,27 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
             optical_dangers += 1
             lidt_pct = _f(h.get("lidt_pct"), 0.0)
             ca_pct = _f(h.get("ca_fill_pct"), 0.0)
+            b_rad = _f(h.get("b_integral_rad"), 0.0)
             if lidt_pct >= 100.0:
-                issues.append(
-                    f"DANGER LIDT exceeded on '{lbl}' ({h.get('element_id')}): "
-                    f"{h.get('peak_fluence_j_cm2', 0):.3g} J/cm^2 ({lidt_pct:.1f}% of LIDT)."
-                )
+                if h.get("cw"):
+                    issues.append(
+                        f"DANGER CW irradiance exceeded on '{lbl}' ({h.get('element_id')}): "
+                        f"{h.get('peak_irradiance_w_cm2', 0):.3g} W/cm^2 ({lidt_pct:.1f}% of CW limit)."
+                    )
+                else:
+                    issues.append(
+                        f"DANGER LIDT exceeded on '{lbl}' ({h.get('element_id')}): "
+                        f"{h.get('peak_fluence_j_cm2', 0):.3g} J/cm^2 ({lidt_pct:.1f}% of LIDT)."
+                    )
             elif ca_pct >= 125.0:
                 issues.append(
                     f"DANGER Clear-aperture clipping on '{lbl}' ({h.get('element_id')}): "
-                    f"projected footprint fills {ca_pct:.1f}% of clear aperture."
+                    f"effective footprint fills {ca_pct:.1f}% of clear aperture."
+                )
+            elif b_rad >= 3.0:
+                issues.append(
+                    f"DANGER High nonlinear B-integral on '{lbl}' ({h.get('element_id')}): "
+                    f"cumulative B = {b_rad:.2f} rad (>= 3 rad self-focusing regime)."
                 )
             else:
                 notes = "; ".join(h.get("notes") or []) or "Optical danger threshold exceeded."
@@ -331,7 +353,8 @@ def _format_telemetry_line(ver: Dict[str, Any]) -> str:
     t_in = _f(tr_sum.get("initial_pulse_fs"), 0.0)
     t_out = _f(tr_sum.get("output_pulse_fs"), 0.0)
     b_max = _f(tr_sum.get("max_b_integral_rad"), 0.0)
-    tau_part = f"{t_in:.1f}->{t_out:.1f} fs" if (0 < t_in < 1e6) else "CW"
+    is_cw = bool(tr_sum.get("cw")) or not (0 < t_in < 1e6)
+    tau_part = "CW" if is_cw else f"{t_in:.1f}->{t_out:.1f} fs"
     return (
         f"Verified: OPL={opl:.1f} mm | Min 2w0={min_d_um:.1f} um | "
         f"GDD={gdd:+.1f} fs^2 | Pulse={tau_part} | Max B={b_max:.3f} rad"
@@ -510,14 +533,19 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 pw_mw = max(_f(act.get("power_mw"), 1.0), 1e-6)
                 p["power_mw"] = pw_mw
                 p["cw"] = True
-                p["rep_hz"] = 1000.0
+                p["rep_hz"] = 0.0
                 p["pulse_fs"] = 1.0e9
-                p["energy_mj"] = pw_mw * 1e-3
+                p["energy_mj"] = 0.0
                 changed.append(f"CW power={pw_mw:g} mW")
-            for k in ("wavelength_nm", "energy_mj", "pulse_fs", "w0_mm", "z0_mm", "m2", "rep_hz"):
+            for k in ("wavelength_nm", "energy_mj", "pulse_fs", "w0_mm", "z0_mm", "m2", "rep_hz", "initial_gdd_fs2"):
                 if k in act and act[k] is not None:
                     p[k] = _f(act[k], p.get(k, 1.0) or 1.0)
                     changed.append(f"{k}={p[k]:g}")
+            if act.get("power_mw") is None and (
+                (act.get("energy_mj") is not None and _f(act.get("energy_mj"), 0.0) > 0.0)
+                or (act.get("pulse_fs") is not None and _f(act.get("pulse_fs"), 1e9) < 1.0e8)
+            ):
+                p["cw"] = False
             if "angle_deg" in act and act["angle_deg"] is not None:
                 src["angle_deg"] = pe.normalize_angle_deg(_f(act["angle_deg"], 0.0))
                 changed.append(f"angle={src['angle_deg']:g} deg")
@@ -646,9 +674,9 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
             log.append(f"Auto-aimed '{src_el['id']}' -> '{dst_el['id']}' (angle={src_el['angle_deg']:g} deg)")
 
         elif op == "delete_element":
-            el = _find_element(elems, str(act.get("target") or act.get("id") or ""))
+            el = _find_element(elems, str(act.get("target") or act.get("id") or ""), allow_fuzzy=False)
             if el is None:
-                log.append("Target element not found for deletion")
+                log.append("Target element not found for deletion (exact id or label required)")
                 continue
             elems[:] = [e for e in elems if e.get("id") != el.get("id")]
             log.append(f"Deleted element '{el['id']}' ({el.get('label', '')})")
@@ -678,10 +706,16 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                         log.append(f"Auto-widened '{el['id']}' clear aperture to {el['clear_aperture_mm']:g} mm")
                         fixed += 1
                     if _f(h.get("lidt_pct"), 0.0) >= 100.0:
-                        req_lidt = round(_f(h.get("peak_fluence_j_cm2"), 1.0) * 2.0, 3)
-                        el["lidt_j_cm2"] = max(_f(el.get("lidt_j_cm2"), 1.0), req_lidt)
-                        log.append(f"Raised LIDT spec on '{el['id']}' to {el['lidt_j_cm2']:g} J/cm^2 (2x safety margin)")
-                        fixed += 1
+                        log.append(
+                            f"LIDT alert on '{el['id']}' ({_f(h.get('lidt_pct'), 0.0):.1f}% of spec) left intact — "
+                            f"do not alter LIDT rating to silence alarms; expand beam diameter, reduce laser energy/power, "
+                            f"or replace with a physically higher-LIDT optic."
+                        )
+                    if _f(h.get("b_integral_rad"), 0.0) >= 3.0:
+                        log.append(
+                            f"High B-integral ({_f(h.get('b_integral_rad'), 0.0):.2f} rad) on '{el['id']}' — "
+                            f"use a thinner/pellicle optic, vacuum beam path, larger beam waist, or stretched pulse."
+                        )
 
             # Also separate physically colliding mounts (gap < 0)
             tbl_w = _f(sc["table"].get("width_mm"), 1200.0)
@@ -951,7 +985,7 @@ Respond ONLY with a valid JSON object matching this exact schema (no markdown fe
     {"op": "load_preset", "preset": "4f|oap|mach|ao|grating|etalon"},
     {"op": "set_table", "width_mm": 1200, "height_mm": 600, "grid_mm": 25},
     {"op": "set_laser", "wavelength_nm": 800, "power_mw": 1.2, "w0_mm": 1.5, "m2": 1.1, "label": "...", "part_hint": "..."},
-    {"op": "add_element", "id": "lens_1", "type": "lens|flat_mirror|oap|grating|prism|hole_mirror|etalon|filter|beamsplitter|camera", "label": "Relay L1", "x": 500, "y": 400, "angle_deg": 0, "focal_length_mm": 200, "params": {"material": "fused_silica"}},
+    {"op": "add_element", "id": "lens_1", "type": "lens|flat_mirror|focusing_mirror|oap|deformable_mirror|grating|prism|hole_mirror|etalon|filter|aperture|beamsplitter|camera|target|chamber", "label": "Relay L1", "x": 500, "y": 400, "angle_deg": 0, "focal_length_mm": 200, "params": {"material": "fused_silica"}},
     {"op": "update_element", "target": "m1_fold", "x": 350, "y": 150, "focal_length_mm": 300, "params": {"defocus_rad": 0.0}},
     {"op": "auto_aim", "mirror": "m1_fold", "aim_at": "m2_fold"},
     {"op": "flip_normal", "target": "m1_fold"},
@@ -966,9 +1000,35 @@ Respond ONLY with a valid JSON object matching this exact schema (no markdown fe
 }
 Coordinate rules: (0,0) mm is top-left, +x right, +y down, angle_deg clockwise from +x.
 For reflective optics (flat_mirror, focusing_mirror, oap, deformable_mirror, grating, hole_mirror), angle_deg is the outward FRONT coating normal; rear-side incidence is BLOCKED. Always call `auto_aim` in upstream-to-downstream order after moving mirrors!
-Never emit null for numeric parameters. For CW lasers (e.g. diode or He-Ne), pass `power_mw` (or `pulse_fs: 1e9`, `rep_hz: 1000`, `energy_mj = power_mw * 1e-3`) and optionally update `label` and `part_hint`.
+Never emit null for numeric parameters. For CW lasers (e.g. diode or He-Ne), pass `power_mw` (sets native CW mode with exact irradiance I = 2P/(pi*w_t*w_s)) and optionally update `label` and `part_hint`.
+Never edit an optic's `lidt_j_cm2` upward solely to silence a damage alarm — solve LIDT/B-integral physically via beam expansion, energy reduction, vacuum, or thinner optics.
 Keep component names and recommendations vendor-neutral (use standard metric optical specifications such as Ø25.4 mm UVFS achromatic doublet rather than commercial vendor brand names unless explicitly requested).
 UX rule: Always explain the optical situation and trade-offs concisely, and ALWAYS include 2-3 helpful clickable `options` (alternatives or logical next refinements). If the user asks an open-ended or ambiguous design question (e.g. "how should I fix this?" or "make it more compact" with major trade-offs), you may either apply the safest layout plus 2-3 alternative `options`, or set `"actions": []` and present 2-3 clickable `options` for the user to choose."""
+
+
+def _validate_llm_base_url(base_url: str) -> Tuple[bool, bool, str]:
+    """Validate OpenAI-compatible base_url scheme and exact loopback hostname."""
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+    except Exception as exc:
+        return False, False, f"Malformed base_url: {exc}"
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False, False, "base_url must be a valid http:// or https:// URL."
+    if parsed.username or parsed.password:
+        return False, False, "Credentials embedded in base_url are not allowed."
+    is_local = parsed.hostname.lower() in _LOOPBACK_HOSTS
+    return True, is_local, ""
+
+
+def _validate_codex_args(model: str, reasoning_effort: str) -> Tuple[str, str]:
+    """Strictly validate Codex CLI model and reasoning_effort against command-injection patterns."""
+    eff = (reasoning_effort or "low").strip().lower()
+    if eff not in _VALID_REASONING_EFFORTS:
+        raise ValueError(f"Invalid reasoning_effort '{reasoning_effort}'; allowed: low, medium, high.")
+    mdl = (model or "").strip()
+    if mdl and not _VALID_MODEL_RE.fullmatch(mdl):
+        raise ValueError(f"Invalid model identifier '{model}'.")
+    return mdl, eff
 
 
 def _call_openai_compat(
@@ -978,6 +1038,9 @@ def _call_openai_compat(
     api_key: str,
     timeout_s: int = 45,
 ) -> Dict[str, Any]:
+    ok_u, _, err_u = _validate_llm_base_url(base_url)
+    if not ok_u:
+        raise ValueError(err_u)
     url = base_url.rstrip("/") + "/chat/completions"
     body = {
         "model": model,
@@ -1030,6 +1093,7 @@ def _call_codex_cli(
     timeout_s: int = 90,
 ) -> Dict[str, Any]:
     """Invoke the user's locally authenticated Codex CLI in read-only ephemeral mode."""
+    mdl_clean, eff_clean = _validate_codex_args(model, reasoning_effort)
     base_cmd = find_codex_command()
     if not base_cmd:
         raise RuntimeError("Codex CLI ('codex') was not found on PATH.")
@@ -1051,11 +1115,11 @@ def _call_codex_cli(
             "-s", "read-only",
             "--ephemeral",
             "--skip-git-repo-check",
-            "-c", f'model_reasoning_effort="{reasoning_effort}"',
+            "-c", f'model_reasoning_effort="{eff_clean}"',
             "-o", out_path,
         ]
-        if model.strip():
-            cmd.extend(["-m", model.strip()])
+        if mdl_clean:
+            cmd.extend(["-m", mdl_clean])
         cmd.append("-")
 
         env = os.environ.copy()
@@ -1112,6 +1176,7 @@ def run_copilot(
         ver = verify_scene_physics(new_scene)
         return {
             "ok": True,
+            "applied": True,
             "mode": "option",
             "explanation": prompt or "Applied selected option.",
             "telemetry_line": _format_telemetry_line(ver),
@@ -1131,6 +1196,7 @@ def run_copilot(
         ver = verify_scene_physics(new_scene)
         return {
             "ok": True,
+            "applied": True,
             "mode": "local",
             "explanation": explanation,
             "telemetry_line": _format_telemetry_line(ver),
@@ -1147,9 +1213,14 @@ def run_copilot(
     if mode_norm == "codex_cli":
         model = str(cfg.get("model") or os.environ.get("OPTIBENCH_CODEX_MODEL") or "").strip()
         effort = str(cfg.get("reasoning_effort") or "low").strip()
+        try:
+            model, effort = _validate_codex_args(model, effort)
+        except ValueError as exc:
+            return {"ok": False, "applied": False, "mode": "codex_cli", "error": str(exc), "scene": scene}
         if llm_caller is None and find_codex_command() is None:
             return {
                 "ok": False,
+                "applied": False,
                 "mode": "codex_cli",
                 "error": "Local Codex CLI ('codex') not found on PATH. Install/sign in to Codex CLI or use BUILT-IN / OPENAI mode.",
                 "scene": scene,
@@ -1160,15 +1231,29 @@ def run_copilot(
                 return llm_caller(msgs)
             return _call_codex_cli(msgs, model=model, reasoning_effort=effort)
     else:
-        base_url = str(cfg.get("base_url") or os.environ.get("OPTIBENCH_LLM_BASE_URL") or "https://api.openai.com/v1").strip()
-        model = str(cfg.get("model") or os.environ.get("OPTIBENCH_LLM_MODEL") or "gpt-4o-mini").strip()
-        api_key = str(cfg.get("api_key") or os.environ.get("OPTIBENCH_LLM_API_KEY") or "").strip()
+        req_base = str(cfg.get("base_url") or "").strip()
+        env_base = str(os.environ.get("OPTIBENCH_LLM_BASE_URL") or "https://api.openai.com/v1").strip()
+        base_url = req_base or env_base
+        ok_u, is_local, err_u = _validate_llm_base_url(base_url)
+        if llm_caller is None and not ok_u:
+            return {"ok": False, "applied": False, "mode": "openai", "error": err_u, "scene": scene}
 
-        if llm_caller is None and not api_key and "127.0.0.1" not in base_url and "localhost" not in base_url:
+        model = str(cfg.get("model") or os.environ.get("OPTIBENCH_LLM_MODEL") or "gpt-4o-mini").strip()
+        req_key = str(cfg.get("api_key") or "").strip()
+        # Never forward server-side OPTIBENCH_LLM_API_KEY to an untrusted per-request base_url
+        if req_key:
+            api_key = req_key
+        elif not req_base or req_base.rstrip("/") == env_base.rstrip("/"):
+            api_key = str(os.environ.get("OPTIBENCH_LLM_API_KEY") or "").strip()
+        else:
+            api_key = ""
+
+        if llm_caller is None and not api_key and not is_local:
             return {
                 "ok": False,
+                "applied": False,
                 "mode": "openai",
-                "error": "No API key provided. Enter your API key (session-only), use a local Ollama URL (http://127.0.0.1:11434/v1), or switch to CODEX CLI / BUILT-IN mode.",
+                "error": "No API key provided for this endpoint. Enter your API key (session-only), use a local Ollama URL (http://127.0.0.1:11434/v1), or switch to CODEX CLI / BUILT-IN mode.",
                 "scene": scene,
             }
 
@@ -1177,8 +1262,9 @@ def run_copilot(
                 return llm_caller(msgs)
             return _call_openai_compat(msgs, base_url=base_url, model=model, api_key=api_key)
 
+    orig_ver = verify_scene_physics(scene)
     cur_scene = copy.deepcopy(scene)
-    cur_ver = verify_scene_physics(cur_scene)
+    cur_ver = orig_ver
     compact_scene = {
         "name": cur_scene.get("name"),
         "table": cur_scene.get("table"),
@@ -1229,15 +1315,37 @@ def run_copilot(
             })
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        return {"ok": False, "mode": mode_norm, "error": f"LLM HTTP {exc.code}: {err_body}", "scene": scene}
+        return {"ok": False, "applied": False, "mode": mode_norm, "error": f"LLM HTTP {exc.code}: {err_body}", "scene": scene}
     except Exception as exc:
-        return {"ok": False, "mode": mode_norm, "error": f"Copilot call failed: {exc}", "scene": scene}
+        return {"ok": False, "applied": False, "mode": mode_norm, "error": f"Copilot call failed: {exc}", "scene": scene}
 
     if not options_out:
         options_out = _build_contextual_options(cur_scene, cur_ver)
 
+    # Fail-closed gate: never auto-commit unverified LLM scene mutations to the live bench
+    if all_actions and not cur_ver["passed"]:
+        return {
+            "ok": True,
+            "applied": False,
+            "mode": mode_norm,
+            "explanation": (
+                f"Candidate edits failed physics verification after {repair_rounds} repair round(s) "
+                f"and were NOT applied to the live bench. {explanation}"
+            ),
+            "telemetry_line": _format_telemetry_line(cur_ver),
+            "actions": all_actions,
+            "action_log": all_logs,
+            "options": options_out,
+            "repair_rounds": repair_rounds,
+            "verification": {k: v for k, v in cur_ver.items() if k != "trace"},
+            "scene": copy.deepcopy(scene),
+            "candidate_scene": cur_scene,
+            "trace": orig_ver["trace"],
+        }
+
     return {
         "ok": True,
+        "applied": True,
         "mode": mode_norm,
         "explanation": explanation,
         "telemetry_line": _format_telemetry_line(cur_ver),

@@ -695,7 +695,8 @@ async function runCopilotCommand(customPrompt = null, directActions = null) {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
     const acts = data.actions || [];
-    if (acts.length > 0 && data.scene) {
+    const applied = data.applied !== false;
+    if (acts.length > 0 && applied && data.scene) {
       pushUndoSnapshot();
       STATE.scene = data.scene;
       STATE.selectedId = null;
@@ -705,9 +706,11 @@ async function runCopilotCommand(customPrompt = null, directActions = null) {
     }
     const ver = data.verification || {};
     const missedN = Array.isArray(ver.unhit_detectors) ? ver.unhit_detectors.length : 0;
-    const passTag = ver.passed
-      ? 'PHYSICS PASS'
-      : `PHYSICS ALERT (blocked=${ver.blocked_count || 0}, danger=${ver.optical_danger_count || 0}, missed=${missedN})`;
+    const passTag = !applied
+      ? `NOT APPLIED — FAILED VERIFICATION (blocked=${ver.blocked_count || 0}, danger=${ver.optical_danger_count || 0}, missed=${missedN})`
+      : (ver.passed
+        ? 'PHYSICS PASS'
+        : `PHYSICS ALERT (blocked=${ver.blocked_count || 0}, danger=${ver.optical_danger_count || 0}, missed=${missedN})`);
     const lines = [
       `[${(data.mode || mode).toUpperCase()} | ${passTag}${data.repair_rounds ? ` · repaired x${data.repair_rounds}` : ''}] > ${prompt}`,
       data.explanation || '',
@@ -1121,16 +1124,22 @@ function renderInspectorDiagnosticsOnly() {
     stTag.style.color = hit.status === 'OK' ? 'var(--ok)' : (hit.status === 'WARN' ? 'var(--warn)' : 'var(--danger)');
   }
   const notes = [...(hit.notes || []), ...mechNotes].map(n => `<div>• ${escHtml(n)}</div>`).join('');
+  const doseLabel = hit.cw ? 'CW Irradiance' : 'Peak Fluence';
+  const doseVal = hit.cw
+    ? `${fmtSci(hit.peak_irradiance_w_cm2, 3)} W/cm²`
+    : `${fmtSci(hit.peak_fluence_j_cm2, 3)} J/cm²`;
+  const limLabel = hit.cw ? 'CW Limit' : 'LIDT Ratio';
+  const bCls = (hit.b_integral_rad || 0) >= 3.0 ? 'DANGER' : ((hit.b_integral_rad || 0) >= 1.0 ? 'WARN' : '');
   diagBox.innerHTML = `
     <div class="diag-kv">
       <span class="diag-k">Incidence θi</span><span class="diag-v">${fmtNum(hit.inc_angle_deg, 2)}°</span>
       <span class="diag-k">Beam Dia 2w</span><span class="diag-v">${fmtNum(hit.beam_dia_mm, 2)} mm</span>
-      <span class="diag-k">CA Fill</span><span class="diag-v ${hit.ca_fill_pct > 85 ? 'WARN' : ''}">${fmtNum(hit.ca_fill_pct, 1)}%</span>
-      <span class="diag-k">Peak Fluence</span><span class="diag-v">${fmtSci(hit.peak_fluence_j_cm2, 3)} J/cm²</span>
-      <span class="diag-k">LIDT Ratio</span><span class="diag-v ${escHtml(hit.status)}">${fmtNum(hit.lidt_pct, 1)}%</span>
+      <span class="diag-k">CA Fill</span><span class="diag-v ${hit.ca_fill_pct > 75 ? 'WARN' : ''}">${fmtNum(hit.ca_fill_pct, 1)}%</span>
+      <span class="diag-k">${doseLabel}</span><span class="diag-v">${doseVal}</span>
+      <span class="diag-k">${limLabel}</span><span class="diag-v ${escHtml(hit.status)}">${fmtNum(hit.lidt_pct, 1)}%</span>
       <span class="diag-k">OPL</span><span class="diag-v">${fmtNum(hit.opl_mm, 1)} mm</span>
       <span class="diag-k">Cum. GDD</span><span class="diag-v">${hit.gdd_fs2 !== undefined ? fmtNum(hit.gdd_fs2, 1) + ' fs²' : '-'}</span>
-      <span class="diag-k">B-Integral</span><span class="diag-v ${hit.b_integral_rad >= 1.0 ? 'WARN' : ''}">${hit.b_integral_rad !== undefined ? fmtNum(hit.b_integral_rad, 3) + ' rad' : '-'}</span>
+      <span class="diag-k">B-Integral</span><span class="diag-v ${bCls}">${hit.b_integral_rad !== undefined ? fmtNum(hit.b_integral_rad, 3) + ' rad' : '-'}</span>
     </div>
     ${notes ? `<div class="diag-notes">${notes}</div>` : ''}`;
 }
@@ -1144,6 +1153,9 @@ function renderBomTable() {
   dom.bomTbody.innerHTML = rows.map(b => {
     const sel = b.id === STATE.selectedId ? ' class="selected"' : '';
     const st = b.status || 'OK';
+    const doseCell = b.cw
+      ? (b.irradiance_w_cm2 !== null && b.irradiance_w_cm2 !== undefined ? `${fmtSci(b.irradiance_w_cm2, 2)} W/cm²` : '-')
+      : (b.fluence_j_cm2 !== null && b.fluence_j_cm2 !== undefined ? fmtSci(b.fluence_j_cm2, 2) : '-');
     return `<tr${sel} data-eid="${escHtml(b.id)}">
       <td>${escHtml(b.id)}</td>
       <td style="font-weight:700;color:var(--text-bright)">${escHtml(b.label)}</td>
@@ -1155,7 +1167,7 @@ function renderBomTable() {
       <td>${fmtNum(b.diameter_mm, 1)} / ${fmtNum(b.ca_mm, 1)}</td>
       <td>${b.focal_length_mm ? fmtNum(b.focal_length_mm, 1) : '-'}</td>
       <td>${b.beam_dia_mm !== null && b.beam_dia_mm !== undefined ? fmtNum(b.beam_dia_mm, 2) : '-'}</td>
-      <td>${b.fluence_j_cm2 !== null && b.fluence_j_cm2 !== undefined ? fmtSci(b.fluence_j_cm2, 2) : '-'}</td>
+      <td>${doseCell}</td>
       <td>${b.lidt_pct !== null && b.lidt_pct !== undefined ? fmtNum(b.lidt_pct, 1) + '%' : '-'}</td>
       <td><span class="st-pill ${escHtml(st)}">${escHtml(st)}</span></td>
       <td style="color:var(--muted)">${escHtml(b.part_hint || '-')}</td>
@@ -1190,18 +1202,21 @@ function renderProfileChart() {
   const summary = (STATE.trace && STATE.trace.summary) || {};
 
   // Right stats panel
-  const isPulsed = summary.initial_pulse_fs && summary.initial_pulse_fs < 1e6;
-  const tauStr = isPulsed ? `${fmtNum(summary.initial_pulse_fs, 1)}→${fmtNum(summary.output_pulse_fs, 1)} fs` : 'CW';
+  const isCw = Boolean(summary.cw) || !(summary.initial_pulse_fs && summary.initial_pulse_fs < 1e6);
+  const tauStr = isCw ? 'CW' : `${fmtNum(summary.initial_pulse_fs, 1)}→${fmtNum(summary.output_pulse_fs, 1)} fs`;
+  const bColor = (summary.max_b_integral_rad || 0) >= 3.0
+    ? 'var(--danger)'
+    : ((summary.max_b_integral_rad || 0) >= 1.0 ? 'var(--warn)' : 'var(--text-bright)');
   dom.profileStats.innerHTML = `
     <div style="font-size:10px;color:var(--accent);font-weight:700;letter-spacing:0.6px;margin-bottom:2px">MAIN BEAM SUMMARY</div>
     <div class="pstat-row"><span>Total OPL</span><span>${fmtNum(summary.total_opl_mm, 1)} mm</span></div>
     <div class="pstat-row"><span>Min Waist w0</span><span>${summary.min_waist_um ? fmtNum(summary.min_waist_um, 2) + ' µm' : '-'}</span></div>
-    <div class="pstat-row"><span>Peak Intensity</span><span>${summary.max_intensity_w_cm2 ? fmtSci(summary.max_intensity_w_cm2, 2) : '-'} W/cm²</span></div>
+    <div class="pstat-row"><span>${isCw ? 'Peak CW Irrad.' : 'Peak Intensity'}</span><span>${summary.max_intensity_w_cm2 ? fmtSci(summary.max_intensity_w_cm2, 2) : '-'} W/cm²</span></div>
     <div class="pstat-row"><span>Net GDD / τ</span><span>${fmtNum(summary.total_gdd_fs2, 0)} fs² · ${tauStr}</span></div>
-    <div class="pstat-row"><span>Max B-Integral</span><span style="color:${(summary.max_b_integral_rad || 0) >= 1.0 ? 'var(--warn)' : 'var(--text-bright)'}">${fmtNum(summary.max_b_integral_rad, 3)} rad</span></div>
+    <div class="pstat-row"><span>Max B-Integral</span><span style="color:${bColor}">${fmtNum(summary.max_b_integral_rad, 3)} rad</span></div>
     <div class="pstat-row"><span>Warn / Danger</span><span>${summary.warnings_count || 0} / ${summary.dangers_count || 0}</span></div>
     <div style="margin-top:3px;font-size:10px;color:var(--muted)">
-      <span style="color:#38a6ff">━</span> Beam Radius w(z) [mm] · <span style="color:#f0a500">╌</span> F(z)
+      <span style="color:#38a6ff">━</span> Beam Radius w(z) [mm] · <span style="color:#f0a500">╌</span> ${isCw ? 'I(z) [W/cm²]' : 'F(z) [J/cm²]'}
     </div>`;
 
   if (pts.length < 2) {
@@ -1224,7 +1239,7 @@ function renderProfileChart() {
   const zMin = pts[0].z_mm;
   const zMax = Math.max(zMin + 1, pts[pts.length - 1].z_mm);
   const wMax = Math.max(1e-3, ...pts.map(p => Number(p.w_mm) || 0)) * 1.12;
-  const fVals = pts.map(p => Math.max(0, Number(p.fluence_j_cm2) || 0));
+  const fVals = pts.map(p => Math.max(0, Number(isCw ? p.irradiance_w_cm2 : p.fluence_j_cm2) || 0));
   const fMax = Math.max(1e-6, ...fVals);
   const posF = fVals.filter(x => x > 0);
   const useLogF = posF.length > 0 && fMax > 50 * Math.max(1e-6, Math.min(...posF));
@@ -1301,14 +1316,14 @@ function renderProfileChart() {
     ctx.fillText(`${Math.round(zt)} mm`, xt, padT + ph + 15);
   }
 
-  // Fluence curve (amber dashed)
+  // Fluence / CW Irradiance curve (amber dashed)
   ctx.strokeStyle = '#f0a500';
   ctx.lineWidth = 1.4;
   ctx.setLineDash([4, 3]);
   ctx.beginPath();
   pts.forEach((pt, idx) => {
     const px = xOf(pt.z_mm);
-    const py = yOfF(Number(pt.fluence_j_cm2) || 0);
+    const py = yOfF(Number(isCw ? pt.irradiance_w_cm2 : pt.fluence_j_cm2) || 0);
     if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
   });
   ctx.stroke();

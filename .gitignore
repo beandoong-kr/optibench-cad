@@ -10,3 +10,4 @@ venv/
 Thumbs.db
 *.log
 _preview_exports/
+_exports/
