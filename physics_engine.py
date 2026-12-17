@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.7 — Optical Bench Physics Engine (physics_engine.py)
+OptiBench CAD v1.8 — Optical Bench Physics Engine (physics_engine.py)
 
 Provides 2D metric optical-table ray tracing, M^2-embedded complex Gaussian
-q-parameter ABCD beam propagation, Jones polarization calculus (P/S/Circular,
-QWP/HWP retarders, PBS & Fresnel coatings), opaque back-surface blocking for
-reflective optics (including sharp D-cut pickoff mirrors), off-axis spherical
-astigmatism (f_t = f cos theta, f_s = f / cos theta), off-axis parabolic (OAP)
-focusing, 1st-order AR ghost-focus hazard detection, camera Nyquist sampling
-verification, fluence / S-on-1 & hotspot LIDT / clear-aperture safety auditing,
-peak focal intensity & normalized vector potential a_0 evaluation, and
-real-time (<0.05 s) 2D-FFT focal-plane PSF & Strehl ratio analysis.
+q-parameter ABCD beam propagation, polychromatic multi-wavelength dispersion
+fans (Sellmeier chromatic focal shift, lateral/angular dispersion, spatial
+chirp, pulse-front tilt), Jones polarization calculus (P/S/Circular, QWP/HWP
+retarders, PBS & signed Fresnel coatings), opaque back-surface blocking for
+reflective optics (including sharp D-cut pickoff mirrors), exact Coddington
+oblique spherical astigmatism (f_t, f_s, delta_z_astig), off-axis parabolic
+(OAP) focusing, converging-beam narrowband filter/etalon induced wavefront
+error (IndWFE), 1st-order AR ghost-focus hazard detection, dual-axis camera
+Nyquist sampling verification, fluence / S-on-1 & hotspot LIDT / clear-aperture
+safety auditing, peak focal intensity & normalized vector potential a_0
+evaluation, and real-time (<0.05 s) 2D-FFT focal-plane PSF & Strehl analysis.
 
 Coordinate convention:
   - Origin (0, 0) mm at top-left of optical table; +x right, +y down.
@@ -193,9 +196,12 @@ def analyze_spectral_filter_hit(
     q_t: complex,
     w_mm: float,
     m2: float,
+    q_s: Optional[complex] = None,
+    w_s_mm: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Textbook converging-beam (f/#) & oblique-tilt analysis for narrowband
+    Textbook converging-beam (f/#), oblique-tilt, and multi-cavity complex
+    resonator induced wavefront error (IndWFE) analysis for narrowband
     interference filters and Fabry-Perot etalons.
     """
     if etype == "etalon":
@@ -205,45 +211,107 @@ def analyze_spectral_filter_hit(
         fsr_nm = (wavelength_nm ** 2) / (2.0 * n_eff * (d_um * 1000.0))
         finesse = (math.pi * math.sqrt(r_et)) / max(1.0 - r_et, 1e-6)
         fwhm_0 = fsr_nm / max(finesse, 1e-3)
+        n_cav = 1
     elif etype == "filter" and params.get("fwhm_nm") is not None:
         fwhm_0 = max(_f(params.get("fwhm_nm"), 1.0), 1e-4)
         n_eff = max(_f(params.get("n_eff"), 1.8), 1.0)
         fsr_nm = None
         finesse = None
+        n_cav = int(np.clip(round(_f(params.get("cavities"), 1)), 1, 4))
     else:
         return None
 
-    # Local marginal cone half-angle from complex Gaussian q-parameter
-    inv_r = abs((1.0 / q_t).real)
-    theta_curv = float(w_mm) * inv_r
-    w0_mm = waist_radius_from_q_mm(q_t, wavelength_nm, m2)
-    theta_div = (float(m2) * float(wavelength_nm) * 1e-6) / (math.pi * max(w0_mm, 1e-6))
-    theta_cone = max(theta_curv, theta_div)
+    # Local marginal cone half-angle across both tangential and sagittal axes
+    qs_eff = q_s if q_s is not None else q_t
+    ws_eff = float(w_s_mm) if w_s_mm is not None else float(w_mm)
+    inv_rt = abs((1.0 / q_t).real)
+    inv_rs = abs((1.0 / qs_eff).real)
+    w0_t = waist_radius_from_q_mm(q_t, wavelength_nm, m2)
+    w0_s = waist_radius_from_q_mm(qs_eff, wavelength_nm, m2)
+    lam_eff_mm = float(m2) * float(wavelength_nm) * 1e-6
+    theta_cone = max(
+        float(w_mm) * inv_rt,
+        ws_eff * inv_rs,
+        lam_eff_mm / (math.pi * max(w0_t, 1e-6)),
+        lam_eff_mm / (math.pi * max(w0_s, 1e-6)),
+    )
     f_num_loc = min(999.0, 1.0 / max(2.0 * theta_cone, 1e-6))
 
-    sin_i = math.sin(math.radians(float(inc_deg)))
+    th0 = math.radians(float(inc_deg))
+    sin_i = math.sin(th0)
+    cos_i = math.cos(th0)
     lam_tilt = wavelength_nm * math.sqrt(max(1.0 - (sin_i / n_eff) ** 2, 1e-6))
     blueshift_nm = lam_tilt - wavelength_nm
     cone_spread_nm = wavelength_nm * (
-        (theta_cone ** 2) + abs(math.sin(2.0 * math.radians(float(inc_deg)))) * theta_cone
+        (theta_cone ** 2) + abs(math.sin(2.0 * th0)) * theta_cone
     ) / (2.0 * n_eff * n_eff)
     fwhm_eff_nm = math.hypot(fwhm_0, cone_spread_nm)
     trans_factor = fwhm_0 / max(fwhm_eff_nm, 1e-9)
 
+    # Complex pupil transmission & induced wavefront error (periodic Airy FP for etalons, multi-cavity resonator for filters)
+    r_grid = (np.arange(24, dtype=np.float64) + 0.5) / 24.0
+    p_grid = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False)
+    RR, PP = np.meshgrid(r_grid, p_grid, indexing="ij")
+    XX = RR * np.cos(PP)
+    YY = RR * np.sin(PP)
+    w_area = RR  # area element r dr dphi
+    w_sum = float(np.sum(w_area))
+    sin2_loc = (sin_i + cos_i * theta_cone * XX) ** 2 + (theta_cone * YY) ** 2
+    cos_int = np.sqrt(np.maximum(1.0 - sin2_loc / (n_eff * n_eff), 1e-6))
+    lam_res = wavelength_nm * cos_int
+    dlam = wavelength_nm - lam_res
+
+    fsr_span = 0.0
+    if etype == "etalon":
+        # Exact periodic Airy Fabry-Perot complex field transmission across arbitrarily many FSRs
+        d_nm = d_um * 1000.0
+        delta_rt = (4.0 * math.pi * n_eff * d_nm / wavelength_nm) * (cos_int - 1.0)
+        fsr_span = float(np.max(np.abs(delta_rt))) / (2.0 * math.pi)
+        t_fp = (1.0 - r_et) / (1.0 - r_et * np.exp(1j * delta_rt))
+        if fsr_span < 0.45:
+            phi_pup = np.angle(t_fp)
+            A_mat = np.column_stack([np.ones(RR.size), XX.ravel(), YY.ravel()])
+            W_vec = np.sqrt(w_area.ravel())
+            coeff, *_ = np.linalg.lstsq(A_mat * W_vec[:, None], phi_pup.ravel() * W_vec, rcond=None)
+            phi_res = phi_pup.ravel() - (A_mat @ coeff)
+            ind_wfe_rad = math.sqrt(max(float(np.sum(w_area.ravel() * (phi_res ** 2))) / max(w_sum, 1e-12), 0.0))
+            est_strehl = float(math.exp(-min(ind_wfe_rad ** 2, 20.0)))
+        else:
+            # Multi-FSR regime: coherent Strehl from complex Airy pupil integral collapses across FP rings
+            coh_amp = abs(np.sum(w_area * t_fp)) / max(w_sum, 1e-12)
+            est_strehl = float(np.clip(coh_amp * coh_amp, 0.0, 1.0))
+            ind_wfe_rad = math.sqrt(max(-math.log(max(est_strehl, 1e-6)), 0.0))
+    else:
+        phi_pup = -float(n_cav) * np.arctan((2.0 * dlam) / max(fwhm_0, 1e-6))
+        A_mat = np.column_stack([np.ones(RR.size), XX.ravel(), YY.ravel()])
+        W_vec = np.sqrt(w_area.ravel())
+        coeff, *_ = np.linalg.lstsq(A_mat * W_vec[:, None], phi_pup.ravel() * W_vec, rcond=None)
+        phi_res = phi_pup.ravel() - (A_mat @ coeff)
+        ind_wfe_rad = math.sqrt(max(float(np.sum(w_area.ravel() * (phi_res ** 2))) / max(w_sum, 1e-12), 0.0))
+        est_strehl = float(math.exp(-min(ind_wfe_rad ** 2, 20.0)))
+
+    ind_wfe_nm = (ind_wfe_rad / (2.0 * math.pi)) * wavelength_nm
+
     warn_tilt = abs(blueshift_nm) > 0.5 * fwhm_0
     warn_cone = cone_spread_nm > 0.5 * fwhm_0
+    warn_wfe = (ind_wfe_nm >= (wavelength_nm / 14.0)) or (est_strehl < 0.80) or (fsr_span >= 0.5)
     return {
         "n_eff": round(n_eff, 3),
+        "cavities": int(n_cav),
         "fwhm_0_nm": round(fwhm_0, 4),
         "fwhm_eff_nm": round(fwhm_eff_nm, 4),
         "blueshift_nm": round(blueshift_nm, 4),
         "cone_spread_nm": round(cone_spread_nm, 4),
         "f_number_loc": round(f_num_loc, 1),
         "trans_factor": round(trans_factor, 4),
+        "ind_wfe_rms_nm": round(ind_wfe_nm, 2),
+        "est_strehl": round(est_strehl, 4),
+        "fsr_span": round(fsr_span, 3),
         "fsr_nm": round(fsr_nm, 4) if fsr_nm is not None else None,
         "finesse": round(finesse, 2) if finesse is not None else None,
         "warn_tilt": warn_tilt,
         "warn_cone": warn_cone,
+        "warn_wfe": warn_wfe,
     }
 
 
@@ -971,6 +1039,7 @@ class BeamRay:
     prev_grating_order: Optional[int] = None
     jones_p: complex = 1.0 + 0.0j
     jones_s: complex = 0.0 + 0.0j
+    ref_wavelength_nm: float = 0.0
 
 
 def gaussian_radius_mm(q: complex, wavelength_nm: float, m2: float) -> float:
@@ -1413,6 +1482,7 @@ def trace_scene(
     *,
     include_profile: bool = True,
     include_mech: bool = True,
+    ref_wavelength_nm: Optional[float] = None,
 ) -> Dict[str, Any]:
     table = scene.get("table") or {}
     width_mm = _f(table.get("width_mm"), 1200.0)
@@ -1479,6 +1549,7 @@ def trace_scene(
                     power_mw=power_mw,
                     jones_p=jp0,
                     jones_s=js0,
+                    ref_wavelength_nm=float(ref_wavelength_nm) if ref_wavelength_nm is not None else lam_nm,
                 )
             )
 
@@ -1799,9 +1870,9 @@ def trace_scene(
                 if status == "OK":
                     status = "WARN"
 
-        # Narrowband filter & Fabry-Perot etalon converging-beam (f/#) & tilt audit
+        # Narrowband filter & Fabry-Perot etalon converging-beam (f/#), tilt & IndWFE audit
         filter_audit = analyze_spectral_filter_hit(
-            etype, params, ray.wavelength_nm, inc_deg, q2_t, w2_t, ray.m2
+            etype, params, ray.wavelength_nm, inc_deg, q2_t, w2_t, ray.m2, q_s=q2_s, w_s_mm=w2_s
         )
         if filter_audit is not None:
             if filter_audit["warn_tilt"]:
@@ -1819,10 +1890,18 @@ def trace_scene(
                 )
                 if status == "OK":
                     status = "WARN"
+            if filter_audit.get("warn_wfe"):
+                notes.append(
+                    f"Converging-cone induced wavefront error ({filter_audit['cavities']}-cav): "
+                    f"IndWFE = {filter_audit['ind_wfe_rms_nm']:.1f} nm RMS (est. Strehl {filter_audit['est_strehl']:.2f} < 0.80)."
+                )
+                if status == "OK":
+                    status = "WARN"
             if etype == "etalon" and filter_audit["fsr_nm"] is not None:
                 notes.append(
                     f"Fabry-Perot etalon: FSR={filter_audit['fsr_nm']:.3f} nm, "
-                    f"F={filter_audit['finesse']:.1f}, FWHM_eff={filter_audit['fwhm_eff_nm']:.4f} nm."
+                    f"F={filter_audit['finesse']:.1f}, FWHM_eff={filter_audit['fwhm_eff_nm']:.4f} nm, "
+                    f"IndWFE={filter_audit['ind_wfe_rms_nm']:.1f} nm."
                 )
 
         # Substrate material dispersion (GDD/TOD) & nonlinear Kerr B-integral for transmissive optics
@@ -1955,6 +2034,7 @@ def trace_scene(
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                 cw=ray.cw, power_mw=ray.power_mw * refl,
                 jones_p=jp_refl, jones_s=js_refl,
+                ref_wavelength_nm=ray.ref_wavelength_nm,
             ))
 
         elif etype == "hole_mirror":
@@ -1979,6 +2059,7 @@ def trace_scene(
                     tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                     cw=ray.cw, power_mw=ray.power_mw * refl * f_ann,
                     jones_p=jp_refl, jones_s=js_refl,
+                    ref_wavelength_nm=ray.ref_wavelength_nm,
                 ))
             # Transmitted central core branch through hole
             if f_core > 1e-4:
@@ -1996,6 +2077,7 @@ def trace_scene(
                     tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                     cw=ray.cw, power_mw=ray.power_mw * f_core,
                     jones_p=ray.jones_p, jones_s=ray.jones_s,
+                    ref_wavelength_nm=ray.ref_wavelength_nm,
                 ))
 
         elif etype == "grating":
@@ -2063,6 +2145,7 @@ def trace_scene(
                 prev_grating_order=None if ray.prev_grating_d_nm is not None else order_m,
                 cw=ray.cw, power_mw=ray.power_mw * refl,
                 jones_p=jp_refl, jones_s=js_refl,
+                ref_wavelength_nm=ray.ref_wavelength_nm,
             ))
 
         elif etype == "prism":
@@ -2093,6 +2176,7 @@ def trace_scene(
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                 cw=ray.cw, power_mw=ray.power_mw * tr,
                 jones_p=ray.jones_p, jones_s=ray.jones_s,
+                ref_wavelength_nm=ray.ref_wavelength_nm,
             ))
 
         elif etype == "focusing_mirror":
@@ -2104,10 +2188,71 @@ def trace_scene(
             fs = f_nom / cos_proj
             qt_out = apply_focusing_power(q2_t, ft)
             qs_out = apply_focusing_power(q2_s, fs)
-            if inc_deg > 2.0:
-                hits[-1]["notes"].append(
-                    f"Oblique spherical focusing: f_t = {ft:.2f} mm, f_s = {fs:.2f} mm."
+            zt = -qt_out.real
+            zs = -qs_out.real
+            dz_astig = zs - zt
+            zrt = max(abs(qt_out.imag), 1e-9)
+            zrs = max(abs(qs_out.imag), 1e-9)
+            zr_mean = math.sqrt(zrt * zrs)
+            astig_over_zr = abs(dz_astig) / zr_mean
+            # Exact circle of least confusion: solve w_t(z) == w_s(z) on [min(zt, zs), max(zt, zs)]
+            if zt > 0.0 and zs > 0.0 and abs(zs - zt) > 1e-6:
+                lo_z, hi_z = (zt, zs) if zt < zs else (zs, zt)
+                def _diff_w(zv: float) -> float:
+                    return (
+                        gaussian_radius_mm(qt_out + zv, ray.wavelength_nm, ray.m2)
+                        - gaussian_radius_mm(qs_out + zv, ray.wavelength_nm, ray.m2)
+                    )
+                f_lo = _diff_w(lo_z)
+                f_hi = _diff_w(hi_z)
+                if f_lo * f_hi <= 0.0:
+                    a_b, b_b = lo_z, hi_z
+                    fa_b = f_lo
+                    for _ in range(36):
+                        m_b = 0.5 * (a_b + b_b)
+                        fm_b = _diff_w(m_b)
+                        if fa_b * fm_b <= 0.0:
+                            b_b = m_b
+                        else:
+                            a_b = m_b
+                            fa_b = fm_b
+                    z_clc = 0.5 * (a_b + b_b)
+                else:
+                    z_clc = 0.5 * (zt + zs)
+                w_clc_um = 1000.0 * max(
+                    gaussian_radius_mm(qt_out + z_clc, ray.wavelength_nm, ray.m2),
+                    gaussian_radius_mm(qs_out + z_clc, ray.wavelength_nm, ray.m2),
                 )
+            elif zt > 0.0 and zs > 0.0:
+                z_clc = 0.5 * (zt + zs)
+                w_clc_um = 1000.0 * max(
+                    gaussian_radius_mm(qt_out + z_clc, ray.wavelength_nm, ray.m2),
+                    gaussian_radius_mm(qs_out + z_clc, ray.wavelength_nm, ray.m2),
+                )
+            else:
+                z_clc = 0.5 * (zt + zs)
+                w_clc_um = None
+            severe_astig = (inc_deg > 1.0) and (abs(dz_astig) > 0.5) and (astig_over_zr > 2.0)
+            hits[-1]["astig_audit"] = {
+                "f_nom_mm": round(float(f_nom), 3),
+                "f_t_mm": round(float(ft), 3),
+                "f_s_mm": round(float(fs), 3),
+                "z_waist_t_mm": round(float(zt), 3),
+                "z_waist_s_mm": round(float(zs), 3),
+                "delta_z_astig_mm": round(float(dz_astig), 3),
+                "z_clc_mm": round(float(z_clc), 3),
+                "w_clc_um": round(float(w_clc_um), 2) if w_clc_um is not None else None,
+                "zr_mean_mm": round(float(zr_mean), 4),
+                "astig_over_zr": round(float(astig_over_zr), 2),
+                "severe": bool(severe_astig),
+            }
+            if inc_deg > 1.0 and abs(dz_astig) > 0.01:
+                hits[-1]["notes"].append(
+                    f"Coddington oblique astigmatism (theta={inc_deg:.2f}°): f_t={ft:.2f} mm, f_s={fs:.2f} mm, "
+                    f"delta_z={dz_astig:+.2f} mm ({astig_over_zr:.1f}x z_R)."
+                )
+                if severe_astig and hits[-1]["status"] == "OK":
+                    hits[-1]["status"] = "WARN"
             queue.append(BeamRay(
                 x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
                 wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl,
@@ -2117,6 +2262,7 @@ def trace_scene(
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                 cw=ray.cw, power_mw=ray.power_mw * refl,
                 jones_p=jp_refl, jones_s=js_refl,
+                ref_wavelength_nm=ray.ref_wavelength_nm,
             ))
 
         elif etype == "oap":
@@ -2136,15 +2282,31 @@ def trace_scene(
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                 cw=ray.cw, power_mw=ray.power_mw * refl,
                 jones_p=jp_refl, jones_s=js_refl,
+                ref_wavelength_nm=ray.ref_wavelength_nm,
             ))
 
         elif etype == "lens":
             f_lens = _f(best_el.get("focal_length_mm") or params.get("efl_mm"), 100.0)
+            if not bool(params.get("achromatic", False)):
+                lam_ref = _f(params.get("design_wavelength_nm"), ray.ref_wavelength_nm or ray.wavelength_nm)
+                if abs(ray.wavelength_nm - lam_ref) > 1e-3:
+                    mat_name = str(params.get("material") or "fused_silica")
+                    n_ref = material_dispersion_props(mat_name, lam_ref)["n"]
+                    n_cur = material_dispersion_props(mat_name, ray.wavelength_nm)["n"]
+                    if n_cur > 1.0001 and n_ref > 1.0001:
+                        f_lens = f_lens * ((n_ref - 1.0) / (n_cur - 1.0))
             tr = _f(params.get("transmission_pct"), 99.0) / 100.0
             qt_out = apply_focusing_power(q2_t, f_lens)
             qs_out = apply_focusing_power(q2_s, f_lens)
+            # Exact paraxial thin-lens chief-ray refraction for off-axis incidence: dtheta = -sign * atan(y_off / f)
+            sign_pass = 1.0 if float(np.dot(ray_d, n_hat)) >= 0.0 else -1.0
+            if abs(f_lens) > 1e-6 and abs(best_offset_mm) > 1e-9:
+                defl_deg = math.degrees(-sign_pass * math.atan(best_offset_mm / f_lens))
+                out_deg = normalize_angle_deg(ray.dir_deg + defl_deg)
+            else:
+                out_deg = ray.dir_deg
             queue.append(BeamRay(
-                x=hx, y=hy, dir_deg=ray.dir_deg, q_t=qt_out, q_s=qs_out,
+                x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
                 wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * tr,
                 pulse_fs=tau_after, m2=ray.m2, branch=ray.branch,
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
@@ -2152,6 +2314,7 @@ def trace_scene(
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                 cw=ray.cw, power_mw=ray.power_mw * tr,
                 jones_p=ray.jones_p, jones_s=ray.jones_s,
+                ref_wavelength_nm=ray.ref_wavelength_nm,
             ))
 
         elif etype == "waveplate":
@@ -2180,6 +2343,7 @@ def trace_scene(
                 tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                 cw=ray.cw, power_mw=ray.power_mw * tr,
                 jones_p=jp_out, jones_s=js_out,
+                ref_wavelength_nm=ray.ref_wavelength_nm,
             ))
 
         elif etype == "pbs":
@@ -2226,6 +2390,7 @@ def trace_scene(
                     tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                     cw=ray.cw, power_mw=ray.power_mw * t_frac,
                     jones_p=jp_t, jones_s=js_t,
+                    ref_wavelength_nm=ray.ref_wavelength_nm,
                 ))
             if r_frac > 1e-5:
                 queue.append(BeamRay(
@@ -2239,6 +2404,7 @@ def trace_scene(
                     tau0_fs=tau0_eff, gdd_fs2=gdd_here, tod_fs3=tod_here, b_integral_rad=b_here,
                     cw=ray.cw, power_mw=ray.power_mw * r_frac,
                     jones_p=jp_r, jones_s=js_r,
+                    ref_wavelength_nm=ray.ref_wavelength_nm,
                 ))
 
         elif etype == "beamsplitter":
@@ -2293,6 +2459,7 @@ def trace_scene(
                     tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                     cw=ray.cw, power_mw=ray.power_mw * (t_pct / 100.0),
                     jones_p=jp_t, jones_s=js_t,
+                    ref_wavelength_nm=ray.ref_wavelength_nm,
                 ))
             if r_pct > 0.01:
                 queue.append(BeamRay(
@@ -2306,6 +2473,7 @@ def trace_scene(
                     tau0_fs=tau0_eff, gdd_fs2=gdd_here, tod_fs3=tod_here, b_integral_rad=b_here,
                     cw=ray.cw, power_mw=ray.power_mw * (r_pct / 100.0),
                     jones_p=jp_r, jones_s=js_r,
+                    ref_wavelength_nm=ray.ref_wavelength_nm,
                 ))
 
         elif etype in ("filter", "etalon", "aperture"):
@@ -2342,6 +2510,7 @@ def trace_scene(
                 tau0_fs=out_tau0_fs, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                 cw=ray.cw, power_mw=ray.power_mw * tr,
                 jones_p=ray.jones_p, jones_s=ray.jones_s,
+                ref_wavelength_nm=ray.ref_wavelength_nm,
             ))
 
     # --- Build 240-Point Continuous Axial Profile w(z) & Fluence(z) Along Main Beam ---
@@ -3358,4 +3527,219 @@ def analyze_measured_beam_profile(
             "raw_y": [round(float(v), 5) for v in raw_y],
             "sim_y": [round(float(v), 5) for v in sim_y],
         },
+    }
+
+
+# ==============================================================================
+# Polychromatic Multi-Wavelength Dispersion Fan & Spatial Chirp / PFT (v1.8)
+# ==============================================================================
+_FAN_PALETTE = ("#38bdf8", "#22d3ee", "#a3e635", "#facc15", "#fb923c", "#f43f5e", "#e11d48")
+
+
+def _fan_color_for_index(idx: int, total: int) -> str:
+    if total <= 1:
+        return "#facc15"
+    pos = int(round((idx / (total - 1)) * (len(_FAN_PALETTE) - 1)))
+    return _FAN_PALETTE[max(0, min(len(_FAN_PALETTE) - 1, pos))]
+
+
+def trace_polychromatic_fan(
+    scene: Dict[str, Any],
+    bandwidth_nm: Optional[float] = None,
+    n_waves: int = 5,
+    detector_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Trace a polychromatic spectral fan [lambda_0 - dlam/2 .. lambda_0 + dlam/2]
+    through the optical bench to quantify:
+      - Lateral chromatic spread (mm) & lateral dispersion (um/nm) at detector
+      - Angular dispersion d(theta)/d(lambda) (mrad/nm)
+      - Longitudinal chromatic focal shift delta_f (mm) across singlet lenses
+      - Spatial chirp (mm) & exact Bor/Martinez Pulse-Front Tilt PFT = -(lam0/c)*(dtheta/dlam) [fs/mm]
+    """
+    base_scene = copy.deepcopy(scene)
+    elements: List[Dict[str, Any]] = list(base_scene.get("elements") or [])
+    src = next((e for e in elements if e.get("type") == "laser_source"), None)
+    if src is None:
+        return {"error": "No laser_source found in scene for polychromatic analysis."}
+
+    sp = src.get("params") or {}
+    lam0 = max(_f(sp.get("wavelength_nm"), 800.0), 180.0)
+    is_cw = is_cw_source(sp)
+    if bandwidth_nm is not None:
+        bw_val = float(bandwidth_nm)
+        if not math.isfinite(bw_val) or bw_val <= 0.0:
+            raise ValueError("bandwidth_nm must be a finite positive number.")
+    elif sp.get("bandwidth_nm") is not None and sp.get("bandwidth_nm") != "":
+        bw_val = _f(sp.get("bandwidth_nm"), 20.0)
+    elif not is_cw:
+        tau0 = max(_f(sp.get("pulse_fs"), 50.0), 1.0)
+        bw_val = (0.4413 * (lam0 ** 2)) / (299.792458 * tau0)
+    else:
+        bw_val = 20.0
+    bw_nm = float(np.clip(bw_val, 0.2, min(400.0, 0.6 * lam0)))
+
+    try:
+        nw = int(n_waves)
+    except (TypeError, ValueError):
+        raise ValueError("n_waves must be an integer between 3 and 7.")
+    if nw < 3 or nw > 7:
+        raise ValueError("n_waves must be between 3 and 7.")
+    if nw % 2 == 0:
+        nw += 1
+
+    wls = np.linspace(lam0 - 0.5 * bw_nm, lam0 + 0.5 * bw_nm, nw)
+    base_trace = trace_scene(base_scene, include_profile=False, include_mech=False, ref_wavelength_nm=lam0)
+    det = _pick_primary_detector(elements, base_trace.get("hits") or [], detector_id=detector_id)
+    det_id = str(det.get("id") or "") if det else ""
+    det_c = np.array([_f(det.get("x"), 0.0), _f(det.get("y"), 0.0)], dtype=np.float64) if det else np.zeros(2)
+    det_n = deg2vec(_f(det.get("angle_deg"), 0.0)) if det else np.array([1.0, 0.0])
+    det_t = np.array([-det_n[1], det_n[0]], dtype=np.float64)
+
+    fan_segments: List[Dict[str, Any]] = []
+    per_wave: List[Dict[str, Any]] = []
+
+    for idx, wl in enumerate(wls):
+        wl_f = float(wl)
+        col_hex = _fan_color_for_index(idx, nw)
+        sc_w = copy.deepcopy(base_scene)
+        for el in sc_w.get("elements") or []:
+            if el.get("type") == "laser_source":
+                el.setdefault("params", {})["wavelength_nm"] = wl_f
+        tr_w = trace_scene(sc_w, include_profile=False, include_mech=False, ref_wavelength_nm=lam0)
+        segs_w = tr_w.get("segments") or []
+        hits_w = tr_w.get("hits") or []
+        main_segs_w = [s for s in segs_w if s.get("branch") == "main"]
+        for s in main_segs_w:
+            fan_segments.append({
+                "x1": round(float(s["x1"]), 3),
+                "y1": round(float(s["y1"]), 3),
+                "x2": round(float(s["x2"]), 3),
+                "y2": round(float(s["y2"]), 3),
+                "wavelength_nm": round(wl_f, 3),
+                "color": col_hex,
+                "from_id": s.get("from_id", ""),
+                "to_id": s.get("to_id", ""),
+            })
+
+        # Measure arrival position & direction on target detector (or final main segment)
+        det_hit = _find_detector_hit(hits_w, det_id) if det_id else None
+        arr_seg = None
+        if det_id:
+            arr_seg = next((s for s in reversed(main_segs_w) if s.get("to_id") == det_id), None)
+            if arr_seg is None:
+                arr_seg = next((s for s in reversed(segs_w) if s.get("to_id") == det_id), None)
+        if arr_seg is None and main_segs_w:
+            arr_seg = main_segs_w[-1]
+
+        u_lat = None
+        dir_deg = None
+        if det_hit is not None:
+            hp = np.array([float(det_hit["x"]), float(det_hit["y"])], dtype=np.float64)
+            u_lat = float(np.dot(hp - det_c, det_t))
+        if arr_seg is not None:
+            dir_deg = float(arr_seg["dir_deg"])
+            if u_lat is None and det is not None:
+                # Project spectral ray cleanly onto the infinite detector plane (never mix planes!)
+                r_o = np.array([float(arr_seg["x1"]), float(arr_seg["y1"])], dtype=np.float64)
+                r_d = deg2vec(dir_deg)
+                denom = float(np.dot(r_d, det_n))
+                if abs(denom) > 1e-6:
+                    t_plane = float(np.dot(det_c - r_o, det_n)) / denom
+                    if t_plane > 0.0:
+                        p_plane = r_o + t_plane * r_d
+                        u_lat = float(np.dot(p_plane - det_c, det_t))
+
+        # Track exact waist distance s_waist = -q1_re strictly relative to a focusing optic (never laser_source z0!)
+        el_type_by_id = {str(e.get("id") or ""): str(e.get("type") or "") for e in elements}
+        s_waist_mm = None
+        focus_from_id = ""
+        for s in main_segs_w:
+            q1_re = float(s.get("q1_re", 0.0))
+            fid = str(s.get("from_id") or "")
+            if q1_re < -1e-3 and el_type_by_id.get(fid) in FOCUS_OPTIC_TYPES:
+                s_waist_mm = -q1_re
+                focus_from_id = fid
+
+        path_sig = tuple(str(s.get("from_id") or "") for s in main_segs_w)
+        per_wave.append({
+            "wavelength_nm": round(wl_f, 3),
+            "color": col_hex,
+            "hit_detector": det_hit is not None,
+            "lateral_u_mm": round(u_lat, 5) if u_lat is not None else None,
+            "arrival_dir_deg": round(dir_deg, 5) if dir_deg is not None else None,
+            "z_waist_mm": round(s_waist_mm, 4) if s_waist_mm is not None else None,
+            "focus_from_id": focus_from_id,
+            "path_sig": list(path_sig),
+            "gdd_fs2": float(tr_w.get("summary", {}).get("total_gdd_fs2", 0.0)),
+        })
+
+    # Enforce strict optical-path consistency with the central wavelength (reject stray rays missing an optic!)
+    center_rec = per_wave[len(per_wave) // 2] if per_wave else None
+    center_path = center_rec["path_sig"] if center_rec else []
+    center_focus_id = center_rec["focus_from_id"] if center_rec else ""
+    consistent = [r for r in per_wave if r["path_sig"] == center_path]
+    valid_u = [(r["wavelength_nm"], r["lateral_u_mm"]) for r in consistent if r["lateral_u_mm"] is not None]
+    valid_a = [(r["wavelength_nm"], r["arrival_dir_deg"]) for r in consistent if r["arrival_dir_deg"] is not None and r["lateral_u_mm"] is not None]
+    valid_z = [
+        (r["wavelength_nm"], r["z_waist_mm"])
+        for r in consistent
+        if r["z_waist_mm"] is not None and (not center_focus_id or r["focus_from_id"] == center_focus_id)
+    ]
+
+    lat_spread_mm = 0.0
+    lat_disp_um_nm = 0.0
+    if len(valid_u) >= 2:
+        u_vals = [v[1] for v in valid_u]
+        lat_spread_mm = float(max(u_vals) - min(u_vals))
+        dlam_span = max(valid_u[-1][0] - valid_u[0][0], 1e-6)
+        lat_disp_um_nm = 1000.0 * (valid_u[-1][1] - valid_u[0][1]) / dlam_span
+
+    ang_disp_mrad_nm = 0.0
+    pft_fs_mm = 0.0
+    if len(valid_a) >= 2:
+        # Unwrap arrival angles around central wavelength so +-180 deg boundaries never corrupt dtheta/dlam
+        a_ref = valid_a[len(valid_a) // 2][1]
+        a_unwrapped = [a_ref + normalize_angle_deg(a - a_ref) for _, a in valid_a]
+        dlam_span = max(valid_a[-1][0] - valid_a[0][0], 1e-6)
+        dtheta_rad_per_nm = math.radians(a_unwrapped[-1] - a_unwrapped[0]) / dlam_span
+        ang_disp_mrad_nm = 1000.0 * dtheta_rad_per_nm
+        # Exact Bor/Martinez PFT = -(lam0 / c) * (dtheta / dlam), with c = 0.000299792458 mm/fs
+        pft_fs_mm = -(lam0 * dtheta_rad_per_nm) / 0.000299792458
+
+    long_shift_mm = 0.0
+    if len(valid_z) >= 2:
+        long_shift_mm = float(valid_z[-1][1] - valid_z[0][1])
+
+    # Collect Coddington astigmatism & converging filter IndWFE hits from central trace
+    astig_hits = [
+        {"element_id": h["element_id"], "label": h["label"], **h["astig_audit"]}
+        for h in (base_trace.get("hits") or [])
+        if isinstance(h.get("astig_audit"), dict)
+    ]
+    filter_wfe_hits = [
+        {"element_id": h["element_id"], "label": h["label"], **h["filter_audit"]}
+        for h in (base_trace.get("hits") or [])
+        if isinstance(h.get("filter_audit"), dict)
+    ]
+
+    return {
+        "center_wavelength_nm": round(lam0, 3),
+        "bandwidth_nm": round(bw_nm, 3),
+        "n_waves": int(nw),
+        "detector_id": det_id,
+        "detector_label": str(det.get("label") or det_id) if det else "",
+        "metrics": {
+            "lateral_spread_mm": round(lat_spread_mm, 4),
+            "lateral_disp_um_per_nm": round(lat_disp_um_nm, 3),
+            "angular_disp_mrad_per_nm": round(ang_disp_mrad_nm, 4),
+            "longitudinal_shift_mm": round(long_shift_mm, 4),
+            "spatial_chirp_mm": round(lat_spread_mm, 4),
+            "pft_fs_per_mm": round(pft_fs_mm, 3),
+            "consistent_rays": int(len(consistent)),
+        },
+        "per_wavelength": per_wave,
+        "fan_segments": fan_segments,
+        "astigmatism_hits": astig_hits,
+        "filter_wfe_hits": filter_wfe_hits,
     }

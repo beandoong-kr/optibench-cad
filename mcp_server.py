@@ -36,7 +36,7 @@ import presets as presets_mod
 
 OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.7.0"}
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.8.0"}
 
 
 def _export_root() -> Path:
@@ -175,6 +175,18 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "analyze_polychromatic_dispersion",
+        "description": "Trace a polychromatic multi-wavelength ray fan across [lambda_0 - dlam/2 .. lambda_0 + dlam/2] to compute lateral/angular chromatic dispersion, singlet focal shift, spatial chirp, pulse-front tilt (PFT), Coddington oblique astigmatism, and converging-cone filter IndWFE.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bandwidth_nm": {"type": "number", "description": "Optional spectral span in nm (defaults to source bandwidth or transform-limited pulse FWHM)."},
+                "n_waves": {"type": "integer", "description": "Number of spectral rays (3, 5, or 7; default 5)."},
+                "detector_id": {"type": "string", "description": "Optional target detector element id."},
+            },
+        },
+    },
+    {
         "name": "export_layout",
         "description": "Export the current optical bench layout as SVG, AutoCAD R12 DXF, or BOM CSV text (optionally saving inside OPTIBENCH_EXPORT_DIR).",
         "inputSchema": {
@@ -274,6 +286,20 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             tol = copy.deepcopy(tol)
             tol["monte_carlo"].pop("samples", None)
         return {"live_server_online": BRIDGE.online, **tol}
+
+    if name == "analyze_polychromatic_dispersion":
+        sc = BRIDGE.get_scene()
+        try:
+            poly = pe.trace_polychromatic_fan(
+                sc,
+                bandwidth_nm=args.get("bandwidth_nm"),
+                n_waves=args.get("n_waves", 5),
+                detector_id=args.get("detector_id"),
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+        poly_compact = {k: v for k, v in poly.items() if k != "fan_segments"}
+        return {"live_server_online": BRIDGE.online, **poly_compact}
 
     if name == "export_layout":
         fmt = str(args.get("format") or "svg").lower()

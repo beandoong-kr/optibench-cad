@@ -665,6 +665,29 @@ class TestCopilotAndMCP(unittest.TestCase):
         self.assertFalse(ver_gh["passed"])
         self.assertGreaterEqual(ver_gh["ghost_hazard_count"], 1)
 
+    def test_v18_polychromatic_copilot_mcp_and_http_validation(self) -> None:
+        p_grat = presets.list_presets()[4]
+        r_poly = ce.run_copilot("check polychromatic", p_grat, mode="local")
+        self.assertTrue(r_poly["ok"])
+        self.assertIn("Polychromatic audit", r_poly["explanation"])
+        self.assertIn("Spatial chirp=", r_poly["explanation"])
+
+        mcp_out = mcp_server.handle_tool_call("analyze_polychromatic_dispersion", {"bandwidth_nm": 40.0, "n_waves": 5})
+        self.assertNotIn("error", mcp_out)
+        self.assertIn("metrics", mcp_out)
+        self.assertEqual(mcp_out["n_waves"], 5)
+
+        with self.assertRaises(ValueError):
+            ce.pe.trace_polychromatic_fan(p_grat, bandwidth_nm=-10.0)
+        with self.assertRaises(ValueError):
+            ce.pe.trace_polychromatic_fan(p_grat, n_waves=99)
+
+        # P1 #6: 'set delta   lambda to 40 nm' (multiple spaces) must update ONLY bandwidth_nm, NOT carrier wavelength_nm!
+        r_bw = ce.run_copilot("set delta   lambda to 40 nm", p_grat, mode="local")
+        src_bw = next(e for e in r_bw["scene"]["elements"] if e["type"] == "laser_source")
+        self.assertEqual(src_bw["params"]["bandwidth_nm"], 40.0)
+        self.assertEqual(src_bw["params"]["wavelength_nm"], 800.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -611,7 +611,7 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 p["power_mw"] = pw_mw
                 changed.append(f"avg power={pw_mw:g} mW")
 
-            for k in ("wavelength_nm", "energy_mj", "pulse_fs", "w0_mm", "z0_mm", "m2", "rep_hz", "initial_gdd_fs2"):
+            for k in ("wavelength_nm", "bandwidth_nm", "energy_mj", "pulse_fs", "w0_mm", "z0_mm", "m2", "rep_hz", "initial_gdd_fs2"):
                 if k in act and act[k] is not None:
                     p[k] = _f(act[k], p.get(k, 1.0) or 1.0)
                     changed.append(f"{k}={p[k]:g}")
@@ -979,6 +979,19 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
             f"Hit={mc['hit_rate_pct']:.1f}%, Safe={mc['safe_rate_pct']:.1f}%, "
             f"RMS wander={mc['wander_rms_mm']:.2f} mm (P95={mc['wander_p95_mm']:.2f} mm).{top_str}"
         )
+    if re.search(r"\b(?:check|run|audit)\s+(?:polychromatic|chromatic|pft|pulse[\s-]*front|astigmatism|spatial[\s-]*chirp)\b", low):
+        poly = pe.trace_polychromatic_fan(scene, n_waves=5)
+        if "error" in poly:
+            return [], f"Polychromatic analysis unavailable: {poly['error']}"
+        pm = poly["metrics"]
+        ast = poly.get("astigmatism_hits") or []
+        ast_s = f" | Coddington Δz={ast[0]['delta_z_astig_mm']:+.2f} mm ({ast[0]['astig_over_zr']:.1f}x z_R)" if ast else ""
+        return [], (
+            f"Polychromatic audit (λ0={poly['center_wavelength_nm']:g} nm, Δλ={poly['bandwidth_nm']:.1f} nm, {poly['n_waves']} rays): "
+            f"Spatial chirp={pm['spatial_chirp_mm']:.3f} mm ({pm['lateral_disp_um_per_nm']:+.1f} um/nm), "
+            f"Ang disp={pm['angular_disp_mrad_per_nm']:+.3f} mrad/nm, "
+            f"Long. shift={pm['longitudinal_shift_mm']:+.3f} mm, PFT={pm['pft_fs_per_mm']:+.1f} fs/mm.{ast_s}"
+        )
     if re.search(r"\b(?:check|audit|inspect)\s+(?:safety|lidt|beam|scene|clearance|collision|efl|dispersion|gdd|b[\s-]*integral|etalon|ghosts?|nyquist|sampling|polarization)\b", low):
         ver_now = verify_scene_physics(scene)
         gh = ver_now.get("ghost_hazards") or []
@@ -997,7 +1010,13 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
         actions.append({"op": "set_table", "lidt_mode": "S-on-1" if ("s" in m_lm.group(1) or "multi" in m_lm.group(1) or "fatigue" in m_lm.group(1)) else "1-on-1"})
 
     # 3. Laser source parameters (can combine multiple in one prompt!)
+    # Parse bandwidth_nm first and strip its span so multi-space 'delta   lambda' never matches carrier 'lambda'
+    low_laser = re.sub(r"\s+", " ", low)
     laser_act: Dict[str, Any] = {"op": "set_laser"}
+    m_bw = re.search(r"(?:bandwidth|delta[\s_]+lambda|dlam)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:nm)?", low_laser)
+    if m_bw:
+        laser_act["bandwidth_nm"] = float(m_bw.group(1))
+        low_laser = low_laser[:m_bw.start()] + " " + low_laser[m_bw.end():]
     for key, pat in [
         ("wavelength_nm", r"(?:wavelength|lambda)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:nm)?"),
         ("power_mw", r"(?:cw\s+power|power|cw)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9eE+-]+)?)\s*mw\b"),
@@ -1006,7 +1025,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
         ("w0_mm", r"(?:waist|w0|beam radius)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:mm)?"),
         ("m2", r"\bm\^?2\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)"),
     ]:
-        m = re.search(pat, low)
+        m = re.search(pat, low_laser)
         if m:
             laser_act[key] = float(m.group(1))
     m_pol = re.search(r"\b(?:polarization|pol)\s*(?:to|=|:)?\s*(rcp|lcp|circular|diag|\+45|-45|45|p|s)\b", low)

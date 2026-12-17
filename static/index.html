@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>OptiBench CAD v1.7 // Open-Source Optical Table CAD &amp; AI Copilot</title>
+  <title>OptiBench CAD v1.8 // Open-Source Optical Table CAD &amp; AI Copilot</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -38,6 +38,7 @@
         <button id="btnBeamVis3x" class="tb-btn beam-scale-btn" data-bscale="3" title="3x Visual beam-width exaggeration (for narrow diode beams)">3× VIS</button>
       </div>
       <button id="btnClearance" class="tb-btn active" title="Toggle Mechanical Mount &amp; Beam-Edge Clearance Audit Overlay">CLR</button>
+      <button id="btnPoly" class="tb-btn" title="Toggle Polychromatic Multi-Wavelength Dispersion Fan Overlay">POLY</button>
       <div class="tb-sep"></div>
       <button id="btnFit" class="tb-btn" title="Fit Table to View [F]">FIT [F]</button>
       <button id="btnTheme" class="tb-btn" title="Toggle Dark / Publication White Canvas">PAPER</button>
@@ -253,6 +254,7 @@
               <button class="cp-chip" data-cmd="load preset pbs">Preset: PBS Iso</button>
               <button class="cp-chip" data-cmd="snap efl">Snap Std EFL</button>
               <button class="cp-chip" data-cmd="check ghosts">Audit Ghosts</button>
+              <button class="cp-chip" data-cmd="check polychromatic">Polychromatic</button>
               <button class="cp-chip" data-cmd="check tolerance">Monte Carlo Tol</button>
               <button class="cp-chip" data-cmd="fix safety">Auto-Fix Safety</button>
               <button class="cp-chip" data-cmd="help">Help</button>

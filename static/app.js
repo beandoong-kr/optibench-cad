@@ -80,6 +80,8 @@ const STATE = {
   paperMode: false,
   beamVisScale: 1, // 1 = true physical 1/e^2 width, 3 = 3x visual exaggeration
   showClearance: true,
+  showPoly: false,
+  polyResult: null,
   dockTab: 'profile',
   dockCollapsed: false,
   // Viewport transform: screen = pan + world * zoom
@@ -484,6 +486,7 @@ function loadPresetById(presetId, recordUndo = true, skipLivePush = false) {
   STATE.psfCacheKey = '';
   STATE.tolResult = null;
   STATE.bcResult = null;
+  STATE.polyResult = null;
   if (dom.dockTolBadge) { dom.dockTolBadge.textContent = 'READY'; dom.dockTolBadge.className = 'dock-badge'; }
   fitToView();
   onSceneChanged(true, skipLivePush);
@@ -520,6 +523,7 @@ async function runTraceNow() {
     STATE.trace = data;
     updateDerivedUI();
     renderAll();
+    if (STATE.showPoly) runPolychromaticFan(seq);
     if (STATE.dockTab === 'psf') {
       maybeRefreshPsf();
     }
@@ -570,6 +574,27 @@ async function refreshFocalPsf(force = false) {
     dom.btnRefreshPsf.disabled = false;
     dom.btnRefreshPsf.textContent = 'Refresh FFT';
   }
+}
+
+async function runPolychromaticFan(expectedSeq = null) {
+  try {
+    const res = await fetch('/api/polychromatic', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scene: STATE.scene, n_waves: 5 }),
+    });
+    const data = await res.json();
+    if (expectedSeq !== null && expectedSeq !== STATE.traceSeq) return;
+    if (!res.ok || !data.ok) return;
+    STATE.polyResult = data;
+    renderAll();
+    renderProfileChart();
+    const pm = data.metrics || {};
+    setStatus(
+      `POLYCHROMATIC FAN (${data.n_waves}λ, Δλ=${fmtNum(data.bandwidth_nm, 1)} nm): ` +
+      `Δx=${fmtNum(pm.spatial_chirp_mm, 2)} mm · Δf=${fmtNum(pm.longitudinal_shift_mm, 2)} mm · PFT=${fmtNum(pm.pft_fs_per_mm, 0)} fs/mm`
+    );
+  } catch (_) {}
 }
 
 function maybeRefreshPsf() {
@@ -985,6 +1010,7 @@ function renderInspector() {
 
   if (el.type === 'laser_source') {
     addP('wavelength_nm', 'λ (nm)', 'number', '1');
+    addP('bandwidth_nm', 'Bandwidth Δλ (nm)', 'number', '1');
     addP('polarization', 'Polarization', 'pol');
     addP('energy_mj', 'Energy (mJ)', 'number', '0.1');
     addP('pulse_fs', 'Pulse τ (fs)', 'number', '1');
@@ -1027,6 +1053,7 @@ function renderInspector() {
   } else if (el.type === 'filter') {
     addP('material', 'Substrate', 'material');
     addP('fwhm_nm', 'FWHM (nm)', 'number', '0.1');
+    addP('cavities', 'Cavities (1-4)', 'number', '1');
     addP('n_eff', 'Index n_eff', 'number', '0.05');
     addP('transmission_pct', 'Trans. (%)', 'number', '1');
     addP('is_isolator', 'Faraday Isolator', 'bool');
@@ -1045,6 +1072,7 @@ function renderInspector() {
     addP('T_pct', 'Transmit T (%)', 'number', '1');
   } else if (el.type === 'lens') {
     addP('material', 'Material', 'material');
+    addP('achromatic', 'Achromatic', 'bool');
     addP('lens_shape', 'Lens Shape', 'lens_shape');
     addP('ar_reflectivity_pct', 'AR Ghost (%)', 'number', '0.1');
     addP('na', 'NA', 'number', '0.01');
@@ -1226,6 +1254,12 @@ function renderInspectorDiagnosticsOnly() {
       <span class="diag-k">Nyquist λf/#/p</span><span class="diag-v ${sa.undersampled ? 'WARN' : 'OK'}">${fmtNum(sa.nyquist_ratio, 2)}× (${fmtNum(sa.spot_dia_px, 1)} px)</span>` : '';
   const polRow = hit.pol_label ? `
       <span class="diag-k">Polarization</span><span class="diag-v">${escHtml(hit.pol_label)} (P ${Math.round((hit.pol_p_frac || 0) * 100)}%)</span>` : '';
+  const ast = hit.astig_audit || null;
+  const astRow = ast ? `
+      <span class="diag-k">Coddington Δz</span><span class="diag-v ${ast.severe ? 'WARN' : ''}">${ast.delta_z_astig_mm >= 0 ? '+' : ''}${fmtNum(ast.delta_z_astig_mm, 2)} mm (${fmtNum(ast.astig_over_zr, 1)}×zR)</span>` : '';
+  const fa = hit.filter_audit || null;
+  const faRow = (fa && fa.ind_wfe_rms_nm !== undefined) ? `
+      <span class="diag-k">Filter IndWFE</span><span class="diag-v ${fa.warn_wfe ? 'WARN' : 'OK'}">${fmtNum(fa.ind_wfe_rms_nm, 1)} nm (S≈${fmtNum(fa.est_strehl, 2)})</span>` : '';
   diagBox.innerHTML = `
     <div class="diag-kv">
       <span class="diag-k">Incidence θi</span><span class="diag-v">${fmtNum(hit.inc_angle_deg, 2)}°</span>
@@ -1235,6 +1269,8 @@ function renderInspectorDiagnosticsOnly() {
       <span class="diag-k">${limLabel}</span><span class="diag-v ${escHtml(hit.status)}">${fmtNum(hit.lidt_pct, 1)}%</span>
       ${polRow}
       ${saRow}
+      ${astRow}
+      ${faRow}
       <span class="diag-k">OPL</span><span class="diag-v">${fmtNum(hit.opl_mm, 1)} mm</span>
       <span class="diag-k">Cum. GDD</span><span class="diag-v">${hit.gdd_fs2 !== undefined ? fmtNum(hit.gdd_fs2, 1) + ' fs²' : '-'}</span>
       <span class="diag-k">B-Integral</span><span class="diag-v ${bCls}">${hit.b_integral_rad !== undefined ? fmtNum(hit.b_integral_rad, 3) + ' rad' : '-'}</span>
@@ -1306,14 +1342,17 @@ function renderProfileChart() {
   const bColor = (summary.max_b_integral_rad || 0) >= 3.0
     ? 'var(--danger)'
     : ((summary.max_b_integral_rad || 0) >= 1.0 ? 'var(--warn)' : 'var(--text-bright)');
+  const polyM = (STATE.showPoly && STATE.polyResult && STATE.polyResult.metrics) ? STATE.polyResult.metrics : null;
+  const polyRow = polyM ? `<div class="pstat-row"><span>Poly Δx / PFT</span><span style="color:#38bdf8">${fmtNum(polyM.spatial_chirp_mm, 2)} mm · ${fmtNum(polyM.pft_fs_per_mm, 0)} fs/mm</span></div>` : '';
   dom.profileStats.innerHTML = `
     <div style="font-size:10px;color:var(--accent);font-weight:700;letter-spacing:0.6px;margin-bottom:2px">MAIN BEAM SUMMARY</div>
     <div class="pstat-row"><span>Total OPL</span><span>${fmtNum(summary.total_opl_mm, 1)} mm</span></div>
     <div class="pstat-row"><span>Min Waist w0</span><span>${summary.min_waist_um ? fmtNum(summary.min_waist_um, 2) + ' µm' : '-'}</span></div>
     <div class="pstat-row"><span>${isCw ? 'Peak CW Irrad.' : 'Peak Intensity'}</span><span>${summary.max_intensity_w_cm2 ? fmtSci(summary.max_intensity_w_cm2, 2) : '-'} W/cm²</span></div>
-    <div class="pstat-row"><span>Net GDD / τ</span><span>${fmtNum(summary.total_gdd_fs2, 0)} fs² · ${tauStr}</span></div>
+    <div class="pstat-row"><span>GDD / τ</span><span>${fmtNum(summary.total_gdd_fs2, 0)} fs² · ${tauStr}</span></div>
     <div class="pstat-row"><span>Max B-Integral</span><span style="color:${bColor}">${fmtNum(summary.max_b_integral_rad, 3)} rad</span></div>
     <div class="pstat-row"><span>Pol / Safety</span><span>${escHtml(summary.output_pol_label || 'P')} · ${summary.hotspot_factor || 1}× ${escHtml(summary.lidt_mode || '1-on-1')}</span></div>
+    ${polyRow}
     <div class="pstat-row"><span>Warn / Danger</span><span>${summary.warnings_count || 0} / ${summary.dangers_count || 0}${summary.ghost_hazard_count ? ` · ${summary.ghost_hazard_count} Ghost` : ''}</span></div>
     <div style="margin-top:3px;font-size:10px;color:var(--muted)">
       <span style="color:#38a6ff">━</span> Beam Radius w(z) [mm] · <span style="color:#f0a500">╌</span> ${isCw ? 'I(z) [W/cm²]' : 'F(z) [J/cm²]'}
@@ -2016,6 +2055,21 @@ function renderAll() {
     for (const seg of segs) {
       drawBeamSegment(ctx, seg, paper);
     }
+  }
+
+  // 3b. Optional Polychromatic Multi-Wavelength Dispersion Fan Overlay
+  if (STATE.showPoly && STATE.polyResult && Array.isArray(STATE.polyResult.fan_segments)) {
+    ctx.save();
+    ctx.globalAlpha = paper ? 0.85 : 0.90;
+    ctx.lineWidth = 1.4 / STATE.zoom;
+    for (const fs of STATE.polyResult.fan_segments) {
+      ctx.strokeStyle = fs.color || '#38bdf8';
+      ctx.beginPath();
+      ctx.moveTo(fs.x1, fs.y1);
+      ctx.lineTo(fs.x2, fs.y2);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   // 4. Optical Elements
@@ -3001,7 +3055,7 @@ function bindKeyboardShortcuts() {
 function init() {
   [
     'cadShell', 'connLed', 'presetSelect', 'btnOpenJson', 'btnSaveJson', 'fileJsonInput',
-    'toolSelect', 'toolMeasure', 'btnBeamTrue', 'btnBeamVis3x', 'btnClearance', 'btnFit', 'btnTheme', 'btnUndo', 'btnRedo',
+    'toolSelect', 'toolMeasure', 'btnBeamTrue', 'btnBeamVis3x', 'btnClearance', 'btnPoly', 'btnFit', 'btnTheme', 'btnUndo', 'btnRedo',
     'btnExpSvg', 'btnExpPng', 'btnExpDxf', 'btnExpBom',
     'elemCountTag', 'sceneTree', 'rulerTop', 'rulerLeft', 'canvasWrap', 'benchCanvas',
     'hudCoord', 'hudHole', 'hudZoom', 'hudOpl', 'beamVisBadge', 'measureHud',
@@ -3047,6 +3101,21 @@ function init() {
     setStatus(`CLEARANCE OVERLAY: ${STATE.showClearance ? 'ON' : 'OFF'}`);
     renderAll();
   });
+
+  if (dom.btnPoly) {
+    dom.btnPoly.addEventListener('click', () => {
+      STATE.showPoly = !STATE.showPoly;
+      dom.btnPoly.classList.toggle('active', STATE.showPoly);
+      if (STATE.showPoly) {
+        setStatus('POLYCHROMATIC FAN: ON (COMPUTING SPECTRAL RAYS...)');
+        runPolychromaticFan(null);
+      } else {
+        setStatus('POLYCHROMATIC FAN: OFF');
+        renderAll();
+        renderProfileChart();
+      }
+    });
+  }
 
   dom.btnFit.addEventListener('click', fitToView);
   dom.btnTheme.addEventListener('click', () => {

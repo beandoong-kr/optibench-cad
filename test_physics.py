@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import io
 import math
 import unittest
@@ -999,6 +1000,155 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertAlmostEqual(sa["f_number_loc"], 100.0, delta=0.5)
         self.assertAlmostEqual(sa["nyquist_ratio"], 1.60, delta=0.05)
         self.assertTrue(sa["undersampled"])
+
+    def test_v18_polychromatic_coddington_astigmatism_and_filter_indwfe(self) -> None:
+        # 1. Exact Coddington oblique spherical astigmatism: f=4000 mm @ 2.05 deg -> delta_z = f*sin(th)*tan(th) = +5.125 mm
+        inc_deg = 2.05
+        f_nom = 4000.0
+        expected_dz = f_nom * math.sin(math.radians(inc_deg)) * math.tan(math.radians(inc_deg))
+        sc_astig = {
+            "name": "Coddington Spherical Mirror Test",
+            "table": {"width_mm": 5000.0, "height_mm": 1000.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 500.0, "angle_deg": 0.0,
+                    "diameter_mm": 80.0, "clear_aperture_mm": 70.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "energy_mj": 1.0, "pulse_fs": 50.0, "w0_mm": 25.0, "m2": 1.0},
+                },
+                {
+                    "id": "cm1", "type": "focusing_mirror", "label": "Spherical 4m", "x": 4500.0, "y": 500.0,
+                    "angle_deg": 180.0 - inc_deg,
+                    "diameter_mm": 100.0, "clear_aperture_mm": 90.0, "thickness_mm": 15.0,
+                    "focal_length_mm": f_nom, "lidt_j_cm2": 1.0,
+                },
+            ],
+        }
+        tr_ast = pe.trace_scene(sc_astig, include_profile=False, include_mech=False)
+        cm_hit = next(h for h in tr_ast["hits"] if h["element_id"] == "cm1")
+        aa = cm_hit["astig_audit"]
+        self.assertAlmostEqual(aa["delta_z_astig_mm"], expected_dz, delta=0.06)
+        self.assertAlmostEqual(aa["astig_over_zr"], 0.79, delta=0.08)
+        # Increase oblique angle to 5.0 deg -> severe astigmatism (> 2x z_R)
+        sc_astig["elements"][1]["angle_deg"] = 180.0 - 5.0
+        tr_ast5 = pe.trace_scene(sc_astig, include_profile=False, include_mech=False)
+        aa5 = next(h for h in tr_ast5["hits"] if h["element_id"] == "cm1")["astig_audit"]
+        self.assertGreater(aa5["astig_over_zr"], 2.0)
+        self.assertTrue(aa5["severe"])
+
+        # 2. Converging-cone multi-cavity filter & etalon induced wavefront error (IndWFE)
+        w0_f20 = (800e-6) / (math.pi * 0.025)
+        zr_f20 = math.pi * (w0_f20 ** 2) / 800e-6
+        q_f20 = complex(-100.0, zr_f20)
+        w_f20 = pe.gaussian_radius_mm(q_f20, 800.0, 1.0)
+        fa_1c = pe.analyze_spectral_filter_hit("filter", {"fwhm_nm": 0.1, "n_eff": 1.8, "cavities": 1}, 800.0, 0.0, q_f20, w_f20, 1.0)
+        fa_2c = pe.analyze_spectral_filter_hit("filter", {"fwhm_nm": 0.1, "n_eff": 1.8, "cavities": 2}, 800.0, 0.0, q_f20, w_f20, 1.0)
+        self.assertGreater(fa_1c["ind_wfe_rms_nm"], 20.0)
+        self.assertAlmostEqual(fa_2c["ind_wfe_rms_nm"] / fa_1c["ind_wfe_rms_nm"], 2.0, delta=0.05)
+        self.assertLess(fa_2c["est_strehl"], fa_1c["est_strehl"])
+        q_coll = complex(0.0, 1.0e5)
+        fa_coll = pe.analyze_spectral_filter_hit("filter", {"fwhm_nm": 0.1, "n_eff": 1.8, "cavities": 2}, 800.0, 0.0, q_coll, 5.0, 1.0)
+        self.assertLess(fa_coll["ind_wfe_rms_nm"], 1.0)
+
+        # 3. Polychromatic singlet chromatic focal shift vs achromatic doublet
+        sc_singlet = {
+            "name": "Singlet Chromatic Shift",
+            "table": {"width_mm": 800.0, "height_mm": 300.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "BB", "x": 50.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 550.0, "bandwidth_nm": 200.0, "cw": True, "power_mw": 5.0, "w0_mm": 4.0, "m2": 1.0},
+                },
+                {
+                    "id": "l_sing", "type": "lens", "label": "Singlet", "x": 200.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 6.0, "focal_length_mm": 200.0,
+                    "params": {"material": "fused_silica", "achromatic": False},
+                },
+                {
+                    "id": "cam", "type": "camera", "label": "Cam", "x": 500.0, "y": 150.0, "angle_deg": 180.0,
+                    "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 20.0,
+                },
+            ],
+        }
+        poly_s = pe.trace_polychromatic_fan(sc_singlet, bandwidth_nm=200.0, n_waves=5)
+        n550 = pe.material_dispersion_props("fused_silica", 550.0)["n"]
+        n450 = pe.material_dispersion_props("fused_silica", 450.0)["n"]
+        n650 = pe.material_dispersion_props("fused_silica", 650.0)["n"]
+        expected_df = 200.0 * (n550 - 1.0) * (1.0 / (n650 - 1.0) - 1.0 / (n450 - 1.0))
+        self.assertAlmostEqual(poly_s["metrics"]["longitudinal_shift_mm"], expected_df, delta=0.10)
+
+        sc_singlet["elements"][1]["params"]["achromatic"] = True
+        poly_ach = pe.trace_polychromatic_fan(sc_singlet, bandwidth_nm=200.0, n_waves=5)
+        self.assertAlmostEqual(poly_ach["metrics"]["longitudinal_shift_mm"], 0.0, delta=0.02)
+
+        # Even with a converging source (z0_mm=100), singlet lens chromatic shift is measured at the lens (not source z0!)
+        sc_sing_z0 = copy.deepcopy(sc_singlet)
+        sc_sing_z0["elements"][0]["params"]["z0_mm"] = 100.0
+        sc_sing_z0["elements"][1]["params"]["achromatic"] = False
+        poly_z0 = pe.trace_polychromatic_fan(sc_sing_z0, bandwidth_nm=200.0, n_waves=5)
+        self.assertGreater(poly_z0["metrics"]["longitudinal_shift_mm"], 0.2)
+
+        # 4. Dispersing prism angular dispersion & exact Bor/Martinez PFT + parallel Treacy grating-pair cancellation
+        p_prism = presets.list_presets()[5]
+        poly_pr = pe.trace_polychromatic_fan(p_prism, bandwidth_nm=100.0, n_waves=5)
+        self.assertGreater(abs(poly_pr["metrics"]["angular_disp_mrad_per_nm"]), 0.01)
+        expected_pft = -(poly_pr["center_wavelength_nm"] * (poly_pr["metrics"]["angular_disp_mrad_per_nm"] * 1e-3)) / 0.000299792458
+        self.assertAlmostEqual(poly_pr["metrics"]["pft_fs_per_mm"], expected_pft, delta=2.0)
+
+        p_grat = presets.list_presets()[4]
+        # Before the focusing lens (at l_comp_foc), parallel Treacy pair cancels angular dispersion while keeping spatial chirp!
+        poly_gr_pre = pe.trace_polychromatic_fan(p_grat, bandwidth_nm=40.0, n_waves=5, detector_id="l_comp_foc")
+        self.assertLess(abs(poly_gr_pre["metrics"]["angular_disp_mrad_per_nm"]), 0.01)
+        self.assertGreater(poly_gr_pre["metrics"]["spatial_chirp_mm"], 5.0)
+        # After the focusing lens at the focal-plane target (exact thin-lens chief-ray refraction -y/f!),
+        # the parallel spatially-chirped wavelengths converge onto the focal spot (tiny spatial chirp, nonzero angular dispersion = y/f)!
+        poly_gr_foc = pe.trace_polychromatic_fan(p_grat, bandwidth_nm=40.0, n_waves=5)
+        self.assertLess(poly_gr_foc["metrics"]["spatial_chirp_mm"], 0.35)
+        expected_ang_mrad_nm = (poly_gr_pre["metrics"]["spatial_chirp_mm"] / 300.0) * 1000.0 / 40.0
+        self.assertAlmostEqual(abs(poly_gr_foc["metrics"]["angular_disp_mrad_per_nm"]), expected_ang_mrad_nm, delta=0.05)
+
+        # P1 #2: Achromatic lens inside compressor must show ~0 longitudinal focal shift (not upstream grating OPL!)
+        p_grat_ach = copy.deepcopy(p_grat)
+        for el in p_grat_ach["elements"]:
+            if el["id"] == "l_comp_foc":
+                el.setdefault("params", {})["achromatic"] = True
+        poly_gr_ach = pe.trace_polychromatic_fan(p_grat_ach, bandwidth_nm=40.0, n_waves=5)
+        self.assertAlmostEqual(poly_gr_ach["metrics"]["longitudinal_shift_mm"], 0.0, delta=0.02)
+
+        # P1 #3: Extreme 400-nm bandwidth rejects rays missing G2 so path-consistent PFT stays physical
+        poly_gr_400 = pe.trace_polychromatic_fan(p_grat, bandwidth_nm=400.0, n_waves=5, detector_id="l_comp_foc")
+        self.assertLess(abs(poly_gr_400["metrics"]["pft_fs_per_mm"]), 50.0)
+
+        # P1 #4: Exact Circle of Least Confusion for 200-mm mirror at 45 deg (w0=4 mm) -> z_clc ~ 188.56 mm, w_clc ~ 1333 um
+        sc_clc = {
+            "name": "CLC 45-deg Spherical Mirror",
+            "table": {"width_mm": 1000.0, "height_mm": 600.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 25.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "cw": True, "power_mw": 5.0, "w0_mm": 4.0, "m2": 1.0},
+                },
+                {
+                    "id": "cm45", "type": "focusing_mirror", "label": "CM45", "x": 400.0, "y": 200.0, "angle_deg": 135.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 10.0, "focal_length_mm": 200.0,
+                },
+            ],
+        }
+        tr_clc = pe.trace_scene(sc_clc, include_profile=False, include_mech=False)
+        aa_clc = next(h for h in tr_clc["hits"] if h["element_id"] == "cm45")["astig_audit"]
+        self.assertAlmostEqual(aa_clc["z_clc_mm"], 188.56, delta=0.5)
+        self.assertAlmostEqual(aa_clc["w_clc_um"], 1333.3, delta=25.0)
+
+        # P1 #5: Multi-FSR periodic Airy Fabry-Perot etalon (1 mm, n=1.6, f/5, 800 nm -> ~7.8 FSRs -> collapsed Strehl & warn_wfe!)
+        w0_f5 = (800e-6) / (math.pi * 0.10)
+        zr_f5 = math.pi * (w0_f5 ** 2) / 800e-6
+        q_f5 = complex(-20.0, zr_f5)
+        w_f5 = pe.gaussian_radius_mm(q_f5, 800.0, 1.0)
+        fa_mfsr = pe.analyze_spectral_filter_hit("etalon", {"thickness_um": 1000.0, "n_eff": 1.6, "reflectivity_pct": 92.0}, 800.0, 0.0, q_f5, w_f5, 1.0)
+        self.assertGreater(fa_mfsr["fsr_span"], 5.0)
+        self.assertLess(fa_mfsr["est_strehl"], 0.35)
+        self.assertTrue(fa_mfsr["warn_wfe"])
 
 
 if __name__ == "__main__":

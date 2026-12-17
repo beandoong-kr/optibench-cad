@@ -699,20 +699,22 @@ html, body {
 .profile-stats {
   border-left: 1px solid var(--hairline);
   background: var(--chrome-deep);
-  padding: 8px 10px;
+  padding: 5px 8px;
   overflow-y: auto;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 10px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 2px;
 }
 
 .pstat-row {
   display: flex;
   justify-content: space-between;
+  gap: 6px;
+  white-space: nowrap;
   border-bottom: 1px solid rgba(40, 48, 61, 0.5);
-  padding-bottom: 3px;
+  padding-bottom: 2px;
 }
 
 .pstat-row span:first-child { color: var(--muted); }

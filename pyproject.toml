@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "optibench-cad"
-version = "1.7.0"
+version = "1.8.0"
 description = "Open-source browser-based optical table CAD with exact reflection, M^2 Gaussian ABCD beam propagation, Sellmeier dispersion/B-integral, 2D-FFT focal PSF, Monte Carlo alignment tolerance, raw beam-profile comparison, physics-verified AI Copilot, free stdio MCP server, and SVG/PNG/DXF/BOM export."
 readme = "README.md"
 license = "MIT"

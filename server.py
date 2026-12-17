@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.7 — Precision Optical Bench CAD Backend Server
+OptiBench CAD v1.8 — Precision Optical Bench CAD Backend Server
 ================================================================
 Zero external web-framework dependencies (Python stdlib ThreadingHTTPServer).
 Default endpoint: http://127.0.0.1:8785
@@ -17,6 +17,7 @@ API Endpoints:
   POST /api/focal-psf            -> live 128x128 2D-FFT focal-plane PSF & Strehl preview
   POST /api/tolerance            -> alignment sensitivity tornado & Monte Carlo tolerance audit
   POST /api/beam-compare         -> raw-data measured beam profile upload & ABCD comparison
+  POST /api/polychromatic        -> multi-wavelength chromatic dispersion, Coddington astigmatism & PFT audit
   POST /api/export/svg           -> publication vector SVG download
   POST /api/export/png           -> 300-DPI Matplotlib PNG download
   POST /api/export/dxf           -> AutoCAD/SolidWorks ASCII DXF download
@@ -162,7 +163,7 @@ class _PayloadTooLargeError(ValueError):
 
 
 class CadHandler(BaseHTTPRequestHandler):
-    server_version = "OptiBench-CAD/1.7"
+    server_version = "OptiBench-CAD/1.8"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return  # silent access log
@@ -527,6 +528,27 @@ class CadHandler(BaseHTTPRequestHandler):
                     sample_seed=body.get("sample_seed", 7),
                 )
                 self._send_json({"ok": True, "detector": det_info, **res})
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:
+                self._send_error_json(exc, 500)
+            return
+
+        if path == "/api/polychromatic":
+            try:
+                import physics_engine  # type: ignore
+
+                scene = body.get("scene") if isinstance(body.get("scene"), dict) else _ensure_live_scene()["scene"]
+                res = physics_engine.trace_polychromatic_fan(
+                    scene,
+                    bandwidth_nm=body.get("bandwidth_nm"),
+                    n_waves=body.get("n_waves", 5),
+                    detector_id=body.get("detector_id"),
+                )
+                if "error" in res:
+                    self._send_json({"ok": False, "error": res["error"]}, 400)
+                    return
+                self._send_json({"ok": True, **res})
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:

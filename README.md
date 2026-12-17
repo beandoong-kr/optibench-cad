@@ -15,7 +15,7 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![4f Spatial Filter & 2x Relay Telescope (Dark Theme)](docs/preview_4f_dark.png) | ![90-deg OAP Ultrafast Focusing Beamline (Paper Theme)](docs/preview_oap_paper.png) |
 
-### Interactive CAD UI, Ultrafast Dispersion, Polarization Circuits, Monte Carlo Tolerance & Raw Beam Compare (v1.3–v1.7)
+### Interactive CAD UI, Ultrafast Dispersion, Polarization Circuits, Polychromatic Fans, Monte Carlo Tolerance & Raw Beam Compare (v1.3–v1.8)
 
 | High-Contrast 1:1 Beam Envelope & Standard EFL Snap | 3× Vis Toggle & Collimation-Preserving AI Copilot Snap |
 |---|---|
@@ -33,6 +33,10 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![Raw-Data Measured Beam Profile Upload vs Simulated ABCD Gaussian](docs/ui_v16_beam_compare.png) | ![PBS + QWP Polarization Isolator, D-Cut Pickoff and Camera Nyquist Audit](docs/ui_v17_pbs_isolator_dcut.png) |
 
+| Polychromatic Multi-Wavelength Dispersion Fan, Spatial Chirp & Pulse-Front Tilt (`POLY`, `v1.8`) |
+|---|
+| ![Polychromatic Multi-Wavelength Dispersion Fan in Treacy Compressor](docs/ui_v18_polychromatic_fan.png) |
+
 ---
 
 ## Key Features
@@ -42,6 +46,7 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
   - $M^2$-embedded complex Gaussian $q$-parameter ABCD propagation across free space, lenses, beamsplitters, off-axis spherical mirrors ($f_t = f\cos\theta$, $f_s = f/\cos\theta$), off-axis parabolic mirrors (OAP), anamorphic diffraction gratings ($M_t = \cos\beta/\cos\alpha$), Sellmeier dispersing prisms, and central-hole annular mirrors.
   - **Ultrafast Sellmeier Material Dispersion (GDD/TOD), Pulse Broadening & Nonlinear B-Integral**: Real-time tracking across `Fused Silica`, `N-BK7`, `CaF₂`, `Sapphire`, `Air` (exact ray-box vacuum-chamber clipping + Gouy-angle focal quadrature), and `Vacuum`, exact single-pass Treacy parallel grating-pair negative GDD/positive TOD compression, initial CPA chirp propagation, and tiered `B ≥ 1 rad` (`WARN`) / `B ≥ 3 rad` (`DANGER`) self-focusing alerts.
   - **Narrowband Interference Filter & Fabry-Pérot Etalon Audit**: Angle-tilt resonance blueshift $\lambda(\theta)$, converging-beam ($f/\#$) cone broadening, effective passband $\mathrm{FWHM}_{\text{eff}}$, FSR/finesse, and peak transmission degradation alerts.
+  - **Polychromatic Multi-Wavelength Dispersion Fan, Coddington Astigmatism & Periodic Etalon IndWFE (`POLY`, `/api/polychromatic`, MCP)**: Simultaneously traces 3–7 spectral rays across $\lambda_0 \pm \Delta\lambda/2$ with exact Sellmeier singlet focal shift, paraxial off-axis thin-lens chief-ray refraction ($\Delta\theta = -y/f$), path-consistent lateral/angular dispersion, spatial chirp, and Bor/Martínez pulse-front tilt ($\mathrm{PFT} = -(\lambda_0/c)\,d\theta/d\lambda$), alongside exact Coddington oblique spherical focal-line separation ($\Delta z_{\text{astig}}$ & circle of least confusion $w_t(z) = w_s(z)$) and periodic Airy Fabry-Pérot / multi-cavity converging-cone induced wavefront error ($\mathrm{IndWFE}$).
   - **Jones Polarization Circuits (`pbs`, `waveplate`, Fresnel Brewster)**: Exact 2×2 complex Jones calculus (`P`/`S`/`±45°`/`RCP`/`LCP`), zero-order `QWP`/`HWP` retarders (with reciprocal vs. non-reciprocal forward/return pass geometry), polarizing beamsplitter cubes (`T_p`/`R_s` + extinction ratio leakage tracking), and signed air-dielectric Fresnel amplitudes (`r_s`, `r_p` with exact Brewster-angle phase reversal).
   - **D-Cut Pickoff Clearance, 1st-Order AR Ghost Focus, Camera Nyquist & Multi-Shot `S-on-1` / Hotspot LIDT**: Sharp-edge `d_mirror` pickoff geometry & custom mount footprints, upstream AR ghost-focus & laser-feedback hazard auditing (passing through open apertures), dual-axis camera diffraction/speckle Nyquist sampling (`λ·f/# / p`), and near-field `hotspot_factor` + `S-on-1` multi-shot fatigue LIDT margin controls (protected by LLM anti-cheating invariants).
   - Real-time clear-aperture clipping (including decentered ray offset & sagittal width, `WARN > 75%`, `DANGER ≥ 125%`), native CW irradiance ($I = 2P/(\pi w_t w_s)$) vs. pulsed surface fluence ($\mathrm{J/cm^2}$) and LIDT percentage, peak focal intensity ($\mathrm{W/cm^2}$), normalized vector potential $a_0$, and 2D OBB mechanical mount-collision / passing beam-edge clearance auditing.
