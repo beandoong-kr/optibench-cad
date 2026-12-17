@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.8 — Precision Optical Bench CAD Backend Server
+OptiBench CAD v2.0 — Precision Optical Bench CAD Backend Server
 ================================================================
 Zero external web-framework dependencies (Python stdlib ThreadingHTTPServer).
 Default endpoint: http://127.0.0.1:8785
@@ -9,15 +9,16 @@ API Endpoints:
   GET  /                         -> static/index.html
   GET  /static/<file>            -> static assets (CSS/JS)
   GET  /api/health               -> backend health & module availability
-  GET  /api/presets              -> 6 standard textbook optical bench presets
+  GET  /api/presets              -> 7 standard textbook optical bench presets
   GET  /api/live-scene           -> current live scene (with ?since=<ver> for MCP sync)
   POST /api/live-scene           -> push updated live scene (browser or MCP server)
   POST /api/copilot              -> natural-language optical design & physics verification
   POST /api/trace                -> ray-trace & Gaussian ABCD propagation (trace_scene)
   POST /api/focal-psf            -> live 128x128 2D-FFT focal-plane PSF & Strehl preview
   POST /api/tolerance            -> alignment sensitivity tornado & Monte Carlo tolerance audit
-  POST /api/beam-compare         -> raw-data measured beam profile upload & ABCD comparison
+  POST /api/beam-compare         -> raw-data 8/16-bit TIFF/PNG/CSV Gaussian & annular beam comparison
   POST /api/polychromatic        -> multi-wavelength chromatic dispersion, Coddington astigmatism & PFT audit
+  POST /api/optimize             -> deterministic fail-closed layout optimizer (GDD, DM Strehl, relay diameter)
   POST /api/export/svg           -> publication vector SVG download
   POST /api/export/png           -> 300-DPI Matplotlib PNG download
   POST /api/export/dxf           -> AutoCAD/SolidWorks ASCII DXF download
@@ -63,7 +64,8 @@ if str(BASE_DIR) not in sys.path:
 
 HOST = os.environ.get("OPTIBENCH_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OPTIBENCH_PORT", "8785"))
-MAX_POST_BYTES = 2 * 1024 * 1024  # 2 MiB JSON request cap
+MAX_POST_BYTES = 2 * 1024 * 1024  # 2 MiB default JSON request cap
+MAX_BEAM_COMPARE_POST_BYTES = 6 * 1024 * 1024  # 6 MiB cap for base64 16-bit TIFF uploads on /api/beam-compare
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _LIVE_LOCK = threading.Lock()
@@ -199,17 +201,28 @@ class CadHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _drain_small_body(self) -> None:
+        """Drain tiny unread POST bodies (<= 4 KiB) before sending 403/415 to avoid Windows TCP RST races."""
+        try:
+            length = int((self.headers.get("Content-Length") or "0").strip())
+            if 0 < length <= 4096:
+                self.rfile.read(length)
+        except Exception:
+            pass
+
     def _check_post_security(self) -> bool:
         """Enforce localhost Origin, Sec-Fetch-Site, and application/json Content-Type on POST."""
         if not self._check_host_header():
             return False
         sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if sec_site == "cross-site":
+            self._drain_small_body()
             self._send_json({"ok": False, "error": "Cross-site POST requests are forbidden"}, 403)
             return False
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
             if origin.lower() == "null":
+                self._drain_small_body()
                 self._send_json({"ok": False, "error": "Null Origin POST requests are forbidden"}, 403)
                 return False
             try:
@@ -223,10 +236,12 @@ class CadHandler(BaseHTTPRequestHandler):
                 or org_host not in self._allowed_hostnames()
                 or (org_port is not None and org_port != self._server_port())
             ):
+                self._drain_small_body()
                 self._send_json({"ok": False, "error": "Cross-origin POST requests are forbidden"}, 403)
                 return False
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if ctype != "application/json":
+            self._drain_small_body()
             self._send_json({"ok": False, "error": "Content-Type must be application/json"}, 415)
             return False
         return True
@@ -258,7 +273,7 @@ class CadHandler(BaseHTTPRequestHandler):
         raw = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self._send_bytes(raw, "application/json; charset=utf-8", status=status)
 
-    def _read_json_body(self) -> Dict[str, Any]:
+    def _read_json_body(self, max_bytes: int = MAX_POST_BYTES) -> Dict[str, Any]:
         raw_len = (self.headers.get("Content-Length") or "0").strip()
         try:
             length = int(raw_len)
@@ -266,8 +281,8 @@ class CadHandler(BaseHTTPRequestHandler):
             raise ValueError("Invalid Content-Length header") from exc
         if length < 0:
             raise ValueError("Negative Content-Length header")
-        if length > MAX_POST_BYTES:
-            raise _PayloadTooLargeError(f"Request payload exceeds {MAX_POST_BYTES} byte limit")
+        if length > max_bytes:
+            raise _PayloadTooLargeError(f"Request payload exceeds {max_bytes} byte limit")
         if length == 0:
             return {}
         raw = self.rfile.read(length)
@@ -326,8 +341,8 @@ class CadHandler(BaseHTTPRequestHandler):
                 codex_ready = False
             self._send_json({
                 "ok": True,
-                "app": "OptiBench CAD v1.9",
-                "version": "1.9.0",
+                "app": "OptiBench CAD v2.0",
+                "version": "2.0.0",
                 "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,
@@ -367,8 +382,9 @@ class CadHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        max_bytes = MAX_BEAM_COMPARE_POST_BYTES if path == "/api/beam-compare" else MAX_POST_BYTES
         try:
-            body = self._read_json_body()
+            body = self._read_json_body(max_bytes=max_bytes)
         except _PayloadTooLargeError as exc:
             self._send_json({"ok": False, "error": str(exc)}, 413)
             return
@@ -539,25 +555,72 @@ class CadHandler(BaseHTTPRequestHandler):
                 det_id = body.get("detector_id")
                 sim_dx = body.get("sim_dia_x_mm")
                 sim_dy = body.get("sim_dia_y_mm")
+                sim_hole = body.get("sim_hole_dia_mm")
+                raw_pm = body.get("profile_mode")
+                if raw_pm is None or raw_pm == "":
+                    profile_mode = "gaussian"
+                elif isinstance(raw_pm, str):
+                    profile_mode = raw_pm.strip().lower()
+                else:
+                    raise ValueError("Field 'profile_mode' must be a string ('gaussian' or 'annular').")
                 det_info: Dict[str, Any] = {}
-                if scene is not None and sim_dx is None:
+                if scene is not None:
                     tr = physics_engine.trace_scene(scene, include_profile=False, include_mech=False)
-                    det = physics_engine._pick_primary_detector(scene.get("elements") or [], tr.get("hits") or [], detector_id=det_id)
+                    tr_hits = tr.get("hits") or []
+                    tr_segs = tr.get("segments") or []
+                    els = scene.get("elements") or []
+                    el_by_id = {str(e.get("id") or ""): e for e in els if isinstance(e, dict)}
+                    det = physics_engine._pick_primary_detector(els, tr_hits, detector_id=det_id)
+                    dh = None
                     if det is not None:
                         did = str(det.get("id") or "")
-                        dh = physics_engine._find_detector_hit(tr.get("hits") or [], did)
+                        dh = physics_engine._find_detector_hit(tr_hits, did)
                         det_info = {"id": did, "label": str(det.get("label") or did)}
                         if dh is not None:
-                            sim_dx = dh.get("beam_dia_mm")
-                            sim_dy = dh.get("beam_dia_mm")
+                            if sim_dx is None and sim_dy is None:
+                                sim_dx = dh.get("beam_dia_mm")
+                                sim_dy = dh.get("beam_dia_mm")
+                            elif sim_dx is None:
+                                sim_dx = dh.get("beam_dia_mm")
+                    if sim_hole is None and profile_mode == "annular":
+                        seg_by_to_hit = {s.get("to_hit_idx"): s for s in tr_segs if s.get("to_hit_idx") is not None}
+                        hm_hit = None
+                        if dh is not None and dh in tr_hits:
+                            parent_idx, _ = physics_engine._trace_hit_ancestors(tr_segs, tr_hits)
+                            cur = tr_hits.index(dh)
+                            seen_a: set[int] = set()
+                            while cur is not None and cur not in seen_a:
+                                seen_a.add(cur)
+                                in_s = seg_by_to_hit.get(cur)
+                                p_idx = parent_idx[cur]
+                                if in_s is not None and p_idx is not None:
+                                    port = str(in_s.get("hole_port") or "")
+                                    if port == "annular":
+                                        hm_hit = tr_hits[p_idx]
+                                        break
+                                    if port == "core":
+                                        # Detector is on transmitted solid central-core port -> no hole
+                                        hm_hit = None
+                                        sim_hole = 0.0
+                                        break
+                                cur = p_idx
+                        else:
+                            for h_cur in reversed(tr_hits):
+                                if str(h_cur.get("type") or "") == "hole_mirror" and h_cur.get("status") != "BLOCKED":
+                                    hm_hit = h_cur
+                                    break
+                        if hm_hit is not None and hm_hit.get("hole_dia_projected_mm") is not None:
+                            sim_hole = float(hm_hit["hole_dia_projected_mm"])
                 res = physics_engine.analyze_measured_beam_profile(
                     image_base64=body.get("image_base64"),
                     csv_text=body.get("csv_text"),
                     pixel_um=body.get("pixel_um", 5.5),
                     sim_dia_x_mm=sim_dx,
                     sim_dia_y_mm=sim_dy,
-                    sample_mode=bool(body.get("sample_mode", False)),
+                    sample_mode=physics_engine.parse_bool_flag(body.get("sample_mode"), default=False),
                     sample_seed=body.get("sample_seed", 7),
+                    profile_mode=profile_mode,
+                    sim_hole_dia_mm=sim_hole,
                 )
                 self._send_json({"ok": True, "detector": det_info, **res})
             except ValueError as exc:
@@ -696,7 +759,7 @@ class CadHandler(BaseHTTPRequestHandler):
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="OptiBench CAD v1.9 Local Web Server")
+    parser = argparse.ArgumentParser(description="OptiBench CAD v2.0 Local Web Server")
     parser.add_argument("--host", default=HOST, help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=PORT, help="Bind port (default: 8785)")
     args = parser.parse_args()

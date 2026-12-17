@@ -395,7 +395,9 @@ def snap_standard_efl(focal_length_mm: float, tol_mm: float = 0.25) -> Dict[str,
     nearest_mag = min(STANDARD_EFL_MM, key=lambda v: abs(v - mag))
     nearest = sign * nearest_mag
     delta = nearest - f
-    delta_pct = (100.0 * delta / f) if abs(f) > 1e-9 else 0.0
+    delta_pct = (100.0 * (delta / f)) if abs(f) > 1e-9 else 0.0
+    if not math.isfinite(delta_pct):
+        delta_pct = 0.0
     return {
         "focal_length_mm": round(f, 4),
         "nearest_mm": round(nearest, 3),
@@ -699,12 +701,12 @@ def audit_mechanical_and_efl(
 # ==============================================================================
 def _f(val: Any, default: float) -> float:
     """Safely convert JSON values to a finite float, treating None/bool/empty/NaN/Inf as default."""
-    if val is None or val == "" or isinstance(val, bool):
+    if val is None or val == "" or isinstance(val, (bool, np.bool_)):
         return float(default)
     try:
         v = float(val)
         return v if math.isfinite(v) else float(default)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return float(default)
 
 
@@ -931,8 +933,10 @@ def apply_waveplate_jones(
         waves = 0.5
     else:
         waves = 0.25
+    # Reduce angle modulo 180 deg before radians conversion to avoid large-argument float drift
+    ang_mod = float(fast_axis_deg) % 180.0
     # On reverse propagation (k_rev = -k_fwd), local p_hat flips sign while s_hat (+z) stays fixed -> theta -> -theta
-    theta = math.radians(-float(fast_axis_deg) if reverse_pass else float(fast_axis_deg))
+    theta = math.radians(-ang_mod if reverse_pass else ang_mod)
     c = math.cos(theta)
     s = math.sin(theta)
     jf = c * jp + s * js
@@ -1066,6 +1070,7 @@ class BeamRay:
     z_spherical_rad: float = 0.0
     converging_t: bool = False
     parent_hit_idx: Optional[int] = None
+    hole_port: str = ""        # "" | "annular" | "core" (immediate outgoing port from hole_mirror)
 
 
 def _is_real_focus_converging(q: complex) -> bool:
@@ -1738,6 +1743,7 @@ def trace_scene(
             "pulse_fs": round(float(tau_here), 3),
             "parent_hit_idx": ray.parent_hit_idx,
             "to_hit_idx": None,
+            "hole_port": ray.hole_port,
         })
 
         if ray.branch == "main":
@@ -2122,6 +2128,7 @@ def trace_scene(
             refl = _f(params.get("reflectivity_pct"), 99.5) / 100.0
             hole_d = float(np.clip(_f(params.get("hole_dia_mm"), 12.0), 0.5, dia_mm * 0.9))
             r_h = 0.5 * hole_d * cos_proj
+            hits[-1]["hole_dia_projected_mm"] = round(2.0 * r_h, 4)
             f_core = 1.0 - math.exp(-2.0 * ((r_h / max(w2_t, 1e-6)) ** 2))
             f_ann = max(0.0, 1.0 - f_core)
             hits[-1]["notes"].append(
@@ -2143,6 +2150,7 @@ def trace_scene(
                     z_coma_rad=rz_com, z_spherical_rad=rz_sph,
                     converging_t=conv_after_seg,
                     parent_hit_idx=cur_hit_idx,
+                    hole_port="annular",
                 ))
             # Transmitted central core branch through hole
             if f_core > 1e-4:
@@ -2166,6 +2174,7 @@ def trace_scene(
                     z_spherical_rad=z_sph_in,
                     converging_t=_is_real_focus_converging(q_core),
                     parent_hit_idx=cur_hit_idx,
+                    hole_port="core",
                 ))
 
         elif etype == "grating":
@@ -3453,6 +3462,313 @@ def _render_raw_2d_preview_png(img: np.ndarray, cx_px: float, cy_px: float) -> s
     return base64.b64encode(_encode_rgb_png_bytes(rgb)).decode("ascii")
 
 
+def _enclosed_dark_regions(lit_mask: np.ndarray) -> np.ndarray:
+    """
+    Exact 4-connected topological interior-hole detector using O(runs) scanline BFS.
+    Returns a boolean mask of dark (~lit_mask) pixels strictly enclosed by lit_mask
+    (i.e. unreachable from the outer image boundary via 4-connected dark pixels).
+    """
+    from collections import deque
+
+    h, w = lit_mask.shape
+    ph, pw = h + 2, w + 2
+    dark = np.ones((ph, pw), dtype=bool)
+    dark[1:h + 1, 1:w + 1] = ~lit_mask
+
+    row_runs: List[List[Tuple[int, int]]] = []
+    for r in range(ph):
+        row = dark[r]
+        if not np.any(row):
+            row_runs.append([])
+            continue
+        padded = np.empty(pw + 2, dtype=np.int8)
+        padded[0] = 0
+        padded[1:pw + 1] = row
+        padded[pw + 1] = 0
+        diff = np.diff(padded)
+        starts = np.flatnonzero(diff == 1)
+        ends = np.flatnonzero(diff == -1)
+        row_runs.append([(int(s), int(e)) for s, e in zip(starts, ends)])
+
+    visited: List[List[bool]] = [[False] * len(runs) for runs in row_runs]
+    q: deque[Tuple[int, int]] = deque()
+    if row_runs[0]:
+        visited[0][0] = True
+        q.append((0, 0))
+
+    while q:
+        r, idx = q.popleft()
+        a0, a1 = row_runs[r][idx]
+        for nr in (r - 1, r + 1):
+            if 0 <= nr < ph:
+                n_runs = row_runs[nr]
+                n_vis = visited[nr]
+                for ni, (b0, b1) in enumerate(n_runs):
+                    if b0 >= a1:
+                        break
+                    if not n_vis[ni] and b1 > a0:
+                        n_vis[ni] = True
+                        q.append((nr, ni))
+
+    enclosed = np.zeros((h, w), dtype=bool)
+    for r in range(1, h + 1):
+        for idx, (c0, c1) in enumerate(row_runs[r]):
+            if not visited[r][idx]:
+                enclosed[r - 1, max(0, c0 - 1):min(w, c1 - 1)] = True
+    return enclosed
+
+
+def _largest_connected_component(mask: np.ndarray) -> np.ndarray:
+    """Return the largest 4-connected component of a boolean mask via O(runs) scanline BFS."""
+    from collections import deque
+
+    h, w = mask.shape
+    row_runs: List[List[Tuple[int, int]]] = []
+    for r in range(h):
+        row = mask[r]
+        if not np.any(row):
+            row_runs.append([])
+            continue
+        padded = np.empty(w + 2, dtype=np.int8)
+        padded[0] = 0
+        padded[1:w + 1] = row
+        padded[w + 1] = 0
+        diff = np.diff(padded)
+        starts = np.flatnonzero(diff == 1)
+        ends = np.flatnonzero(diff == -1)
+        row_runs.append([(int(s), int(e)) for s, e in zip(starts, ends)])
+
+    visited: List[List[bool]] = [[False] * len(runs) for runs in row_runs]
+    best_nodes: List[Tuple[int, int, int]] = []
+    best_area = 0
+
+    for r in range(h):
+        for idx in range(len(row_runs[r])):
+            if visited[r][idx]:
+                continue
+            visited[r][idx] = True
+            q: deque[Tuple[int, int]] = deque([(r, idx)])
+            comp: List[Tuple[int, int, int]] = []
+            area = 0
+            while q:
+                cr, ci = q.popleft()
+                a0, a1 = row_runs[cr][ci]
+                comp.append((cr, a0, a1))
+                area += (a1 - a0)
+                for nr in (cr - 1, cr + 1):
+                    if 0 <= nr < h:
+                        n_runs = row_runs[nr]
+                        n_vis = visited[nr]
+                        for ni, (b0, b1) in enumerate(n_runs):
+                            if b0 >= a1:
+                                break
+                            if not n_vis[ni] and b1 > a0:
+                                n_vis[ni] = True
+                                q.append((nr, ni))
+            if area > best_area:
+                best_area = area
+                best_nodes = comp
+
+    out = np.zeros((h, w), dtype=bool)
+    for cr, c0, c1 in best_nodes:
+        out[cr, c0:c1] = True
+    return out
+
+
+def _analyze_annular_geometry(
+    w_pos: np.ndarray,
+    px_mm: float,
+    cx_px: float,
+    cy_px: float,
+) -> Dict[str, Any]:
+    """
+    Exact unsmoothed annular (doughnut) beam geometry analyzer from raw 2D pixel intensities.
+    Uses exact 4-connected topological hole detection so concentric, eccentric, sparse-ring,
+    and flat-top annular profiles are measured accurately without smoothing or bin-0 artifacts.
+    """
+    h, w = w_pos.shape
+    i_max = float(np.max(w_pos)) if w_pos.size else 0.0
+    if i_max <= 1e-12:
+        return {
+            "has_central_hole": False,
+            "outer_dia_mm": 0.0,
+            "outer_fwhm_mm": 0.0,
+            "inner_hole_dia_mm": 0.0,
+            "obscuration_ratio": 0.0,
+            "area_obscuration_pct": 0.0,
+            "hole_dx_mm": 0.0,
+            "hole_dy_mm": 0.0,
+            "concentricity_offset_mm": 0.0,
+            "center_extinction_pct": 0.0,
+            "outer_center_px": (cx_px, cy_px),
+            "radial_r_mm": [],
+            "radial_raw": [],
+        }
+
+    # Robust reference intensity above median floor (immune to 1 ADU background on sparse rings)
+    i_bg = float(np.median(w_pos))
+    span_bg = max(i_max - i_bg, 0.0)
+    nz = w_pos[w_pos > (i_bg + 0.05 * span_bg)]
+    i_ref = float(np.percentile(nz, 99.0)) if nz.size >= 20 else i_max
+    if i_ref <= 1e-12:
+        i_ref = i_max
+
+    # 1. Filled outer 1/e^2 envelope via exact topological hole filling
+    lit_e2 = w_pos >= (0.135335 * i_ref)
+    enclosed_e2 = _enclosed_dark_regions(lit_e2)
+    filled_e2 = _largest_connected_component(lit_e2 | enclosed_e2) if np.any(lit_e2) else lit_e2
+    f_ys, f_xs = np.nonzero(filled_e2)
+    if f_xs.size >= 9:
+        ox_px = float(np.mean(f_xs))
+        oy_px = float(np.mean(f_ys))
+    else:
+        ox_px, oy_px = cx_px, cy_px
+
+    # 2. Pure unsmoothed azimuthal bin average using floor(r) shells [k, k+1)
+    #    (avoids empty bin-0 on even-sized grids where center pixels sit at r = 0.707 px)
+    yy_g, xx_g = np.indices((h, w), dtype=np.float64)
+    rr_px = np.hypot(xx_g - ox_px, yy_g - oy_px)
+    r_max = max(2, int(min(h, w) * 0.5))
+    r_int = np.floor(rr_px).astype(np.int32)
+    in_b = r_int <= r_max
+    counts = np.bincount(r_int[in_b], minlength=r_max + 1).astype(np.float64)
+    sums = np.bincount(r_int[in_b], weights=w_pos[in_b], minlength=r_max + 1)
+    i_rad = np.divide(sums, np.maximum(counts, 1.0))
+
+    r_peak_px = int(np.argmax(i_rad))
+    i_ring_peak = max(float(i_rad[r_peak_px]), 1e-12)
+    thr_half = 0.5 * i_ring_peak
+    thr_e2 = 0.135335 * i_ring_peak
+
+    # 3. Exact 2D topological inner hole detection & concentricity (handles arbitrary eccentricity)
+    lit_half = w_pos >= thr_half
+    enclosed_half = _enclosed_dark_regions(lit_half)
+    hole_union = (enclosed_e2 & filled_e2) | (enclosed_half & filled_e2)
+    has_hole = False
+    r_in_px = 0.0
+    hx_px, hy_px = ox_px, oy_px
+    hole_comp = np.zeros((h, w), dtype=bool)
+    if np.any(hole_union):
+        cand_comp = _largest_connected_component(hole_union)
+        h_ys, h_xs = np.nonzero(cand_comp)
+        if h_xs.size >= 4 and float(np.min(w_pos[cand_comp])) < thr_half:
+            has_hole = True
+            hole_comp = cand_comp
+            hx_px = float(np.mean(h_xs))
+            hy_px = float(np.mean(h_ys))
+            r_in_px = math.sqrt(float(h_xs.size) / math.pi)
+
+    inner_hole_dia_mm = 2.0 * r_in_px * px_mm
+    hole_dx_mm = (hx_px - ox_px) * px_mm
+    hole_dy_mm = (hy_px - oy_px) * px_mm
+    conc_mm = math.hypot(hole_dx_mm, hole_dy_mm)
+
+    # Hole-masked outer radial profile (removes eccentric hole pixels from outer-wing estimation!)
+    outer_valid = in_b & (~hole_comp)
+    o_counts = np.bincount(r_int[outer_valid], minlength=r_max + 1).astype(np.float64)
+    o_sums = np.bincount(r_int[outer_valid], weights=w_pos[outer_valid], minlength=r_max + 1)
+    i_rad_out = np.divide(o_sums, np.maximum(o_counts, 1.0))
+    o_peak_px = int(np.argmax(np.where(o_counts > 0, i_rad_out, -1.0)))
+    o_peak_val = max(float(i_rad_out[o_peak_px]), 1e-12)
+    thr_out_half = 0.5 * o_peak_val
+    thr_out_e2 = 0.135335 * o_peak_val
+
+    def _crossing_outward(arr_r: np.ndarray, cnt_r: np.ndarray, start_r: int, thr: float) -> float:
+        for ri in range(start_r, r_max):
+            if cnt_r[ri] <= 0 or cnt_r[ri + 1] <= 0:
+                continue
+            v0, v1 = float(arr_r[ri]), float(arr_r[ri + 1])
+            if v0 >= thr and v1 < thr:
+                frac = (v0 - thr) / max(v0 - v1, 1e-12)
+                return float(ri) + 0.5 + frac
+        return float(r_max)
+
+    r_out_e2_px = _crossing_outward(i_rad_out, o_counts, o_peak_px, thr_out_e2)
+    r_out_fwhm_px = _crossing_outward(i_rad_out, o_counts, o_peak_px, thr_out_half)
+    outer_dia_thr_mm = 2.0 * r_out_e2_px * px_mm
+    outer_fwhm_mm = 2.0 * r_out_fwhm_px * px_mm
+
+    # 4. Exact discriminator: centered clipped Gaussian I0*exp(-2 r^2/w^2) vs displaced ring I0*exp(-2(r-r0)^2/s^2)
+    #    Centered Gaussian has ln(I) linear in r^2; any displaced ring has ln(I) strictly better fit by (r - r_peak)^2.
+    outer_dia_mm = outer_dia_thr_mm
+    wing_start = min(o_peak_px + 2, r_max)
+    wing_rs = (np.arange(wing_start, r_max + 1, dtype=np.float64) + 0.5) * px_mm
+    wing_is = i_rad_out[wing_start:r_max + 1]
+    wing_cnts = o_counts[wing_start:r_max + 1]
+    w_mask = (wing_cnts >= 4.0) & (wing_is > (0.08 * o_peak_val))
+    if int(np.sum(w_mask)) >= 5:
+        rs_m = wing_rs[w_mask]
+        y_log_w = np.log(np.maximum(wing_is[w_mask], 1e-12))
+        y_mean = float(np.mean(y_log_w))
+        ss_tot = float(np.sum((y_log_w - y_mean) ** 2))
+
+        # Model 1: Centered Gaussian (x1 = r^2)
+        x_cen = rs_m ** 2
+        xc_m = float(np.mean(x_cen))
+        den_c = float(np.sum((x_cen - xc_m) ** 2))
+        if den_c > 1e-15 and ss_tot > 1e-15:
+            slope_c = float(np.sum((x_cen - xc_m) * (y_log_w - y_mean))) / den_c
+            if slope_c < -1e-12:
+                pred_c = y_mean + slope_c * (x_cen - xc_m)
+                ss_res_c = float(np.sum((y_log_w - pred_c) ** 2))
+                r2_cen = 1.0 - (ss_res_c / ss_tot)
+
+                # Model 2: Displaced ring (x2 = (r - r_peak)^2)
+                r_pk_mm = (float(o_peak_px) + 0.5) * px_mm
+                x_disp = (rs_m - r_pk_mm) ** 2
+                xd_m = float(np.mean(x_disp))
+                den_d = float(np.sum((x_disp - xd_m) ** 2))
+                ss_res_d = ss_tot
+                if den_d > 1e-15:
+                    slope_d = float(np.sum((x_disp - xd_m) * (y_log_w - y_mean))) / den_d
+                    if slope_d < -1e-12:
+                        pred_d = y_mean + slope_d * (x_disp - xd_m)
+                        ss_res_d = float(np.sum((y_log_w - pred_d) ** 2))
+
+                cand_outer_mm = 2.0 * math.sqrt(-2.0 / slope_c)
+                cand_w_px = 0.5 * cand_outer_mm / max(px_mm, 1e-9)
+                pred_r_e2_px = math.hypot(float(o_peak_px) + 0.5, cand_w_px)
+                r_e2_rel_err = abs(pred_r_e2_px - r_out_e2_px) / max(r_out_e2_px, 1.0)
+                # Adopt centered-Gaussian 2w ONLY when centered model strictly beats displaced-ring model
+                centered_wins = (o_peak_px <= 1) or (ss_res_c < 0.75 * ss_res_d)
+                if (
+                    centered_wins
+                    and r2_cen >= 0.96
+                    and r_e2_rel_err <= 0.14
+                    and cand_outer_mm > inner_hole_dia_mm * 1.05
+                    and cand_outer_mm <= outer_dia_thr_mm * 1.05
+                ):
+                    outer_dia_mm = cand_outer_mm
+
+    # Enforce physical invariant: outer diameter >= inner hole diameter
+    if outer_dia_mm < inner_hole_dia_mm:
+        outer_dia_mm = max(outer_dia_thr_mm, inner_hole_dia_mm)
+    obs_ratio = min(inner_hole_dia_mm / max(outer_dia_mm, 1e-6), 1.0)
+
+    # Exact central intensity around hole center (or beam center when solid)
+    rr_ctr = np.hypot(xx_g - (hx_px if has_hole else ox_px), yy_g - (hy_px if has_hole else oy_px))
+    ctr_rad = max(1.0, min(2.0, 0.25 * r_in_px) if has_hole else 1.0)
+    ctr_mask = rr_ctr <= max(ctr_rad, float(np.min(rr_ctr)) + 0.5)
+    i_ctr = float(np.mean(w_pos[ctr_mask])) if np.any(ctr_mask) else float(i_rad[0])
+    center_ext = 100.0 * (1.0 - max(0.0, i_ctr) / max(i_ring_peak, 1e-12))
+
+    return {
+        "has_central_hole": bool(has_hole),
+        "outer_dia_mm": round(outer_dia_mm, 4),
+        "outer_fwhm_mm": round(outer_fwhm_mm, 4),
+        "inner_hole_dia_mm": round(inner_hole_dia_mm, 4),
+        "obscuration_ratio": round(obs_ratio, 4),
+        "area_obscuration_pct": round(100.0 * (obs_ratio ** 2), 2),
+        "hole_dx_mm": round(hole_dx_mm, 4),
+        "hole_dy_mm": round(hole_dy_mm, 4),
+        "concentricity_offset_mm": round(conc_mm, 4),
+        "center_extinction_pct": round(float(np.clip(center_ext, 0.0, 100.0)), 2),
+        "outer_center_px": (ox_px, oy_px),
+        "radial_r_mm": [round((float(r_i) + 0.5) * px_mm, 5) for r_i in range(r_max + 1)],
+        "radial_raw": [round(float(v), 5) for v in i_rad],
+    }
+
+
 def analyze_measured_beam_profile(
     image_base64: Optional[str] = None,
     csv_text: Optional[str] = None,
@@ -3461,40 +3777,93 @@ def analyze_measured_beam_profile(
     sim_dia_y_mm: Optional[float] = None,
     sample_mode: bool = False,
     sample_seed: int = 7,
+    profile_mode: str = "gaussian",
+    sim_hole_dia_mm: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Raw-data-first measured camera beam profile analyzer & ABCD simulation comparator.
 
+    Supports 8-bit PNG/JPG/BMP, 16-bit raw grayscale TIFF (full 0..65535 ADU preserved),
+    and 1D/2D CSV files in both `gaussian` and `annular` (doughnut) analysis modes.
     Applies ZERO unrequested smoothing, Gaussian blur, or background subtraction.
-    Computes exact ISO 11146 D4-sigma diameters, centroid, ellipticity, raw 1D
-    horizontal/vertical cross-sections, Gaussian 1/e^2 fit reference, and direct
-    Pearson R^2 / RMSE comparison against simulated OptiBench ABCD beam diameters.
     """
-    px_um = float(np.clip(_f(pixel_um, 5.5), 0.1, 500.0))
+    if profile_mode is None or profile_mode == "":
+        pmode = "gaussian"
+    elif isinstance(profile_mode, str):
+        pmode = profile_mode.strip().lower()
+    else:
+        raise ValueError("Field 'profile_mode' must be a string ('gaussian' or 'annular').")
+    if pmode not in ("gaussian", "annular"):
+        raise ValueError(f"Unsupported profile_mode '{profile_mode}'. Use 'gaussian' or 'annular'.")
+
+    def _check_opt_num(val: Any, name: str, default: float) -> float:
+        if val is None or val == "":
+            return float(default)
+        if isinstance(val, bool) or is_nonfinite_raw(val):
+            raise ValueError(f"Field '{name}' must be a finite number.")
+        try:
+            fv = float(val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Field '{name}' must be a finite number.") from exc
+        if not math.isfinite(fv):
+            raise ValueError(f"Field '{name}' must be a finite number.")
+        return fv
+
+    px_um_raw = _check_opt_num(pixel_um, "pixel_um", 5.5)
+    if px_um_raw <= 0.0:
+        raise ValueError("Field 'pixel_um' must be positive.")
+    px_um = float(np.clip(px_um_raw, 0.1, 500.0))
     px_mm = px_um * 1e-3
-    sim_dx = max(_f(sim_dia_x_mm, 4.0), 1e-4)
-    sim_dy = max(_f(sim_dia_y_mm, sim_dx), 1e-4)
+    sim_dx = max(_check_opt_num(sim_dia_x_mm, "sim_dia_x_mm", 4.0), 1e-4)
+    sim_dy = max(_check_opt_num(sim_dia_y_mm, "sim_dia_y_mm", sim_dx), 1e-4)
+    sim_hole_explicit = sim_hole_dia_mm is not None and sim_hole_dia_mm != ""
+    sim_hole_raw = _check_opt_num(sim_hole_dia_mm, "sim_hole_dia_mm", 0.42 * min(sim_dx, sim_dy)) if pmode == "annular" else 0.0
+    if sim_hole_raw < 0.0:
+        raise ValueError("Field 'sim_hole_dia_mm' must be non-negative.")
+    sim_hole = sim_hole_raw if pmode == "annular" else 0.0
+    if pmode == "annular" and sim_hole >= 0.95 * min(sim_dx, sim_dy):
+        if sim_hole_explicit:
+            raise ValueError("Field 'sim_hole_dia_mm' must be smaller than 95% of simulated beam diameter.")
+        sim_hole = 0.42 * min(sim_dx, sim_dy)
+    seed_int = int(_check_opt_num(sample_seed, "sample_seed", 7))
+
     source_kind = "uploaded_image"
+    bit_depth = 12
     img: Optional[np.ndarray] = None
 
     if sample_mode or (not image_base64 and not csv_text):
-        source_kind = "synthetic_sample_raw"
         n_px = 160
         px_mm = max((2.6 * max(sim_dx, sim_dy)) / n_px, 1e-4)
         px_um = px_mm * 1000.0
-        rng = np.random.default_rng(int(_f(sample_seed, 7)))
+        rng = np.random.default_rng(seed_int)
         coords = (np.arange(n_px, dtype=np.float64) - 0.5 * (n_px - 1)) * px_mm
         XX, YY = np.meshgrid(coords, coords)
         wx_true = 0.5 * sim_dx * 1.045
         wy_true = 0.5 * sim_dy * 0.965
         off_x = 0.035 * sim_dx
         off_y = -0.025 * sim_dy
-        clean = 3600.0 * np.exp(-2.0 * (((XX - off_x) / wx_true) ** 2 + ((YY - off_y) / wy_true) ** 2))
-        # Realistic photon shot noise (sqrt(I)) without artificial DC background offset
-        shot = rng.normal(0.0, np.sqrt(np.maximum(clean, 0.0)) * 1.4)
-        img = np.clip(np.round(clean + shot), 0.0, 4095.0)
+        if pmode == "annular":
+            source_kind = "synthetic_annular_16bit_raw"
+            bit_depth = 16
+            clean = 52000.0 * np.exp(-2.0 * (((XX - off_x) / wx_true) ** 2 + ((YY - off_y) / wy_true) ** 2))
+            hx_true = off_x + 0.028 * sim_dx
+            hy_true = off_y - 0.020 * sim_dy
+            r_hole_true = 0.5 * sim_hole * 1.02
+            rr_hole = np.hypot(XX - hx_true, YY - hy_true)
+            # Crisp physical aperture hole mask (0% core transmission, realistic 16-bit shot noise)
+            clean = np.where(rr_hole >= r_hole_true, clean, 0.0)
+            shot = rng.normal(0.0, np.sqrt(np.maximum(clean, 0.0)) * 3.5)
+            img = np.clip(np.round(clean + shot), 0.0, 65535.0)
+        else:
+            source_kind = "synthetic_sample_raw"
+            bit_depth = 12
+            clean = 3600.0 * np.exp(-2.0 * (((XX - off_x) / wx_true) ** 2 + ((YY - off_y) / wy_true) ** 2))
+            # Realistic photon shot noise (sqrt(I)) without artificial DC background offset
+            shot = rng.normal(0.0, np.sqrt(np.maximum(clean, 0.0)) * 1.4)
+            img = np.clip(np.round(clean + shot), 0.0, 4095.0)
     elif csv_text:
         source_kind = "uploaded_csv"
+        bit_depth = 32
         rows: List[List[float]] = []
         for row in csv.reader(io.StringIO(csv_text.strip())):
             nums: List[float] = []
@@ -3534,34 +3903,113 @@ def analyze_measured_beam_profile(
             d4_x = 4.0 * math.sqrt(max(float(np.sum(((x_mm_1d - cx_mm) ** 2) * w_pos)) / s_tot, 0.0))
             fit_x = _fit_1d_gaussian_width_mm(x_mm_1d, raw_x, cx_mm)
             pk = max(float(np.max(raw_x)), 1e-12)
-            sim_x = pk * np.exp(-2.0 * (((x_mm_1d - cx_mm) / (0.5 * sim_dx)) ** 2))
+            ann_1d: Optional[Dict[str, Any]] = None
+            if pmode == "annular":
+                lit1 = w_pos >= (0.135335 * pk)
+                li1 = np.flatnonzero(lit1)
+                if li1.size >= 2:
+                    ocx_1d = 0.5 * (float(x_mm_1d[li1[0]]) + float(x_mm_1d[li1[-1]]))
+                    outer_thr_1d = abs(float(x_mm_1d[li1[-1]]) - float(x_mm_1d[li1[0]]))
+                else:
+                    ocx_1d, outer_thr_1d = cx_mm, d4_x
+                lit_h1 = np.flatnonzero(w_pos >= 0.5 * pk)
+                outer_fwhm_1d = abs(float(x_mm_1d[lit_h1[-1]]) - float(x_mm_1d[lit_h1[0]])) if lit_h1.size >= 2 else outer_thr_1d
+                has_h1 = False
+                inner_1d = 0.0
+                hdx_1d = 0.0
+                ctr_idx = int(np.argmin(np.abs(x_mm_1d - ocx_1d)))
+                ext_1d = 100.0 * (1.0 - max(0.0, float(w_pos[ctr_idx])) / pk)
+                if lit_h1.size >= 2:
+                    i_lo, i_hi = int(lit_h1[0]), int(lit_h1[-1])
+                    mid_slice = w_pos[i_lo:i_hi + 1]
+                    dark_mid = np.flatnonzero(mid_slice < 0.5 * pk)
+                    if dark_mid.size >= 1:
+                        has_h1 = True
+                        d0 = i_lo + int(dark_mid[0])
+                        d1 = i_lo + int(dark_mid[-1])
+                        x_left = 0.5 * (float(x_mm_1d[max(0, d0 - 1)]) + float(x_mm_1d[d0])) if d0 > 0 else float(x_mm_1d[d0])
+                        x_right = 0.5 * (float(x_mm_1d[d1]) + float(x_mm_1d[min(x_mm_1d.size - 1, d1 + 1)])) if d1 + 1 < x_mm_1d.size else float(x_mm_1d[d1])
+                        inner_1d = max(0.0, abs(x_right - x_left))
+                        hdx_1d = 0.5 * (x_left + x_right) - ocx_1d
+                        ext_1d = 100.0 * (1.0 - max(0.0, float(np.min(mid_slice))) / pk)
+                # Hole-invariant outer Gaussian 2w fit on outer wings (|x - ocx| > 0.5*inner_1d)
+                outer_1d = outer_thr_1d
+                r1_abs = np.abs(x_mm_1d - ocx_1d)
+                w1_mask = (r1_abs >= (0.5 * inner_1d + 1e-6)) & (w_pos > 0.08 * pk)
+                if int(np.sum(w1_mask)) >= 5:
+                    r1_m = r1_abs[w1_mask]
+                    y1_log = np.log(np.maximum(w_pos[w1_mask], 1e-12))
+                    y1_mean = float(np.mean(y1_log))
+                    ss_tot1 = float(np.sum((y1_log - y1_mean) ** 2))
+                    x1_cen = r1_m ** 2
+                    x1_cm = float(np.mean(x1_cen))
+                    den1 = float(np.sum((x1_cen - x1_cm) ** 2))
+                    if den1 > 1e-15 and ss_tot1 > 1e-15:
+                        slp1 = float(np.sum((x1_cen - x1_cm) * (y1_log - y1_mean))) / den1
+                        if slp1 < -1e-12:
+                            pred1 = y1_mean + slp1 * (x1_cen - x1_cm)
+                            r2_1 = 1.0 - float(np.sum((y1_log - pred1) ** 2)) / ss_tot1
+                            cand1 = 2.0 * math.sqrt(-2.0 / slp1)
+                            if r2_1 >= 0.96 and cand1 > inner_1d * 1.05 and cand1 <= outer_thr_1d * 1.05:
+                                outer_1d = cand1
+                outer_1d = max(outer_1d, inner_1d)
+                obs_1d = min(inner_1d / max(outer_1d, 1e-6), 1.0)
+                if sim_hole > 0.0:
+                    g1 = np.exp(-2.0 * (((x_mm_1d - ocx_1d) / (0.5 * sim_dx)) ** 2))
+                    sim_u1 = np.where(np.abs(x_mm_1d - ocx_1d) >= 0.5 * sim_hole, g1, 0.0)
+                    sim_x = pk * (sim_u1 / max(float(np.max(sim_u1)), 1e-12))
+                else:
+                    sim_x = pk * np.exp(-2.0 * (((x_mm_1d - ocx_1d) / (0.5 * sim_dx)) ** 2))
+                ann_1d = {
+                    "has_central_hole": bool(has_h1),
+                    "outer_dia_mm": round(outer_1d, 4),
+                    "outer_fwhm_mm": round(outer_fwhm_1d, 4),
+                    "inner_hole_dia_mm": round(inner_1d, 4),
+                    "sim_hole_dia_mm": round(sim_hole, 4),
+                    "obscuration_ratio": round(obs_1d, 4),
+                    "area_obscuration_pct": round(100.0 * (obs_1d ** 2), 2),
+                    "hole_dx_mm": round(hdx_1d, 4),
+                    "hole_dy_mm": 0.0,
+                    "concentricity_offset_mm": round(abs(hdx_1d), 4),
+                    "center_extinction_pct": round(float(np.clip(ext_1d, 0.0, 100.0)), 2),
+                }
+            else:
+                sim_x = pk * np.exp(-2.0 * (((x_mm_1d - cx_mm) / (0.5 * sim_dx)) ** 2))
             r2_x, rmse_x = _pearson_r2_and_rmse(raw_x, sim_x)
+            m1d: Dict[str, Any] = {
+                "d4sigma_x_mm": round(d4_x, 4),
+                "d4sigma_y_mm": None,
+                "d4sigma_major_mm": round(d4_x, 4),
+                "d4sigma_minor_mm": None,
+                "orientation_deg": 0.0,
+                "fit_2w_x_mm": round(fit_x, 4) if fit_x is not None else None,
+                "fit_2w_y_mm": None,
+                "sim_dia_x_mm": round(sim_dx, 4),
+                "sim_dia_y_mm": round(sim_dy, 4),
+                "delta_x_pct": round(100.0 * (d4_x - sim_dx) / sim_dx, 2),
+                "delta_y_pct": None,
+                "centroid_x_mm": round(cx_mm, 4),
+                "centroid_y_mm": 0.0,
+                "ellipticity": None,
+                "r2_x": round(r2_x, 4),
+                "r2_y": None,
+                "rmse_x": round(rmse_x, 4),
+                "rmse_y": None,
+                "bit_depth": int(bit_depth),
+                "raw_min_adu": round(float(np.min(raw_x)), 3),
+                "raw_peak_adu": round(float(np.max(raw_x)), 3),
+            }
+            if ann_1d is not None:
+                m1d["annular"] = ann_1d
             return {
                 "source_kind": "uploaded_csv_1d",
+                "profile_mode": pmode,
+                "bit_depth": int(bit_depth),
                 "raw_unsmoothed": True,
                 "shape_px": [1, int(raw_x.size)],
                 "pixel_um": round(px_um, 3),
                 "preview_png_base64": "",
-                "metrics": {
-                    "d4sigma_x_mm": round(d4_x, 4),
-                    "d4sigma_y_mm": None,
-                    "d4sigma_major_mm": round(d4_x, 4),
-                    "d4sigma_minor_mm": None,
-                    "orientation_deg": 0.0,
-                    "fit_2w_x_mm": round(fit_x, 4) if fit_x is not None else None,
-                    "fit_2w_y_mm": None,
-                    "sim_dia_x_mm": round(sim_dx, 4),
-                    "sim_dia_y_mm": round(sim_dy, 4),
-                    "delta_x_pct": round(100.0 * (d4_x - sim_dx) / sim_dx, 2),
-                    "delta_y_pct": None,
-                    "centroid_x_mm": round(cx_mm, 4),
-                    "centroid_y_mm": 0.0,
-                    "ellipticity": None,
-                    "r2_x": round(r2_x, 4),
-                    "r2_y": None,
-                    "rmse_x": round(rmse_x, 4),
-                    "rmse_y": None,
-                },
+                "metrics": m1d,
                 "slices": {
                     "x_mm": [round(float(v), 5) for v in x_mm_1d],
                     "raw_x": [round(float(v), 5) for v in raw_x],
@@ -3581,15 +4029,16 @@ def analyze_measured_beam_profile(
         b64 = str(image_base64 or "").strip()
         if "," in b64 and b64[:40].lower().startswith("data:"):
             b64 = b64.split(",", 1)[1]
-        if len(b64) > 3 * 1024 * 1024:
-            raise ValueError("Uploaded image exceeds 2 MiB limit.")
+        if len(b64) > 6 * 1024 * 1024:
+            raise ValueError("Uploaded image exceeds 4 MiB limit.")
         try:
             raw_bytes = base64.b64decode(b64, validate=True)
         except Exception as exc:
             raise ValueError(f"Invalid base64 image payload: {exc}") from exc
-        if len(raw_bytes) > 2 * 1024 * 1024:
-            raise ValueError("Uploaded image exceeds 2 MiB limit.")
+        if len(raw_bytes) > 4 * 1024 * 1024:
+            raise ValueError("Uploaded image exceeds 4 MiB limit.")
 
+        is_tiff = len(raw_bytes) >= 4 and raw_bytes[:4] in (b"II\x2a\x00", b"MM\x00\x2a")
         # Pre-decode header dimension guard (blocks decompression bombs before allocating pixels)
         if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(raw_bytes) >= 24:
             hdr_w, hdr_h = struct.unpack(">II", raw_bytes[16:24])
@@ -3604,15 +4053,24 @@ def analyze_measured_beam_profile(
         arr = None
         try:
             from PIL import Image as _PilImage  # shipped with matplotlib
-            _PilImage.MAX_IMAGE_PIXELS = 2048 * 2048
             with _PilImage.open(io.BytesIO(raw_bytes)) as pil_im:
                 pw_im, ph_im = pil_im.size
                 if pw_im < 4 or ph_im < 4 or pw_im > 2048 or ph_im > 2048:
                     raise ValueError(f"Uploaded image dimensions ({pw_im}x{ph_im}) outside supported 4..2048 range.")
-                if pil_im.mode in ("I;16", "I;16B", "I;16L", "I", "F", "L"):
+                if pil_im.mode in ("I;16", "I;16B", "I;16L", "I;16N", "I;16S"):
+                    bit_depth = 16
+                    arr = np.asarray(pil_im, dtype=np.float64)
+                elif pil_im.mode in ("I", "F"):
+                    bit_depth = 32
+                    arr = np.asarray(pil_im, dtype=np.float64)
+                elif pil_im.mode == "L":
+                    bit_depth = 8
                     arr = np.asarray(pil_im, dtype=np.float64)
                 else:
+                    bit_depth = 8
                     arr = np.asarray(pil_im.convert("RGB"), dtype=np.float64)
+                if is_tiff or str(pil_im.format or "").upper() == "TIFF":
+                    source_kind = f"uploaded_tiff_{bit_depth}bit"
         except ValueError:
             raise
         except ImportError:
@@ -3620,10 +4078,13 @@ def analyze_measured_beam_profile(
             try:
                 decoded = mpimg.imread(io.BytesIO(raw_bytes))
                 arr = np.asarray(decoded, dtype=np.float64)
+                bit_depth = 16 if decoded.dtype == np.uint16 else 8
+                if is_tiff:
+                    source_kind = f"uploaded_tiff_{bit_depth}bit"
             except Exception as exc:
-                raise ValueError(f"Unable to decode image file (use PNG/JPG/BMP): {exc}") from exc
+                raise ValueError(f"Unable to decode image file (use PNG/JPG/BMP/TIFF): {exc}") from exc
         except Exception as exc:
-            raise ValueError(f"Unable to decode image file (use PNG/JPG/BMP): {exc}") from exc
+            raise ValueError(f"Unable to decode image file (use PNG/JPG/BMP/TIFF): {exc}") from exc
 
         if arr.ndim == 3 and arr.shape[2] >= 3:
             img = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
@@ -3673,62 +4134,103 @@ def analyze_measured_beam_profile(
     cx_mm = (cx_px - 0.5 * (w - 1)) * px_mm
     cy_mm = (cy_px - 0.5 * (h - 1)) * px_mm
 
-    # Exact raw 1D cross-sections through the centroid (ZERO smoothing or filtering!)
-    row_c = int(np.clip(round(cy_px), 0, h - 1))
-    col_c = int(np.clip(round(cx_px), 0, w - 1))
+    annular_info: Optional[Dict[str, Any]] = None
+    slice_cx_px, slice_cy_px = cx_px, cy_px
+    if pmode == "annular":
+        annular_info = _analyze_annular_geometry(w_pos, px_mm, cx_px, cy_px)
+        slice_cx_px, slice_cy_px = annular_info["outer_center_px"]
+
+    # Exact raw 1D cross-sections through center (ZERO smoothing or filtering!)
+    row_c = int(np.clip(round(slice_cy_px), 0, h - 1))
+    col_c = int(np.clip(round(slice_cx_px), 0, w - 1))
     raw_x = img[row_c, :]
     raw_y = img[:, col_c]
     x_mm = (xs_px - 0.5 * (w - 1)) * px_mm
     y_mm = (ys_px - 0.5 * (h - 1)) * px_mm
+    scx_mm = (slice_cx_px - 0.5 * (w - 1)) * px_mm
+    scy_mm = (slice_cy_px - 0.5 * (h - 1)) * px_mm
 
-    fit_x_mm = _fit_1d_gaussian_width_mm(x_mm, raw_x, cx_mm)
-    fit_y_mm = _fit_1d_gaussian_width_mm(y_mm, raw_y, cy_mm)
+    fit_x_mm = _fit_1d_gaussian_width_mm(x_mm, raw_x, scx_mm)
+    fit_y_mm = _fit_1d_gaussian_width_mm(y_mm, raw_y, scy_mm)
 
     pk_x = max(float(np.max(raw_x)), 1e-12)
     pk_y = max(float(np.max(raw_y)), 1e-12)
-    sim_x = pk_x * np.exp(-2.0 * (((x_mm - cx_mm) / (0.5 * sim_dx)) ** 2))
-    sim_y = pk_y * np.exp(-2.0 * (((y_mm - cy_mm) / (0.5 * sim_dy)) ** 2))
+    if pmode == "annular" and sim_hole > 0.0:
+        r_sim_h = 0.5 * sim_hole
+        g_x = np.exp(-2.0 * (((x_mm - scx_mm) / (0.5 * sim_dx)) ** 2))
+        g_y = np.exp(-2.0 * (((y_mm - scy_mm) / (0.5 * sim_dy)) ** 2))
+        sim_x_u = np.where(np.abs(x_mm - scx_mm) >= r_sim_h, g_x, 0.0)
+        sim_y_u = np.where(np.abs(y_mm - scy_mm) >= r_sim_h, g_y, 0.0)
+        sim_x = pk_x * (sim_x_u / max(float(np.max(sim_x_u)), 1e-12))
+        sim_y = pk_y * (sim_y_u / max(float(np.max(sim_y_u)), 1e-12))
+    else:
+        sim_x = pk_x * np.exp(-2.0 * (((x_mm - scx_mm) / (0.5 * sim_dx)) ** 2))
+        sim_y = pk_y * np.exp(-2.0 * (((y_mm - scy_mm) / (0.5 * sim_dy)) ** 2))
 
     r2_x, rmse_x = _pearson_r2_and_rmse(raw_x, sim_x)
     r2_y, rmse_y = _pearson_r2_and_rmse(raw_y, sim_y)
     ellip = d4_min_mm / max(d4_maj_mm, 1e-9)
 
-    preview_b64 = _render_raw_2d_preview_png(img, cx_px, cy_px)
+    preview_b64 = _render_raw_2d_preview_png(img, slice_cx_px, slice_cy_px)
+
+    metrics_out: Dict[str, Any] = {
+        "d4sigma_x_mm": round(d4_x_mm, 4),
+        "d4sigma_y_mm": round(d4_y_mm, 4),
+        "d4sigma_major_mm": round(d4_maj_mm, 4),
+        "d4sigma_minor_mm": round(d4_min_mm, 4),
+        "orientation_deg": round(orient_deg, 2),
+        "fit_2w_x_mm": round(fit_x_mm, 4) if fit_x_mm is not None else None,
+        "fit_2w_y_mm": round(fit_y_mm, 4) if fit_y_mm is not None else None,
+        "sim_dia_x_mm": round(sim_dx, 4),
+        "sim_dia_y_mm": round(sim_dy, 4),
+        "delta_x_pct": round(100.0 * (d4_x_mm - sim_dx) / sim_dx, 2),
+        "delta_y_pct": round(100.0 * (d4_y_mm - sim_dy) / sim_dy, 2),
+        "centroid_x_mm": round(cx_mm, 4),
+        "centroid_y_mm": round(cy_mm, 4),
+        "ellipticity": round(ellip, 4),
+        "r2_x": round(r2_x, 4),
+        "r2_y": round(r2_y, 4),
+        "rmse_x": round(rmse_x, 4),
+        "rmse_y": round(rmse_y, 4),
+        "bit_depth": int(bit_depth),
+        "raw_min_adu": round(float(np.min(img)), 3),
+        "raw_peak_adu": round(float(np.max(img)), 3),
+    }
+    slices_out: Dict[str, Any] = {
+        "x_mm": [round(float(v), 5) for v in x_mm],
+        "raw_x": [round(float(v), 5) for v in raw_x],
+        "sim_x": [round(float(v), 5) for v in sim_x],
+        "y_mm": [round(float(v), 5) for v in y_mm],
+        "raw_y": [round(float(v), 5) for v in raw_y],
+        "sim_y": [round(float(v), 5) for v in sim_y],
+    }
+    if annular_info is not None:
+        metrics_out["annular"] = {
+            "has_central_hole": annular_info["has_central_hole"],
+            "outer_dia_mm": annular_info["outer_dia_mm"],
+            "outer_fwhm_mm": annular_info["outer_fwhm_mm"],
+            "inner_hole_dia_mm": annular_info["inner_hole_dia_mm"],
+            "sim_hole_dia_mm": round(sim_hole, 4),
+            "obscuration_ratio": annular_info["obscuration_ratio"],
+            "area_obscuration_pct": annular_info["area_obscuration_pct"],
+            "hole_dx_mm": annular_info["hole_dx_mm"],
+            "hole_dy_mm": annular_info["hole_dy_mm"],
+            "concentricity_offset_mm": annular_info["concentricity_offset_mm"],
+            "center_extinction_pct": annular_info["center_extinction_pct"],
+        }
+        slices_out["radial_r_mm"] = annular_info["radial_r_mm"]
+        slices_out["radial_raw"] = annular_info["radial_raw"]
 
     return {
         "source_kind": source_kind,
+        "profile_mode": pmode,
         "raw_unsmoothed": True,
         "shape_px": [int(h), int(w)],
         "pixel_um": round(px_um, 3),
+        "bit_depth": int(bit_depth),
         "preview_png_base64": preview_b64,
-        "metrics": {
-            "d4sigma_x_mm": round(d4_x_mm, 4),
-            "d4sigma_y_mm": round(d4_y_mm, 4),
-            "d4sigma_major_mm": round(d4_maj_mm, 4),
-            "d4sigma_minor_mm": round(d4_min_mm, 4),
-            "orientation_deg": round(orient_deg, 2),
-            "fit_2w_x_mm": round(fit_x_mm, 4) if fit_x_mm is not None else None,
-            "fit_2w_y_mm": round(fit_y_mm, 4) if fit_y_mm is not None else None,
-            "sim_dia_x_mm": round(sim_dx, 4),
-            "sim_dia_y_mm": round(sim_dy, 4),
-            "delta_x_pct": round(100.0 * (d4_x_mm - sim_dx) / sim_dx, 2),
-            "delta_y_pct": round(100.0 * (d4_y_mm - sim_dy) / sim_dy, 2),
-            "centroid_x_mm": round(cx_mm, 4),
-            "centroid_y_mm": round(cy_mm, 4),
-            "ellipticity": round(ellip, 4),
-            "r2_x": round(r2_x, 4),
-            "r2_y": round(r2_y, 4),
-            "rmse_x": round(rmse_x, 4),
-            "rmse_y": round(rmse_y, 4),
-        },
-        "slices": {
-            "x_mm": [round(float(v), 5) for v in x_mm],
-            "raw_x": [round(float(v), 5) for v in raw_x],
-            "sim_x": [round(float(v), 5) for v in sim_x],
-            "y_mm": [round(float(v), 5) for v in y_mm],
-            "raw_y": [round(float(v), 5) for v in raw_y],
-            "sim_y": [round(float(v), 5) for v in sim_y],
-        },
+        "metrics": metrics_out,
+        "slices": slices_out,
     }
 
 
@@ -3951,10 +4453,10 @@ def trace_polychromatic_fan(
 # Deterministic Fail-Closed Optical Layout & Closed-Loop DM Optimizer (v1.9)
 # ==============================================================================
 def is_nonfinite_raw(val: Any) -> bool:
-    """Return True if val is a non-finite/overflowing int/float or string parsing to NaN/Inf (including '1e309' or 10**400)."""
-    if isinstance(val, bool) or val is None:
+    """Return True if val is a non-finite/overflowing int/float/numpy scalar or string parsing to NaN/Inf."""
+    if isinstance(val, (bool, np.bool_)) or val is None:
         return False
-    if isinstance(val, (int, float)):
+    if isinstance(val, (int, float, np.integer, np.floating)):
         try:
             return not math.isfinite(float(val))
         except OverflowError:

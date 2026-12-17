@@ -25,7 +25,7 @@ jobs:
           pip install -r requirements.txt
       - name: Run unit and exporter test suite
         run: python -m unittest discover -s . -p "test_*.py" -v
-      - name: Verify wheel installation includes static frontend assets
+      - name: Verify wheel installation includes static frontend assets and OptiBench-Gym
         run: |
           pip install --no-deps --target /tmp/optibench_wheel_test .
-          python -c "import sys; sys.path.insert(0, '/tmp/optibench_wheel_test'); import server; idx = server.STATIC_DIR / 'index.html'; assert idx.is_file(), f'Missing {idx}'; print('Wheel static OK:', idx)"
+          python -c "import sys; sys.path.insert(0, '/tmp/optibench_wheel_test'); import server, optibench_gym; idx = server.STATIC_DIR / 'index.html'; assert idx.is_file(), f'Missing {idx}'; assert len(optibench_gym.list_tasks()) == 5; print('Wheel static + Gym OK:', idx)"

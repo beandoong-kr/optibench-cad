@@ -673,7 +673,10 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
             ang = _f(act.get("angle_deg"), 135.0 if etype in pe.REFLECTIVE_TYPES else 0.0)
             fl_raw = act.get("focal_length_mm") if act.get("focal_length_mm") is not None else spec["f"]
             fl = _f(fl_raw, 0.0) if fl_raw is not None else None
-            params = {k: v for k, v in (act.get("params") or {}).items() if v is not None}
+            raw_p = act.get("params")
+            if raw_p is not None and not isinstance(raw_p, dict):
+                raise ValueError("Field 'params' in add_element must be a dict.")
+            params = {k: v for k, v in (raw_p or {}).items() if v is not None}
             if etype == "beamsplitter":
                 r_pct = _f(params.get("R_pct") if params.get("R_pct") is not None else act.get("R_pct"), 50.0)
                 params["R_pct"] = r_pct
@@ -751,14 +754,18 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 el["y"] = round(_f(el.get("y"), 0.0) + _f(act["dy"], 0.0), 4)
                 changed.append(f"y={el['y']:g}")
             if act.get("polarization"):
+                p = el.setdefault("params", {})
                 p["polarization"] = str(act["polarization"]).strip().upper()
                 changed.append(f"pol={p['polarization']}")
             if act.get("label"):
                 el["label"] = str(act["label"])
                 changed.append(f"label='{el['label']}'")
-            if isinstance(act.get("params"), dict):
+            raw_up = act.get("params")
+            if raw_up is not None and not isinstance(raw_up, dict):
+                raise ValueError("Field 'params' in update_element must be a dict.")
+            if isinstance(raw_up, dict):
                 p = el.setdefault("params", {})
-                for pk, pv in act["params"].items():
+                for pk, pv in raw_up.items():
                     if pv is None:
                         if pk == "pulse_fs":
                             p[pk] = 1.0e9
@@ -1442,7 +1449,7 @@ def _audit_llm_scene_invariants(
             for zk in ("defocus_rad", "astig_rad", "astig45_rad", "coma_rad", "spherical_rad"):
                 zv = _f(ep.get(zk), 0.0)
                 oz = abs(_f(prev_p.get(zk), 0.0))
-                if abs(zv) > max(10.0, oz) + 1e-6:
+                if abs(zv) > max(10.0, oz):
                     violations.append(
                         f"Invariant violation: DM '{eid}' actuator '{zk}' = {zv:g} rad exceeds +/-10 rad physical stroke limit."
                     )

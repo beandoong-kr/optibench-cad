@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>OptiBench CAD v1.9 // Open-Source Optical Table CAD &amp; AI Copilot</title>
+  <title>OptiBench CAD v2.0 // Open-Source Optical Table CAD &amp; AI Copilot</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -320,24 +320,26 @@
             <div class="tol-hdr">
               <span>MEASURED PROFILE (RAW)</span>
               <div style="display:flex;gap:4px">
-                <button id="btnBcUpload" class="tb-btn accent" style="height:20px;padding:0 7px" title="Upload PNG/JPG/BMP or CSV intensity map">UPLOAD</button>
-                <button id="btnBcSample" class="tb-btn ok" style="height:20px;padding:0 7px" title="Load synthetic raw CMOS sample">SAMPLE</button>
-                <input id="fileBcInput" type="file" accept=".png,.jpg,.jpeg,.bmp,.csv,image/*,text/csv" style="display:none" />
+                <button id="btnBcUpload" class="tb-btn accent" style="height:20px;padding:0 7px" title="Upload PNG/JPG/BMP, 16-bit TIFF, or CSV intensity map">UPLOAD</button>
+                <button id="btnBcSample" class="tb-btn ok" style="height:20px;padding:0 7px" title="Load synthetic raw CMOS sample (Gaussian or 16-bit Annular)">SAMPLE</button>
+                <input id="fileBcInput" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.csv,image/*,text/csv" style="display:none" />
               </div>
             </div>
             <div class="bc-ctrl-row">
               <select id="bcDetSelect" class="insp-sel" style="flex:1" title="Detector in CAD scene to compare against"></select>
-              <input id="bcPixelUm" class="insp-inp" type="number" step="0.1" min="0.1" max="500" value="5.5" style="width:62px" title="Sensor pixel pitch (um/px)" />
+              <input id="bcPixelUm" class="insp-inp" type="number" step="0.1" min="0.1" max="500" value="5.5" style="width:54px" title="Sensor pixel pitch (um/px)" />
               <span class="insp-lbl" style="width:auto">µm</span>
             </div>
             <div id="bcImgBox" class="bc-img-box">
-              <span style="font-family:var(--mono);font-size:10px;color:var(--muted);text-align:center;padding:6px">Upload PNG/CSV or click SAMPLE</span>
+              <span style="font-family:var(--mono);font-size:10px;color:var(--muted);text-align:center;padding:6px">Upload 16-bit TIFF/PNG/CSV or click SAMPLE</span>
             </div>
           </div>
           <div class="bc-slice-box">
             <div class="subpane-hdr">
-              <span>RAW 1D SLICE vs. SIMULATED ABCD GAUSSIAN (UNSMOOTHED)</span>
+              <span id="bcSliceTitle">RAW 1D SLICE vs. SIMULATED ABCD GAUSSIAN (UNSMOOTHED)</span>
               <div style="display:flex;gap:4px;align-items:center">
+                <button id="btnBcGauss" class="tb-btn active" style="height:18px;padding:0 6px;font-size:9.5px" title="Gaussian beam mode">GAUSS</button>
+                <button id="btnBcAnnular" class="tb-btn" style="height:18px;padding:0 6px;font-size:9.5px" title="Annular (doughnut) beam mode: outer/inner Ø & concentricity">ANNULAR</button>
                 <button id="btnBcAxisX" class="tb-btn active" style="height:18px;padding:0 6px;font-size:9.5px">X-SLICE</button>
                 <button id="btnBcAxisY" class="tb-btn" style="height:18px;padding:0 6px;font-size:9.5px">Y-SLICE</button>
               </div>

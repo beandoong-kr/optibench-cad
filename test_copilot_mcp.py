@@ -847,6 +847,31 @@ class TestCopilotAndMCP(unittest.TestCase):
             st_neg, d_neg = _post("/api/optimize", {"scene": p_relay, "goal": "target_beam_diameter", "target_dia_mm": -10})
             self.assertEqual(st_neg, 400)
             self.assertFalse(d_neg["ok"])
+
+            # v2.0.0: /api/beam-compare annular mode auto-projects hole_mirror hole_dia * cos(45 deg) ~= 7.071 mm
+            p_ann = next(p for p in presets.list_presets() if p["id"] == "annular_hole_mirror_etalon_800nm")
+            st_ann, d_ann = _post("/api/beam-compare", {"scene": p_ann, "sample_mode": True, "profile_mode": "annular"})
+            self.assertEqual(st_ann, 200)
+            self.assertTrue(d_ann["ok"])
+            self.assertEqual(d_ann["bit_depth"], 16)
+            self.assertAlmostEqual(d_ann["metrics"]["annular"]["sim_hole_dia_mm"], 7.0711, delta=0.05)
+
+            # Transmitted central core detector ('cam_core') must NOT inherit a hole (sim_hole_dia_mm == 0.0)
+            st_core, d_core = _post("/api/beam-compare", {"scene": p_ann, "detector_id": "cam_core", "sample_mode": True, "profile_mode": "annular"})
+            self.assertEqual(st_core, 200)
+            self.assertEqual(d_core["metrics"]["annular"]["sim_hole_dia_mm"], 0.0)
+
+            # Explicit sim_dia_x_mm without sim_dia_y_mm preserves symmetric sim_dia_y_mm == sim_dia_x_mm
+            st_sx, d_sx = _post("/api/beam-compare", {"scene": p_ann, "sample_mode": True, "sim_dia_x_mm": 12.0})
+            self.assertEqual(st_sx, 200)
+            self.assertAlmostEqual(d_sx["metrics"]["sim_dia_y_mm"], 12.0, places=3)
+
+            st_bad_pm, d_bad_pm = _post("/api/beam-compare", {"scene": p_ann, "sample_mode": True, "profile_mode": "invalid"})
+            self.assertEqual(st_bad_pm, 400)
+            self.assertFalse(d_bad_pm["ok"])
+
+            st_nan_px, _ = _post("/api/beam-compare", {"scene": p_ann, "sample_mode": True, "pixel_um": "NaN"})
+            self.assertEqual(st_nan_px, 400)
         finally:
             srv.shutdown()
             srv.server_close()

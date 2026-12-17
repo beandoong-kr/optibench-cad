@@ -1421,6 +1421,217 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertGreater(abs(r_sh["before"]["total_gdd_fs2"]), 20000.0)
         self.assertLess(abs(r_sh["after"]["total_gdd_fs2"]), 1.0)
 
+    def test_v20_16bit_tiff_and_annular_beam_profiler(self) -> None:
+        import io
+        from PIL import Image
+
+        # 1. Construct a genuine raw unsigned 16-bit (uint16) annular TIFF with known outer 2w=12.0 mm,
+        #    inner hole D=4.8 mm, and deliberate hole offset (+0.30, -0.20) mm — ZERO smoothing!
+        n_px = 160
+        px_um = 150.0  # 0.15 mm/px -> 24 mm FOV
+        px_mm = px_um * 1e-3
+        coords = (np.arange(n_px, dtype=np.float64) - 0.5 * (n_px - 1)) * px_mm
+        XX, YY = np.meshgrid(coords, coords)
+        w_outer = 6.0  # outer 2w = 12.0 mm
+        r_hole = 2.4   # inner hole D = 4.8 mm
+        hx_true, hy_true = 0.30, -0.20
+        arr_f = 58000.0 * np.exp(-2.0 * ((XX ** 2 + YY ** 2) / (w_outer ** 2)))
+        arr_f = np.where(np.hypot(XX - hx_true, YY - hy_true) >= r_hole, arr_f, 0.0)
+        arr_u16 = np.clip(np.round(arr_f), 0, 65535).astype(np.uint16)
+
+        buf = io.BytesIO()
+        Image.fromarray(arr_u16).save(buf, format="TIFF")
+        tiff_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        res = pe.analyze_measured_beam_profile(
+            image_base64=tiff_b64,
+            pixel_um=px_um,
+            sim_dia_x_mm=12.0,
+            sim_dia_y_mm=12.0,
+            profile_mode="annular",
+            sim_hole_dia_mm=4.8,
+        )
+        self.assertTrue(res["raw_unsmoothed"])
+        self.assertEqual(res["bit_depth"], 16)
+        self.assertEqual(res["source_kind"], "uploaded_tiff_16bit")
+        self.assertGreater(res["metrics"]["raw_peak_adu"], 40000.0)
+        ann = res["metrics"]["annular"]
+        self.assertTrue(ann["has_central_hole"])
+        self.assertAlmostEqual(ann["outer_dia_mm"], 12.0, delta=0.5)
+        self.assertAlmostEqual(ann["inner_hole_dia_mm"], 4.8, delta=0.4)
+        self.assertAlmostEqual(ann["obscuration_ratio"], 0.40, delta=0.05)
+        self.assertAlmostEqual(ann["hole_dx_mm"], hx_true, delta=0.15)
+        self.assertAlmostEqual(ann["hole_dy_mm"], hy_true, delta=0.15)
+        self.assertAlmostEqual(ann["concentricity_offset_mm"], math.hypot(hx_true, hy_true), delta=0.15)
+        self.assertGreater(ann["center_extinction_pct"], 95.0)
+        self.assertGreater(res["metrics"]["r2_x"], 0.65)
+
+        # 1b. Concentric 16-bit annular TIFF achieves R^2 > 0.95 and concentricity < 0.10 mm
+        arr_c = 58000.0 * np.exp(-2.0 * ((XX ** 2 + YY ** 2) / (w_outer ** 2)))
+        arr_c = np.where(np.hypot(XX, YY) >= r_hole, arr_c, 0.0)
+        buf_c = io.BytesIO()
+        Image.fromarray(np.clip(np.round(arr_c), 0, 65535).astype(np.uint16)).save(buf_c, format="TIFF")
+        res_c = pe.analyze_measured_beam_profile(
+            image_base64=base64.b64encode(buf_c.getvalue()).decode("ascii"),
+            pixel_um=px_um, sim_dia_x_mm=12.0, sim_dia_y_mm=12.0, profile_mode="annular", sim_hole_dia_mm=4.8,
+        )
+        self.assertLess(res_c["metrics"]["annular"]["concentricity_offset_mm"], 0.10)
+        self.assertGreater(res_c["metrics"]["r2_x"], 0.95)
+
+        # 2. Synthetic 16-bit raw annular sample mode (includes intentional realistic concentricity offset)
+        res_s = pe.analyze_measured_beam_profile(
+            sample_mode=True,
+            sim_dia_x_mm=16.0,
+            sim_dia_y_mm=16.0,
+            profile_mode="annular",
+            sim_hole_dia_mm=7.07,
+        )
+        self.assertEqual(res_s["bit_depth"], 16)
+        self.assertTrue(res_s["metrics"]["annular"]["has_central_hole"])
+        self.assertGreater(res_s["metrics"]["annular"]["concentricity_offset_mm"], 0.15)
+        self.assertGreater(res_s["metrics"]["r2_x"], 0.65)
+
+        # 3. Solid Gaussian beam analyzed in annular mode must report has_central_hole=False
+        res_g = pe.analyze_measured_beam_profile(sample_mode=True, sim_dia_x_mm=8.0, profile_mode="gaussian")
+        self.assertNotIn("annular", res_g["metrics"])
+        res_g_in_ann = pe.analyze_measured_beam_profile(
+            csv_text="\n".join(",".join(f"{v:.1f}" for v in row) for row in (3000.0 * np.exp(-2.0 * ((XX ** 2 + YY ** 2) / (4.0 ** 2))))[::4, ::4]),
+            pixel_um=px_um * 4.0,
+            sim_dia_x_mm=8.0,
+            profile_mode="annular",
+        )
+        self.assertFalse(res_g_in_ann["metrics"]["annular"]["has_central_hole"])
+        self.assertEqual(res_g_in_ann["metrics"]["annular"]["inner_hole_dia_mm"], 0.0)
+
+        # 4. Invalid profile_mode raises ValueError
+        with self.assertRaises(ValueError):
+            pe.analyze_measured_beam_profile(sample_mode=True, profile_mode="bogus_mode")
+
+        # 5. Codex v2.0.0 Part A P1/P2 regressions:
+        # 5a. Displaced Gaussian ring (r0=40 px, w_ring=10 px at 10 um/px): outer_dia >= inner_dia, area_obsc <= 100%
+        n_ring = 160
+        px_r = 10.0
+        px_r_mm = px_r * 1e-3
+        cr = (np.arange(n_ring, dtype=np.float64) - 0.5 * (n_ring - 1))
+        RX, RY = np.meshgrid(cr, cr)
+        RR = np.hypot(RX, RY)
+        ring_img = np.clip(np.round(60000.0 * np.exp(-2.0 * (((RR - 40.0) / 10.0) ** 2))), 0, 65535).astype(np.uint16)
+        buf_r = io.BytesIO()
+        Image.fromarray(ring_img).save(buf_r, format="TIFF")
+        res_ring = pe.analyze_measured_beam_profile(
+            image_base64=base64.b64encode(buf_r.getvalue()).decode("ascii"),
+            pixel_um=px_r, sim_dia_x_mm=1.0, profile_mode="annular", sim_hole_dia_mm=0.68,
+        )
+        ann_r = res_ring["metrics"]["annular"]
+        self.assertTrue(ann_r["has_central_hole"])
+        self.assertGreater(ann_r["outer_dia_mm"], ann_r["inner_hole_dia_mm"])
+        self.assertLessEqual(ann_r["area_obscuration_pct"], 100.0)
+        self.assertAlmostEqual(ann_r["outer_dia_mm"], 1.00, delta=0.06)
+        self.assertAlmostEqual(ann_r["inner_hole_dia_mm"], 0.68, delta=0.06)
+
+        # 5b. Sparse ring in large 513x513 image (99.5th percentile == 0) must still be detected cleanly
+        n_sp = 513
+        cs = np.arange(n_sp, dtype=np.float64) - 256.0
+        SX, SY = np.meshgrid(cs, cs)
+        SR = np.hypot(SX, SY)
+        sp_img = np.where((SR >= 10.0) & (SR <= 15.0), 65535, 0).astype(np.uint16)
+        buf_sp = io.BytesIO()
+        Image.fromarray(sp_img).save(buf_sp, format="TIFF")
+        res_sp = pe.analyze_measured_beam_profile(
+            image_base64=base64.b64encode(buf_sp.getvalue()).decode("ascii"),
+            pixel_um=10.0, sim_dia_x_mm=0.30, profile_mode="annular", sim_hole_dia_mm=0.20,
+        )
+        self.assertTrue(res_sp["metrics"]["annular"]["has_central_hole"])
+        self.assertAlmostEqual(res_sp["metrics"]["annular"]["inner_hole_dia_mm"], 0.20, delta=0.03)
+        self.assertAlmostEqual(res_sp["metrics"]["annular"]["outer_dia_mm"], 0.30, delta=0.03)
+
+        # 5c. Centered even 128x128 beam with 60% core transmission must NOT falsely report 100% extinction or a hole
+        n_ev = 128
+        ce_c = np.arange(n_ev, dtype=np.float64) - 63.5
+        EX, EY = np.meshgrid(ce_c, ce_c)
+        ER = np.hypot(EX, EY)
+        ev_f = 50000.0 * np.exp(-2.0 * ((ER / 35.0) ** 2))
+        ev_f = np.where(ER < 10.0, 0.60 * 50000.0, ev_f)
+        buf_ev = io.BytesIO()
+        Image.fromarray(np.clip(np.round(ev_f), 0, 65535).astype(np.uint16)).save(buf_ev, format="TIFF")
+        res_ev = pe.analyze_measured_beam_profile(
+            image_base64=base64.b64encode(buf_ev.getvalue()).decode("ascii"),
+            pixel_um=10.0, sim_dia_x_mm=0.70, profile_mode="annular", sim_hole_dia_mm=0.20,
+        )
+        self.assertFalse(res_ev["metrics"]["annular"]["has_central_hole"])
+        self.assertLess(res_ev["metrics"]["annular"]["center_extinction_pct"], 50.0)
+
+        # 5d. Heavily eccentric hole (Gaussian w=40 px, hole r=20 px, offset=15 px at 10 um/px)
+        ec_f = 55000.0 * np.exp(-2.0 * ((RR / 40.0) ** 2))
+        ec_f = np.where(np.hypot(RX - 15.0, RY) >= 20.0, ec_f, 0.0)
+        buf_ec = io.BytesIO()
+        Image.fromarray(np.clip(np.round(ec_f), 0, 65535).astype(np.uint16)).save(buf_ec, format="TIFF")
+        res_ec = pe.analyze_measured_beam_profile(
+            image_base64=base64.b64encode(buf_ec.getvalue()).decode("ascii"),
+            pixel_um=10.0, sim_dia_x_mm=0.80, profile_mode="annular", sim_hole_dia_mm=0.40,
+        )
+        ann_ec = res_ec["metrics"]["annular"]
+        self.assertTrue(ann_ec["has_central_hole"])
+        self.assertAlmostEqual(ann_ec["outer_dia_mm"], 0.80, delta=0.04)
+        self.assertAlmostEqual(ann_ec["inner_hole_dia_mm"], 0.40, delta=0.04)
+        self.assertAlmostEqual(ann_ec["concentricity_offset_mm"], 0.15, delta=0.03)
+
+        # 5d2. Broad displaced Gaussian ring (r0=40 px, w_ring=32 px at 10 um/px -> outer 1.44 mm)
+        n_br = 200
+        cbr = np.arange(n_br, dtype=np.float64) - 0.5 * (n_br - 1)
+        BX, BY = np.meshgrid(cbr, cbr)
+        BR = np.hypot(BX, BY)
+        br_img = np.clip(np.round(60000.0 * np.exp(-2.0 * (((BR - 40.0) / 32.0) ** 2))), 0, 65535).astype(np.uint16)
+        buf_br = io.BytesIO()
+        Image.fromarray(br_img).save(buf_br, format="TIFF")
+        res_br = pe.analyze_measured_beam_profile(
+            image_base64=base64.b64encode(buf_br.getvalue()).decode("ascii"),
+            pixel_um=10.0, sim_dia_x_mm=1.44, profile_mode="annular", sim_hole_dia_mm=0.40,
+        )
+        self.assertAlmostEqual(res_br["metrics"]["annular"]["outer_dia_mm"], 1.44, delta=0.08)
+
+        # 5d3. Off-center sparse 513x513 ring with 1 ADU uniform background
+        SR_off = np.hypot(SX - 50.0, SY)
+        sp_bg = np.where((SR_off >= 10.0) & (SR_off <= 15.0), 65535, 1).astype(np.uint16)
+        buf_spbg = io.BytesIO()
+        Image.fromarray(sp_bg).save(buf_spbg, format="TIFF")
+        res_spbg = pe.analyze_measured_beam_profile(
+            image_base64=base64.b64encode(buf_spbg.getvalue()).decode("ascii"),
+            pixel_um=10.0, sim_dia_x_mm=0.30, profile_mode="annular", sim_hole_dia_mm=0.20,
+        )
+        self.assertTrue(res_spbg["metrics"]["annular"]["has_central_hole"])
+        self.assertAlmostEqual(res_spbg["metrics"]["annular"]["outer_dia_mm"], 0.30, delta=0.04)
+        self.assertLess(res_spbg["metrics"]["annular"]["concentricity_offset_mm"], 0.03)
+
+        # 5e. 1D CSV in annular mode preserves annular simulated hole cutout and hole-invariant outer diameter
+        csv_1d_ann = "\n".join(f"{x},{v}" for x, v in [(-3, 0), (-2, 1), (-1, 0), (0, 0), (1, 0), (2, 1), (3, 0)])
+        res_1d_ann = pe.analyze_measured_beam_profile(
+            csv_text=csv_1d_ann, sim_dia_x_mm=6.0, profile_mode="annular", sim_hole_dia_mm=2.0,
+        )
+        self.assertIn("annular", res_1d_ann["metrics"])
+        self.assertTrue(res_1d_ann["metrics"]["annular"]["has_central_hole"])
+        self.assertEqual(res_1d_ann["slices"]["sim_x"][3], 0.0)
+
+        xs_g1d = np.linspace(-8.0, 8.0, 161)
+        vals_g1d = np.where(np.abs(xs_g1d) >= 2.0, np.exp(-2.0 * ((xs_g1d / 3.0) ** 2)), 0.0)
+        csv_g1d = "\n".join(f"{x:.3f},{v:.6f}" for x, v in zip(xs_g1d, vals_g1d))
+        res_g1d = pe.analyze_measured_beam_profile(
+            csv_text=csv_g1d, sim_dia_x_mm=6.0, profile_mode="annular", sim_hole_dia_mm=4.0,
+        )
+        self.assertAlmostEqual(res_g1d["metrics"]["annular"]["outer_dia_mm"], 6.0, delta=0.15)
+
+        # 5f. Explicit sim_hole_dia_mm >= 95% of sim_dia_x_mm raises ValueError instead of silent rewrite
+        with self.assertRaises(ValueError):
+            pe.analyze_measured_beam_profile(sample_mode=True, sim_dia_x_mm=4.0, profile_mode="annular", sim_hole_dia_mm=3.9)
+
+        # 5g. Waveplate angle modulo 180 deg prevents huge-angle range-reduction drift; snap_standard_efl finite on 1e308
+        jp0, js0 = pe.apply_waveplate_jones(1.0 + 0.0j, 0.0j, "qwp", 0.0)
+        jp_big, js_big = pe.apply_waveplate_jones(1.0 + 0.0j, 0.0j, "qwp", 1589629930973429760.0)
+        self.assertAlmostEqual(abs(jp0), abs(jp_big), places=6)
+        self.assertAlmostEqual(abs(js0), abs(js_big), places=6)
+        efl_big = pe.snap_standard_efl(1e308)
+        self.assertTrue(math.isfinite(efl_big["delta_pct"]))
+
 
 if __name__ == "__main__":
     unittest.main()

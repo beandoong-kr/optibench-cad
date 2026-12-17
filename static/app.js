@@ -116,6 +116,7 @@ const STATE = {
   tolBusy: false,
   bcResult: null,
   bcAxis: 'x',
+  bcMode: 'gaussian',
   bcLastPayload: null,
   // Cached hatch patterns
   hatchDark: null,
@@ -1799,7 +1800,7 @@ function renderTolerancePanels() {
 // =========================================================================
 // TAB 6: RAW-DATA MEASURED BEAM PROFILE UPLOAD & ABCD COMPARISON
 // =========================================================================
-async function runBeamCompare(extraPayload = null) {
+async function runBeamCompare(extraPayload = null, reservedSeq = null) {
   const detId = dom.bcDetSelect ? dom.bcDetSelect.value : null;
   const pxUm = Number(dom.bcPixelUm && dom.bcPixelUm.value) || 5.5;
   const basePayload = extraPayload || STATE.bcLastPayload || { sample_mode: true };
@@ -1808,9 +1809,12 @@ async function runBeamCompare(extraPayload = null) {
     scene: STATE.scene,
     detector_id: detId,
     pixel_um: pxUm,
+    profile_mode: STATE.bcMode || 'gaussian',
   };
+  const reqSeq = reservedSeq !== null ? reservedSeq : ((STATE.bcReqSeq = (STATE.bcReqSeq || 0) + 1));
+  if (reqSeq !== STATE.bcReqSeq) return;
   STATE.bcLastPayload = basePayload;
-  setStatus('ANALYZING RAW MEASURED BEAM PROFILE...');
+  setStatus(`ANALYZING RAW ${STATE.bcMode === 'annular' ? 'ANNULAR ' : ''}MEASURED BEAM PROFILE...`);
   try {
     const res = await fetch('/api/beam-compare', {
       method: 'POST',
@@ -1818,23 +1822,54 @@ async function runBeamCompare(extraPayload = null) {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    if (reqSeq !== STATE.bcReqSeq) return;
     if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
     STATE.bcResult = data;
-    if (data.pixel_um && dom.bcPixelUm && basePayload.sample_mode) {
-      dom.bcPixelUm.value = String(data.pixel_um);
-    }
     renderBeamComparePanels();
     const m = data.metrics || {};
+    const ann = m.annular || null;
     if (dom.dockBcBadge) {
       dom.dockBcBadge.textContent = m.r2_x !== undefined ? `R² ${fmtNum(m.r2_x, 3)}` : 'RAW';
-      dom.dockBcBadge.className = `dock-badge ${(m.r2_x || 0) >= 0.95 ? 'ok' : 'warn'}`;
+      dom.dockBcBadge.className = `dock-badge ${(m.r2_x || 0) >= 0.90 ? 'ok' : 'warn'}`;
     }
-    setStatus(`BEAM COMPARE DONE (RAW) // D4σ=${fmtNum(m.d4sigma_x_mm, 2)} mm vs Sim=${fmtNum(m.sim_dia_x_mm, 2)} mm · R²=${fmtNum(m.r2_x, 4)}`);
+    if (ann) {
+      setStatus(
+        `ANNULAR RAW (${data.bit_depth || 16}-bit, ${fmtNum(data.pixel_um, 1)} µm/px) // Outer=${fmtNum(ann.outer_dia_mm, 2)} mm · Hole=${fmtNum(ann.inner_hole_dia_mm, 2)} mm · ` +
+        `Conc.=${fmtNum(ann.concentricity_offset_mm, 3)} mm · R²=${fmtNum(m.r2_x, 4)}`
+      );
+    } else {
+      setStatus(`BEAM COMPARE DONE (RAW ${data.bit_depth || 8}-bit, ${fmtNum(data.pixel_um, 1)} µm/px) // D4σ=${fmtNum(m.d4sigma_x_mm, 2)} mm vs Sim=${fmtNum(m.sim_dia_x_mm, 2)} mm · R²=${fmtNum(m.r2_x, 4)}`);
+    }
   } catch (err) {
-    if (dom.bcImgBox) {
-      dom.bcImgBox.innerHTML = `<span style="font-family:var(--mono);font-size:10px;color:var(--danger);padding:6px">${escHtml(err.message)}</span>`;
-    }
+    if (reqSeq !== STATE.bcReqSeq) return;
+    clearBeamCompareError(err.message);
     setStatus(`BEAM COMPARE ERROR: ${err.message}`);
+  }
+}
+
+function clearBeamCompareError(errMsg) {
+  STATE.bcResult = null;
+  if (dom.bcImgBox) {
+    dom.bcImgBox.innerHTML = `<span style="font-family:var(--mono);font-size:10px;color:var(--danger);padding:6px">${escHtml(errMsg)}</span>`;
+  }
+  if (dom.bcMetricsBox) {
+    dom.bcMetricsBox.innerHTML = `<div style="font-family:var(--mono);font-size:10px;color:var(--danger)">Analysis failed: ${escHtml(errMsg)}</div>`;
+  }
+  if (dom.dockBcBadge) {
+    dom.dockBcBadge.textContent = 'ERR';
+    dom.dockBcBadge.className = 'dock-badge danger';
+  }
+  if (dom.bcSliceCanvas) {
+    const rect = dom.bcSliceCanvas.getBoundingClientRect();
+    const W = Math.max(80, Math.floor(rect.width));
+    const H = Math.max(60, Math.floor(rect.height));
+    const dpr = window.devicePixelRatio || 1;
+    dom.bcSliceCanvas.width = Math.round(W * dpr);
+    dom.bcSliceCanvas.height = Math.round(H * dpr);
+    const ctx = dom.bcSliceCanvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0e1319';
+    ctx.fillRect(0, 0, W, H);
   }
 }
 
@@ -1842,7 +1877,14 @@ function renderBeamComparePanels() {
   const data = STATE.bcResult;
   if (!data) return;
   const m = data.metrics || {};
+  const ann = m.annular || null;
   const sl = data.slices || {};
+
+  if (dom.bcSliceTitle) {
+    dom.bcSliceTitle.textContent = ann
+      ? 'RAW 1D ANNULAR SLICE vs. SIMULATED DOUGHNUT (UNSMOOTHED)'
+      : 'RAW 1D SLICE vs. SIMULATED ABCD GAUSSIAN (UNSMOOTHED)';
+  }
 
   if (dom.bcImgBox) {
     if (data.preview_png_base64) {
@@ -1853,22 +1895,39 @@ function renderBeamComparePanels() {
   }
 
   if (dom.bcMetricsBox) {
-    const dStr = m.d4sigma_y_mm !== null && m.d4sigma_y_mm !== undefined
-      ? `${fmtNum(m.d4sigma_x_mm, 2)} / ${fmtNum(m.d4sigma_y_mm, 2)} mm`
-      : `${fmtNum(m.d4sigma_x_mm, 2)} mm`;
-    const fitStr = m.fit_2w_x_mm !== null && m.fit_2w_x_mm !== undefined
-      ? `${fmtNum(m.fit_2w_x_mm, 2)}${m.fit_2w_y_mm ? ' / ' + fmtNum(m.fit_2w_y_mm, 2) : ''} mm`
-      : '-';
-    const delCls = Math.abs(m.delta_x_pct || 0) <= 10 ? 'var(--ok)' : 'var(--warn)';
-    dom.bcMetricsBox.innerHTML = `
-      <div style="font-size:10px;color:var(--accent);font-weight:700;letter-spacing:0.6px;margin-bottom:2px">ISO 11146 · RAW UNSMOOTHED</div>
-      <div class="pstat-row"><span>Source</span><span>${escHtml(data.source_kind === 'synthetic_sample_raw' ? 'Sample (Raw)' : data.source_kind)}</span></div>
-      <div class="pstat-row"><span>ISO D4σ X/Y</span><span>${dStr}</span></div>
-      <div class="pstat-row"><span>1/e² Fit 2w</span><span>${fitStr}</span></div>
-      <div class="pstat-row"><span>ABCD Sim 2w</span><span>${fmtNum(m.sim_dia_x_mm, 2)} mm</span></div>
-      <div class="pstat-row"><span>Size ΔX / ΔY</span><span style="color:${delCls}">${m.delta_x_pct >= 0 ? '+' : ''}${fmtNum(m.delta_x_pct, 1)}%${m.delta_y_pct !== null && m.delta_y_pct !== undefined ? ` / ${m.delta_y_pct >= 0 ? '+' : ''}${fmtNum(m.delta_y_pct, 1)}%` : ''}</span></div>
-      <div class="pstat-row"><span>Ellipticity</span><span>${m.ellipticity !== null && m.ellipticity !== undefined ? fmtNum(m.ellipticity, 3) : '-'}</span></div>
-      <div class="pstat-row"><span>R² / RMSE</span><span>${fmtNum(m.r2_x, 4)} / ${fmtNum(m.rmse_x, 3)}</span></div>`;
+    const bitStr = data.bit_depth ? `${data.bit_depth}-bit` : 'Raw';
+    const srcShort = data.source_kind === 'synthetic_sample_raw'
+      ? 'Sample (12-bit)'
+      : (data.source_kind === 'synthetic_annular_16bit_raw' ? 'Annular (16-bit)' : data.source_kind);
+    if (ann) {
+      const concCls = (ann.concentricity_offset_mm || 0) <= 0.1 * (ann.outer_dia_mm || 1) ? 'var(--ok)' : 'var(--warn)';
+      dom.bcMetricsBox.innerHTML = `
+        <div style="font-size:10px;color:var(--accent);font-weight:700;letter-spacing:0.6px;margin-bottom:2px">ANNULAR · RAW ${escHtml(bitStr)}</div>
+        <div class="pstat-row"><span>Source</span><span>${escHtml(srcShort)}</span></div>
+        <div class="pstat-row"><span>Outer 1/e² Ø</span><span>${fmtNum(ann.outer_dia_mm, 2)} mm (Sim ${fmtNum(m.sim_dia_x_mm, 2)})</span></div>
+        <div class="pstat-row"><span>Inner Hole Ø</span><span>${fmtNum(ann.inner_hole_dia_mm, 2)} mm (Sim ${fmtNum(ann.sim_hole_dia_mm, 2)})</span></div>
+        <div class="pstat-row"><span>Obscuration</span><span>${fmtNum(ann.obscuration_ratio * 100, 1)}% Ø · ${fmtNum(ann.area_obscuration_pct, 1)}% Area</span></div>
+        <div class="pstat-row"><span>Concentricity</span><span style="color:${concCls}">Δr ${fmtNum(ann.concentricity_offset_mm, 3)} mm</span></div>
+        <div class="pstat-row"><span>Peak / Ext.</span><span>${Math.round(m.raw_peak_adu || 0)} ADU · ${fmtNum(ann.center_extinction_pct, 1)}%</span></div>
+        <div class="pstat-row"><span>R² / RMSE</span><span>${fmtNum(m.r2_x, 4)} / ${fmtNum(m.rmse_x, 3)}</span></div>`;
+    } else {
+      const dStr = m.d4sigma_y_mm !== null && m.d4sigma_y_mm !== undefined
+        ? `${fmtNum(m.d4sigma_x_mm, 2)} / ${fmtNum(m.d4sigma_y_mm, 2)} mm`
+        : `${fmtNum(m.d4sigma_x_mm, 2)} mm`;
+      const fitStr = m.fit_2w_x_mm !== null && m.fit_2w_x_mm !== undefined
+        ? `${fmtNum(m.fit_2w_x_mm, 2)}${m.fit_2w_y_mm ? ' / ' + fmtNum(m.fit_2w_y_mm, 2) : ''} mm`
+        : '-';
+      const delCls = Math.abs(m.delta_x_pct || 0) <= 10 ? 'var(--ok)' : 'var(--warn)';
+      dom.bcMetricsBox.innerHTML = `
+        <div style="font-size:10px;color:var(--accent);font-weight:700;letter-spacing:0.6px;margin-bottom:2px">ISO 11146 · RAW ${escHtml(bitStr)}</div>
+        <div class="pstat-row"><span>Source</span><span>${escHtml(srcShort)}</span></div>
+        <div class="pstat-row"><span>ISO D4σ X/Y</span><span>${dStr}</span></div>
+        <div class="pstat-row"><span>1/e² Fit 2w</span><span>${fitStr}</span></div>
+        <div class="pstat-row"><span>ABCD Sim 2w</span><span>${fmtNum(m.sim_dia_x_mm, 2)} mm</span></div>
+        <div class="pstat-row"><span>Size ΔX / ΔY</span><span style="color:${delCls}">${m.delta_x_pct >= 0 ? '+' : ''}${fmtNum(m.delta_x_pct, 1)}%${m.delta_y_pct !== null && m.delta_y_pct !== undefined ? ` / ${m.delta_y_pct >= 0 ? '+' : ''}${fmtNum(m.delta_y_pct, 1)}%` : ''}</span></div>
+        <div class="pstat-row"><span>Peak ADU</span><span>${Math.round(m.raw_peak_adu || 0)} (${escHtml(bitStr)})</span></div>
+        <div class="pstat-row"><span>R² / RMSE</span><span>${fmtNum(m.r2_x, 4)} / ${fmtNum(m.rmse_x, 3)}</span></div>`;
+    }
   }
 
   // Raw 1D Cross-Section vs Simulated ABCD Gaussian Overlay (ZERO smoothing!)
@@ -1885,22 +1944,32 @@ function renderBeamComparePanels() {
   ctx.fillStyle = '#0e1319';
   ctx.fillRect(0, 0, W, H);
 
-  const useY = STATE.bcAxis === 'y' && Array.isArray(sl.raw_y) && sl.raw_y.length > 2;
+  const hasY = Array.isArray(sl.raw_y) && sl.raw_y.length > 2;
+  if (dom.btnBcAxisY) {
+    dom.btnBcAxisY.disabled = !hasY;
+    dom.btnBcAxisY.style.opacity = hasY ? '' : '0.45';
+  }
+  if (!hasY && STATE.bcAxis === 'y') {
+    STATE.bcAxis = 'x';
+    if (dom.btnBcAxisX) dom.btnBcAxisX.classList.add('active');
+    if (dom.btnBcAxisY) dom.btnBcAxisY.classList.remove('active');
+  }
+  const useY = STATE.bcAxis === 'y' && hasY;
   const ax = useY ? sl.y_mm : (sl.x_mm || []);
   const rawArr = useY ? sl.raw_y : (sl.raw_x || []);
   const simArr = useY ? sl.sim_y : (sl.sim_x || []);
   if (!ax.length || ax.length < 2) return;
 
-  const padL = 44, padR = 26, padT = 8, padB = 20;
+  const padL = 44, padR = 26, padT = 12, padB = 20;
   const pw = Math.max(30, W - padL - padR);
   const ph = Math.max(20, H - padT - padB);
   const xMin = ax[0], xMax = ax[ax.length - 1];
-  const yMax = Math.max(1e-6, ...rawArr, ...simArr) * 1.08;
+  const yPeak = Math.max(1e-6, ...rawArr, ...simArr);
 
   const xOf = v => padL + ((v - xMin) / Math.max(xMax - xMin, 1e-9)) * pw;
-  const yOf = v => padT + ph - (Math.max(0, v) / yMax) * ph;
+  const yOf = v => padT + ph - (Math.max(0, v) / yPeak) * ph;
 
-  // Grid & border
+  // Grid & border (100% grid line maps exactly to yPeak)
   ctx.strokeStyle = '#1d2531';
   ctx.lineWidth = 1;
   ctx.font = '9.5px Consolas, monospace';
@@ -3164,7 +3233,7 @@ function init() {
     'profileCanvas', 'profileStats', 'bomTbody', 'psfImgBox', 'psfElemSelect', 'btnCloseDmLoop', 'btnRefreshPsf', 'psfMetricsGrid', 'psfFootnote',
     'copilotMode', 'copilotPrompt', 'btnRunCopilot', 'copilotLlmCfg', 'llmBaseUrl', 'llmModel', 'llmApiKey', 'copilotLog',
     'dockTolBadge', 'btnRunTol', 'tolDetSelect', 'tolSigmaAng', 'tolSigmaPos', 'tolTrials', 'tolKpiBox', 'tolTopTag', 'tolRmsTag', 'tolTornadoCanvas', 'tolScatterCanvas',
-    'dockBcBadge', 'btnBcUpload', 'btnBcSample', 'fileBcInput', 'bcDetSelect', 'bcPixelUm', 'bcImgBox', 'btnBcAxisX', 'btnBcAxisY', 'bcSliceCanvas', 'bcMetricsBox',
+    'dockBcBadge', 'btnBcUpload', 'btnBcSample', 'fileBcInput', 'bcDetSelect', 'bcPixelUm', 'bcImgBox', 'bcSliceTitle', 'btnBcGauss', 'btnBcAnnular', 'btnBcAxisX', 'btnBcAxisY', 'bcSliceCanvas', 'bcMetricsBox',
     'statusMsg', 'sbWaist', 'sbIntensity', 'sbA0', 'sbAlerts'
   ].forEach(id => { dom[id] = $(id); });
 
@@ -3344,11 +3413,14 @@ function init() {
     dom.fileBcInput.addEventListener('change', async () => {
       const f = dom.fileBcInput.files && dom.fileBcInput.files[0];
       if (!f) return;
+      // Reserve sequence token BEFORE async file reading so earlier selections/requests cannot overwrite
+      const uploadSeq = (STATE.bcReqSeq = (STATE.bcReqSeq || 0) + 1);
       try {
-        if (f.size > 2 * 1024 * 1024) throw new Error('File exceeds 2 MiB limit');
+        if (f.size > 4 * 1024 * 1024) throw new Error('File exceeds 4 MiB limit');
         if (f.name.toLowerCase().endsWith('.csv') || f.type === 'text/csv') {
           const txt = await f.text();
-          await runBeamCompare({ csv_text: txt, sample_mode: false });
+          if (uploadSeq !== STATE.bcReqSeq) return;
+          await runBeamCompare({ csv_text: txt, sample_mode: false }, uploadSeq);
         } else {
           const dataUrl = await new Promise((resolve, reject) => {
             const reader = new FileReader();
@@ -3356,12 +3428,29 @@ function init() {
             reader.onerror = () => reject(new Error('Failed to read image file'));
             reader.readAsDataURL(f);
           });
-          await runBeamCompare({ image_base64: dataUrl, sample_mode: false });
+          if (uploadSeq !== STATE.bcReqSeq) return;
+          await runBeamCompare({ image_base64: dataUrl, sample_mode: false }, uploadSeq);
         }
       } catch (err) {
+        if (uploadSeq !== STATE.bcReqSeq) return;
+        clearBeamCompareError(err.message);
         setStatus(`UPLOAD FAILED: ${err.message}`);
       }
       dom.fileBcInput.value = '';
+    });
+  }
+  if (dom.btnBcGauss && dom.btnBcAnnular) {
+    dom.btnBcGauss.addEventListener('click', () => {
+      STATE.bcMode = 'gaussian';
+      dom.btnBcGauss.classList.add('active');
+      dom.btnBcAnnular.classList.remove('active');
+      runBeamCompare(null);
+    });
+    dom.btnBcAnnular.addEventListener('click', () => {
+      STATE.bcMode = 'annular';
+      dom.btnBcAnnular.classList.add('active');
+      dom.btnBcGauss.classList.remove('active');
+      runBeamCompare(null);
     });
   }
   if (dom.btnBcAxisX && dom.btnBcAxisY) {
@@ -3372,6 +3461,7 @@ function init() {
       renderBeamComparePanels();
     });
     dom.btnBcAxisY.addEventListener('click', () => {
+      if (dom.btnBcAxisY.disabled) return;
       STATE.bcAxis = 'y';
       dom.btnBcAxisY.classList.add('active');
       dom.btnBcAxisX.classList.remove('active');
