@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import math
 import unittest
 
@@ -707,9 +708,31 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertEqual(res_1d["slices"]["raw_x"][15], 250.0)
         self.assertAlmostEqual(res_1d["slices"]["raw_x"][14], float(ys[14]), places=3)
 
-        # 3. Invalid base64 rejected cleanly
+        # 3. Invalid base64, NaN CSV, oversized 1D CSV, and rotated 45-deg 2:1 ellipse (principal-axis ISO 11146!)
         with self.assertRaises(ValueError):
             pe.analyze_measured_beam_profile(image_base64="not-valid-base64!!!")
+        with self.assertRaises(ValueError):
+            pe.analyze_measured_beam_profile(csv_text="0.0,1.0\n1.0,NaN\n2.0,1.0\n3.0,0.5\n4.0,0.2\n5.0,0.1\n")
+        with self.assertRaises(ValueError):
+            pe.analyze_measured_beam_profile(csv_text="\n".join(f"{i},1.0" for i in range(9000)))
+
+        # 45-deg rotated 2:1 ellipse (major 8.0 mm, minor 4.0 mm) must yield ellipticity ~0.50, NOT 1.0!
+        u_rot = (XX + YY) / math.sqrt(2.0)
+        v_rot = (-XX + YY) / math.sqrt(2.0)
+        g_rot = np.exp(-2.0 * ((u_rot / 4.0) ** 2 + (v_rot / 2.0) ** 2))
+        from PIL import Image as _PilImage
+        buf_jpg = io.BytesIO()
+        _PilImage.fromarray(np.clip(np.round(g_rot * 255.0), 0, 255).astype(np.uint8), mode="L").save(buf_jpg, format="JPEG", quality=98)
+        res_rot = pe.analyze_measured_beam_profile(
+            image_base64=base64.b64encode(buf_jpg.getvalue()).decode("ascii"),
+            pixel_um=px_um,
+            sim_dia_x_mm=8.0,
+            sim_dia_y_mm=4.0,
+        )
+        self.assertAlmostEqual(res_rot["metrics"]["d4sigma_major_mm"], 8.0, delta=0.35)
+        self.assertAlmostEqual(res_rot["metrics"]["d4sigma_minor_mm"], 4.0, delta=0.35)
+        self.assertAlmostEqual(res_rot["metrics"]["ellipticity"], 0.50, delta=0.05)
+        self.assertAlmostEqual(abs(res_rot["metrics"]["orientation_deg"]), 45.0, delta=4.0)
 
 
 if __name__ == "__main__":

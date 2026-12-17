@@ -326,7 +326,7 @@ class CadHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "ok": True,
                 "app": "OptiBench CAD v1.6",
-                "version": "1.6.0",
+                "version": "1.6.1",
                 "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,
@@ -492,6 +492,8 @@ class CadHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": res["error"]}, 400)
                     return
                 self._send_json({"ok": True, **res})
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:
                 self._send_error_json(exc, 500)
             return

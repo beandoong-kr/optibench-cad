@@ -36,7 +36,7 @@ import presets as presets_mod
 
 OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.6.0"}
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.6.1"}
 
 
 def _export_root() -> Path:

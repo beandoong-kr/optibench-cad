@@ -589,6 +589,15 @@ class TestCopilotAndMCP(unittest.TestCase):
             )
             self.assertEqual(st_bc_bad, 400)
             self.assertNotIn(b"Traceback", raw_bc_bad)
+
+            st_tol_bad, raw_tol_bad = _req(
+                "POST",
+                "/api/tolerance",
+                body=json.dumps({"scene": self.scene, "seed": -1}).encode("utf-8"),
+                headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_tol_bad, 400)
+            self.assertNotIn(b"Traceback", raw_tol_bad)
         finally:
             srv.shutdown()
             srv.server_close()

@@ -2133,7 +2133,10 @@ def run_tolerance_analysis(
     d_ang = float(np.clip(_f(delta_angle_deg, 0.05), 1e-3, 5.0))
     d_pos = float(np.clip(_f(delta_pos_mm, 0.50), 0.01, 25.0))
     trials = int(np.clip(int(_f(n_trials, 100)), 10, 500))
-    rng = np.random.default_rng(int(_f(seed, 42)))
+    seed_val = int(_f(seed, 42))
+    if seed_val < 0:
+        raise ValueError("seed must be a non-negative integer.")
+    rng = np.random.default_rng(seed_val)
 
     base_scene = copy.deepcopy(scene)
     elements: List[Dict[str, Any]] = list(base_scene.get("elements") or [])
@@ -2351,7 +2354,7 @@ def run_tolerance_analysis(
             "delta_angle_deg": d_ang,
             "delta_pos_mm": d_pos,
             "n_trials": trials,
-            "seed": int(_f(seed, 42)),
+            "seed": seed_val,
         },
         "tornado": tornado,
         "monte_carlo": {
@@ -2486,20 +2489,33 @@ def analyze_measured_beam_profile(
         rows: List[List[float]] = []
         for row in csv.reader(io.StringIO(csv_text.strip())):
             nums: List[float] = []
-            for cell in row:
-                c = cell.strip()
-                if not c:
-                    continue
+            non_empty = [c.strip() for c in row if c.strip()]
+            if not non_empty:
+                continue
+            parsed_any_num = False
+            saw_non_finite = False
+            for c in non_empty:
                 try:
-                    nums.append(float(c))
+                    fv = float(c)
                 except ValueError:
                     nums = []
                     break
-            if nums:
+                if not math.isfinite(fv):
+                    saw_non_finite = True
+                    break
+                parsed_any_num = True
+                nums.append(fv)
+            if saw_non_finite:
+                raise ValueError("CSV contains non-finite (NaN or Inf) values.")
+            if nums and parsed_any_num:
+                if len(rows) >= 16384:
+                    raise ValueError("Uploaded CSV exceeds maximum supported row count (16384).")
                 rows.append(nums)
         if not rows:
             raise ValueError("CSV contains no numeric intensity rows.")
         if len(rows) >= 6 and all(len(r) == 2 for r in rows):
+            if len(rows) > 8192:
+                raise ValueError("Uploaded 1D CSV exceeds maximum supported length (8192 points).")
             arr1d = np.array(rows, dtype=np.float64)
             x_mm_1d = arr1d[:, 0]
             raw_x = arr1d[:, 1]
@@ -2520,6 +2536,9 @@ def analyze_measured_beam_profile(
                 "metrics": {
                     "d4sigma_x_mm": round(d4_x, 4),
                     "d4sigma_y_mm": None,
+                    "d4sigma_major_mm": round(d4_x, 4),
+                    "d4sigma_minor_mm": None,
+                    "orientation_deg": 0.0,
                     "fit_2w_x_mm": round(fit_x, 4) if fit_x is not None else None,
                     "fit_2w_y_mm": None,
                     "sim_dia_x_mm": round(sim_dx, 4),
@@ -2553,18 +2572,50 @@ def analyze_measured_beam_profile(
         b64 = str(image_base64 or "").strip()
         if "," in b64 and b64[:40].lower().startswith("data:"):
             b64 = b64.split(",", 1)[1]
+        if len(b64) > 3 * 1024 * 1024:
+            raise ValueError("Uploaded image exceeds 2 MiB limit.")
         try:
             raw_bytes = base64.b64decode(b64, validate=True)
         except Exception as exc:
             raise ValueError(f"Invalid base64 image payload: {exc}") from exc
         if len(raw_bytes) > 2 * 1024 * 1024:
             raise ValueError("Uploaded image exceeds 2 MiB limit.")
-        import matplotlib.image as mpimg
+
+        # Pre-decode header dimension guard (blocks decompression bombs before allocating pixels)
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(raw_bytes) >= 24:
+            hdr_w, hdr_h = struct.unpack(">II", raw_bytes[16:24])
+            if hdr_w < 4 or hdr_h < 4 or hdr_w > 2048 or hdr_h > 2048:
+                raise ValueError(f"Uploaded PNG dimensions ({hdr_w}x{hdr_h}) outside supported 4..2048 range.")
+        elif raw_bytes.startswith(b"BM") and len(raw_bytes) >= 26:
+            hdr_w, hdr_h = struct.unpack("<ii", raw_bytes[18:26])
+            hdr_w, hdr_h = abs(hdr_w), abs(hdr_h)
+            if hdr_w < 4 or hdr_h < 4 or hdr_w > 2048 or hdr_h > 2048:
+                raise ValueError(f"Uploaded BMP dimensions ({hdr_w}x{hdr_h}) outside supported 4..2048 range.")
+
+        arr = None
         try:
-            decoded = mpimg.imread(io.BytesIO(raw_bytes))
+            from PIL import Image as _PilImage  # shipped with matplotlib
+            _PilImage.MAX_IMAGE_PIXELS = 2048 * 2048
+            with _PilImage.open(io.BytesIO(raw_bytes)) as pil_im:
+                pw_im, ph_im = pil_im.size
+                if pw_im < 4 or ph_im < 4 or pw_im > 2048 or ph_im > 2048:
+                    raise ValueError(f"Uploaded image dimensions ({pw_im}x{ph_im}) outside supported 4..2048 range.")
+                if pil_im.mode in ("I;16", "I;16B", "I;16L", "I", "F", "L"):
+                    arr = np.asarray(pil_im, dtype=np.float64)
+                else:
+                    arr = np.asarray(pil_im.convert("RGB"), dtype=np.float64)
+        except ValueError:
+            raise
+        except ImportError:
+            import matplotlib.image as mpimg
+            try:
+                decoded = mpimg.imread(io.BytesIO(raw_bytes))
+                arr = np.asarray(decoded, dtype=np.float64)
+            except Exception as exc:
+                raise ValueError(f"Unable to decode image file (use PNG/JPG/BMP): {exc}") from exc
         except Exception as exc:
             raise ValueError(f"Unable to decode image file (use PNG/JPG/BMP): {exc}") from exc
-        arr = np.asarray(decoded, dtype=np.float64)
+
         if arr.ndim == 3 and arr.shape[2] >= 3:
             img = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
         elif arr.ndim == 2:
@@ -2575,6 +2626,8 @@ def analyze_measured_beam_profile(
             raise ValueError("Uploaded image must be at least 4x4 pixels.")
         if img.shape[0] > 2048 or img.shape[1] > 2048:
             raise ValueError("Uploaded image exceeds maximum supported dimensions (2048x2048).")
+        if not np.all(np.isfinite(img)):
+            raise ValueError("Uploaded image contains non-finite pixel values.")
 
     assert img is not None
     h, w = img.shape
@@ -2590,10 +2643,23 @@ def analyze_measured_beam_profile(
     cx_px = float(np.sum(xs_px * proj_x)) / total_i
     cy_px = float(np.sum(ys_px * proj_y)) / total_i
 
-    var_x = max(float(np.sum(((xs_px - cx_px) ** 2) * proj_x)) / total_i, 0.0)
-    var_y = max(float(np.sum(((ys_px - cy_px) ** 2) * proj_y)) / total_i, 0.0)
+    dx_px = xs_px - cx_px
+    dy_px = ys_px - cy_px
+    var_x = max(float(np.sum((dx_px ** 2) * proj_x)) / total_i, 0.0)
+    var_y = max(float(np.sum((dy_px ** 2) * proj_y)) / total_i, 0.0)
+    # Full ISO 11146 2x2 second-moment covariance tensor (rotation-invariant principal axes)
+    cov_xy = float(np.sum(dy_px[:, None] * dx_px[None, :] * w_pos)) / total_i
+    half_tr = 0.5 * (var_x + var_y)
+    half_diff = 0.5 * (var_x - var_y)
+    eig_rad = math.hypot(half_diff, cov_xy)
+    var_maj = max(half_tr + eig_rad, 0.0)
+    var_min = max(half_tr - eig_rad, 0.0)
+    orient_deg = 0.5 * math.degrees(math.atan2(2.0 * cov_xy, var_x - var_y)) if eig_rad > 1e-12 else 0.0
+
     d4_x_mm = 4.0 * math.sqrt(var_x) * px_mm
     d4_y_mm = 4.0 * math.sqrt(var_y) * px_mm
+    d4_maj_mm = 4.0 * math.sqrt(var_maj) * px_mm
+    d4_min_mm = 4.0 * math.sqrt(var_min) * px_mm
 
     cx_mm = (cx_px - 0.5 * (w - 1)) * px_mm
     cy_mm = (cy_px - 0.5 * (h - 1)) * px_mm
@@ -2616,7 +2682,7 @@ def analyze_measured_beam_profile(
 
     r2_x, rmse_x = _pearson_r2_and_rmse(raw_x, sim_x)
     r2_y, rmse_y = _pearson_r2_and_rmse(raw_y, sim_y)
-    ellip = min(d4_x_mm, d4_y_mm) / max(d4_x_mm, d4_y_mm, 1e-9)
+    ellip = d4_min_mm / max(d4_maj_mm, 1e-9)
 
     preview_b64 = _render_raw_2d_preview_png(img, cx_px, cy_px)
 
@@ -2629,6 +2695,9 @@ def analyze_measured_beam_profile(
         "metrics": {
             "d4sigma_x_mm": round(d4_x_mm, 4),
             "d4sigma_y_mm": round(d4_y_mm, 4),
+            "d4sigma_major_mm": round(d4_maj_mm, 4),
+            "d4sigma_minor_mm": round(d4_min_mm, 4),
+            "orientation_deg": round(orient_deg, 2),
             "fit_2w_x_mm": round(fit_x_mm, 4) if fit_x_mm is not None else None,
             "fit_2w_y_mm": round(fit_y_mm, 4) if fit_y_mm is not None else None,
             "sim_dia_x_mm": round(sim_dx, 4),
