@@ -576,6 +576,85 @@ class TestOptiBenchPhysics(unittest.TestCase):
         bom_dual = next(b for b in tr_prec["bom"] if b["id"] == "m_dual")
         self.assertEqual(bom_dual["status"], "BLOCKED")
 
+    def test_nanosecond_qswitched_pulse_lidt_not_misclassified_as_cw(self) -> None:
+        # 500 mJ, 8 ns (8e6 fs), 1064 nm Q-switched Nd:YAG, w0=2 mm -> normal fluence = 2*0.5/(pi*0.2^2) = 7.958 J/cm^2
+        # At normal incidence on a 5 J/cm^2 optic -> 159.2% of LIDT -> MUST trigger DANGER (never misclassified as CW!)
+        ns_scene = {
+            "table": {"width_mm": 400.0, "height_mm": 200.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src_yag",
+                    "type": "laser_source",
+                    "label": "1064 nm 8 ns Nd:YAG",
+                    "x": 50.0,
+                    "y": 100.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 25.0,
+                    "clear_aperture_mm": 20.0,
+                    "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 1064.0, "energy_mj": 500.0, "pulse_fs": 8.0e6, "w0_mm": 2.0, "rep_hz": 10.0, "m2": 1.0},
+                },
+                {
+                    "id": "m_yag",
+                    "type": "flat_mirror",
+                    "label": "Nd:YAG Mirror",
+                    "x": 200.0,
+                    "y": 100.0,
+                    "angle_deg": 180.0,
+                    "diameter_mm": 50.8,
+                    "clear_aperture_mm": 45.0,
+                    "thickness_mm": 9.5,
+                    "lidt_j_cm2": 5.0,
+                    "params": {"reflectivity_pct": 99.5},
+                },
+            ],
+        }
+        tr = pe.trace_scene(ns_scene)
+        self.assertFalse(tr["summary"]["cw"])
+        m_hit = next(h for h in tr["hits"] if h["element_id"] == "m_yag")
+        self.assertFalse(m_hit["cw"])
+        self.assertAlmostEqual(m_hit["peak_fluence_j_cm2"], 7.958, delta=0.15)
+        self.assertEqual(m_hit["status"], "DANGER")
+        self.assertGreater(m_hit["lidt_pct"], 150.0)
+        bom_m = next(b for b in tr["bom"] if b["id"] == "m_yag")
+        self.assertFalse(bom_m["cw"])
+        self.assertEqual(bom_m["status"], "DANGER")
+
+        # Also verify power_mw-only source (no explicit 'cw' key, no 'pulse_fs') is consistently CW across trace, BOM, and summary
+        cw_only_scene = {
+            "table": {"width_mm": 400.0, "height_mm": 200.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src_cw",
+                    "type": "laser_source",
+                    "label": "CW Only",
+                    "x": 50.0,
+                    "y": 100.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 25.0,
+                    "clear_aperture_mm": 20.0,
+                    "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 635.0, "power_mw": 5.0, "w0_mm": 2.0},
+                },
+                {
+                    "id": "cam",
+                    "type": "camera",
+                    "label": "Cam",
+                    "x": 200.0,
+                    "y": 100.0,
+                    "angle_deg": 180.0,
+                    "diameter_mm": 30.0,
+                    "clear_aperture_mm": 24.0,
+                    "thickness_mm": 15.0,
+                    "params": {},
+                },
+            ],
+        }
+        tr_cw = pe.trace_scene(cw_only_scene)
+        self.assertTrue(tr_cw["summary"]["cw"])
+        self.assertTrue(tr_cw["hits"][0]["cw"])
+        self.assertTrue(tr_cw["bom"][0]["cw"])
+
 
 if __name__ == "__main__":
     unittest.main()

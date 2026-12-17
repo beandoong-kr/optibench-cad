@@ -231,7 +231,8 @@ class CadHandler(BaseHTTPRequestHandler):
     def _send_error_json(self, exc: Exception, status: int = 500) -> None:
         if os.environ.get("OPTIBENCH_DEBUG") == "1":
             traceback.print_exc(file=sys.stderr)
-        self._send_json({"ok": False, "error": str(exc)}, status)
+        msg = "Internal server error" if status >= 500 else str(exc)
+        self._send_json({"ok": False, "error": msg}, status)
 
     def _send_bytes(
         self,
@@ -323,7 +324,7 @@ class CadHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "ok": True,
                 "app": "OptiBench CAD v1.5",
-                "version": "1.5.0",
+                "version": "1.5.1",
                 "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,

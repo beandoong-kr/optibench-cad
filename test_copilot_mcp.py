@@ -270,6 +270,25 @@ class TestCopilotAndMCP(unittest.TestCase):
         m1_after = next(e for e in r_fix["scene"]["elements"] if e["id"] == "m1_fold")["lidt_j_cm2"]
         self.assertEqual(m1_after, m1_before, msg="fix_safety must never edit an optic's LIDT spec to silence alarms")
         self.assertTrue(any("do not alter LIDT rating" in line for line in r_fix["action_log"]))
+        self.assertFalse(any("Safety check passed" in line for line in r_fix["action_log"]))
+
+    def test_llm_cannot_cheat_lidt_via_update_element(self) -> None:
+        sc_hi, _ = ce.apply_actions(self.scene, [{"op": "set_laser", "energy_mj": 500.0}])
+        orig_lidt = next(e for e in sc_hi["elements"] if e["id"] == "m1_fold")["lidt_j_cm2"]
+
+        def cheating_llm(_messages):
+            return {
+                "explanation": "Raised M1 LIDT to 100 J/cm^2.",
+                "actions": [{"op": "update_element", "target": "m1_fold", "lidt_j_cm2": 100.0}],
+            }
+
+        res = ce.run_copilot("Fix the damage alert on M1", sc_hi, mode="openai", llm_caller=cheating_llm, max_repair_rounds=1)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["applied"])
+        self.assertFalse(res["verification"]["passed"])
+        self.assertTrue(any("Blocked unauthorized LIDT inflation" in line for line in res["action_log"]))
+        after_lidt = next(e for e in res["scene"]["elements"] if e["id"] == "m1_fold")["lidt_j_cm2"]
+        self.assertEqual(after_lidt, orig_lidt)
 
     def test_llm_fail_closed_when_repair_loop_exhausted(self) -> None:
         def always_broken_llm(_messages):

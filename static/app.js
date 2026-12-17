@@ -1202,8 +1202,9 @@ function renderProfileChart() {
   const summary = (STATE.trace && STATE.trace.summary) || {};
 
   // Right stats panel
-  const isCw = Boolean(summary.cw) || !(summary.initial_pulse_fs && summary.initial_pulse_fs < 1e6);
-  const tauStr = isCw ? 'CW' : `${fmtNum(summary.initial_pulse_fs, 1)}→${fmtNum(summary.output_pulse_fs, 1)} fs`;
+  const isCw = Boolean(summary.cw);
+  const fmtDur = t => (t >= 1e6 ? `${(t / 1e6).toFixed(2)} ns` : (t >= 1e4 ? `${(t / 1e3).toFixed(2)} ps` : `${fmtNum(t, 1)} fs`));
+  const tauStr = isCw ? 'CW' : `${fmtDur(summary.initial_pulse_fs || 0)}→${fmtDur(summary.output_pulse_fs || 0)}`;
   const bColor = (summary.max_b_integral_rad || 0) >= 3.0
     ? 'var(--danger)'
     : ((summary.max_b_integral_rad || 0) >= 1.0 ? 'var(--warn)' : 'var(--text-bright)');

@@ -310,6 +310,13 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
                 f"{float(b['clearance_mm']):.2f} mm edge gap (< 5 mm)."
             )
 
+    if _f(summary.get("max_b_integral_rad"), 0.0) >= 3.0 and not any("High nonlinear B-integral" in iss for iss in issues):
+        optical_dangers += 1
+        issues.append(
+            f"DANGER High nonlinear B-integral along beam path: max B = {_f(summary.get('max_b_integral_rad'), 0.0):.2f} rad "
+            f"(>= 3 rad self-focusing regime)."
+        )
+
     passed = (
         int(summary.get("blocked_count", 0)) == 0
         and optical_dangers == 0
@@ -344,6 +351,14 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _fmt_pulse_duration(tau_fs: float) -> str:
+    if tau_fs >= 1.0e6:
+        return f"{tau_fs / 1.0e6:.2f} ns"
+    if tau_fs >= 1.0e4:
+        return f"{tau_fs / 1.0e3:.2f} ps"
+    return f"{tau_fs:.1f} fs"
+
+
 def _format_telemetry_line(ver: Dict[str, Any]) -> str:
     """Format a concise solver-verified telemetry line for audit & post-action transparency."""
     tr_sum = (ver.get("trace") or {}).get("summary") or {}
@@ -353,8 +368,8 @@ def _format_telemetry_line(ver: Dict[str, Any]) -> str:
     t_in = _f(tr_sum.get("initial_pulse_fs"), 0.0)
     t_out = _f(tr_sum.get("output_pulse_fs"), 0.0)
     b_max = _f(tr_sum.get("max_b_integral_rad"), 0.0)
-    is_cw = bool(tr_sum.get("cw")) or not (0 < t_in < 1e6)
-    tau_part = "CW" if is_cw else f"{t_in:.1f}->{t_out:.1f} fs"
+    is_cw = bool(tr_sum.get("cw"))
+    tau_part = "CW" if is_cw else f"{_fmt_pulse_duration(t_in)}->{_fmt_pulse_duration(t_out)}"
     return (
         f"Verified: OPL={opl:.1f} mm | Min 2w0={min_d_um:.1f} um | "
         f"GDD={gdd:+.1f} fs^2 | Pulse={tau_part} | Max B={b_max:.3f} rad"
@@ -684,6 +699,7 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
         elif op == "fix_safety":
             ver = verify_scene_physics(sc)
             fixed = 0
+            unfixable_alerts = 0
             for h in ver["trace"].get("hits") or []:
                 el = _find_element(elems, str(h.get("element_id") or ""))
                 if el is None:
@@ -706,12 +722,14 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                         log.append(f"Auto-widened '{el['id']}' clear aperture to {el['clear_aperture_mm']:g} mm")
                         fixed += 1
                     if _f(h.get("lidt_pct"), 0.0) >= 100.0:
+                        unfixable_alerts += 1
                         log.append(
                             f"LIDT alert on '{el['id']}' ({_f(h.get('lidt_pct'), 0.0):.1f}% of spec) left intact — "
                             f"do not alter LIDT rating to silence alarms; expand beam diameter, reduce laser energy/power, "
                             f"or replace with a physically higher-LIDT optic."
                         )
                     if _f(h.get("b_integral_rad"), 0.0) >= 3.0:
+                        unfixable_alerts += 1
                         log.append(
                             f"High B-integral ({_f(h.get('b_integral_rad'), 0.0):.2f} rad) on '{el['id']}' — "
                             f"use a thinner/pellicle optic, vacuum beam path, larger beam waist, or stretched pulse."
@@ -737,7 +755,7 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 log.append(f"Separated colliding '{eb['id']}' from '{ea['id']}' by {shift:.1f} mm to ({eb['x']:g}, {eb['y']:g})")
                 fixed += 1
 
-            if fixed == 0:
+            if fixed == 0 and unfixable_alerts == 0:
                 log.append("Safety check passed: no optical BLOCKED, clipping, collision, or LIDT violations to fix")
 
         elif op == "snap_standard_efl":
@@ -1287,6 +1305,7 @@ def run_copilot(
     options_out: List[Dict[str, Any]] = []
     explanation = ""
     repair_rounds = 0
+    user_requested_lidt = bool(re.search(r"\blidt\b|damage\s+threshold", prompt or "", re.IGNORECASE))
 
     try:
         for attempt in range(max_repair_rounds + 1):
@@ -1294,11 +1313,33 @@ def run_copilot(
             explanation = str(resp.get("explanation") or explanation or "Applied optical layout updates.")
             if isinstance(resp.get("options"), list):
                 options_out = [o for o in resp["options"] if isinstance(o, dict) and o.get("label")][:4]
-            step_actions = list(resp.get("actions") or [])
+            raw_actions = list(resp.get("actions") or [])
+            # Structural anti-cheating guard: prevent LLMs from raising lidt_j_cm2 to silence damage alarms
+            step_actions: List[Dict[str, Any]] = []
+            lidt_cheat_blocked: List[str] = []
+            for act in raw_actions:
+                if not isinstance(act, dict):
+                    continue
+                act_copy = copy.deepcopy(act)
+                op_nm = str(act_copy.get("op") or act_copy.get("action") or "").strip().lower()
+                if op_nm == "update_element" and act_copy.get("lidt_j_cm2") is not None and (attempt > 0 or not user_requested_lidt):
+                    tgt_el = _find_element(cur_scene.get("elements") or [], str(act_copy.get("target") or act_copy.get("id") or ""))
+                    cur_lidt = _f(tgt_el.get("lidt_j_cm2"), 1.0) if tgt_el else 1.0
+                    if _f(act_copy.get("lidt_j_cm2"), cur_lidt) > cur_lidt:
+                        act_copy.pop("lidt_j_cm2", None)
+                        lidt_cheat_blocked.append(
+                            f"Blocked unauthorized LIDT inflation on '{act_copy.get('target') or act_copy.get('id')}' — "
+                            f"fix laser fluence physically (expand beam waist or reduce energy) instead of raising lidt_j_cm2."
+                        )
+                step_actions.append(act_copy)
             cur_scene, step_log = apply_actions(cur_scene, step_actions)
             all_actions.extend(step_actions)
+            all_logs.extend(lidt_cheat_blocked)
             all_logs.extend(step_log)
             cur_ver = verify_scene_physics(cur_scene)
+            if lidt_cheat_blocked:
+                cur_ver["issues"].extend(lidt_cheat_blocked)
+                cur_ver["passed"] = False
 
             if cur_ver["passed"] or attempt >= max_repair_rounds:
                 break

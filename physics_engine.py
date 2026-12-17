@@ -793,6 +793,26 @@ def apply_focusing_power(q: complex, focal_length_mm: Optional[float]) -> comple
     return 1.0 / inv_q_out
 
 
+def is_cw_source(params: Optional[Dict[str, Any]]) -> bool:
+    """Canonical CW-vs-pulsed source classifier shared across trace, BOM, summary, and UI.
+
+    Never misclassifies nanosecond/microsecond Q-switched pulses as CW:
+    - Explicit `cw` boolean takes precedence.
+    - Otherwise `cw=True` only when `power_mw` is provided and either `pulse_fs` is
+      omitted/None or `energy_mj` is 0/omitted.
+    """
+    p = params or {}
+    if p.get("cw") is not None:
+        return bool(p.get("cw"))
+    has_pw = p.get("power_mw") is not None and p.get("power_mw") != ""
+    if has_pw:
+        has_pulse = p.get("pulse_fs") is not None and p.get("pulse_fs") != ""
+        e_val = _f(p.get("energy_mj"), 0.0)
+        if (not has_pulse) or e_val <= 0.0:
+            return True
+    return False
+
+
 def compute_peak_intensity_and_a0(
     energy_mj: float,
     pulse_fs: float,
@@ -974,11 +994,11 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         if el.get("type") == "laser_source":
             params = el.get("params") or {}
             lam_nm = max(_f(params.get("wavelength_nm"), 800.0), 1.0)
-            e_mj = max(_f(params.get("energy_mj"), 1.0), 1e-12)
-            tau_fs = max(_f(params.get("pulse_fs"), 1.0e9), 1e-3)
+            is_cw = is_cw_source(params)
+            e_mj = 0.0 if is_cw else max(_f(params.get("energy_mj"), 1.0), 1e-12)
+            tau_fs = max(_f(params.get("pulse_fs"), 1.0e9 if is_cw else 50.0), 1e-3)
             rep_hz = max(_f(params.get("rep_hz"), 1000.0), 1e-3)
-            is_cw = bool(params.get("cw")) or (params.get("power_mw") is not None and params.get("pulse_fs") is None) or (tau_fs >= 1.0e6)
-            power_mw = max(_f(params.get("power_mw"), e_mj * rep_hz), 1e-9) if is_cw else (e_mj * rep_hz)
+            power_mw = max(_f(params.get("power_mw"), max(_f(params.get("energy_mj"), 1.0), 1e-12) * rep_hz), 1e-9) if is_cw else (e_mj * rep_hz)
             init_gdd = _f(params.get("initial_gdd_fs2"), 0.0)
             init_tod = _f(params.get("initial_tod_fs3"), 0.0)
             init_pulse = tau_fs if is_cw else stretched_pulse_fs(tau_fs, init_gdd)
@@ -1098,7 +1118,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             air_p = material_dispersion_props("air", ray.wavelength_nm)
             seg_gdd = air_p["gvd_fs2_mm"] * air_len
             seg_tod = air_p["tod_fs3_mm"] * air_len
-            if not ray.cw and ray.pulse_fs < 1.0e6 and air_p["n2_cm2_w"] > 0.0:
+            if not ray.cw and air_p["n2_cm2_w"] > 0.0:
                 # Gouy-angle quadrature resolves even micrometer-scale internal focal waists exactly
                 e_j = max(ray.energy_mj, 0.0) * 1e-3
                 p_peak_w = 0.9394372786996513 * e_j / max(ray.pulse_fs * 1e-15, 1e-24)
@@ -1344,7 +1364,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 el_gdd = mprops["gvd_fs2_mm"] * path_mm
             if params.get("tod_fs3") is None:
                 el_tod = mprops["tod_fs3_mm"] * path_mm
-            if not ray.cw and tau_here < 1.0e6 and path_mm > 1e-4 and mprops["n2_cm2_w"] > 0.0:
+            if not ray.cw and path_mm > 1e-4 and mprops["n2_cm2_w"] > 0.0:
                 i_loc, _ = compute_peak_intensity_and_a0(ray.energy_mj, tau_here, w2_t, w2_s, ray.wavelength_nm)
                 el_b = (2.0 * math.pi / max(ray.wavelength_nm * 1e-7, 1e-9)) * mprops["n2_cm2_w"] * i_loc * (path_mm * 0.1)
 
@@ -1762,7 +1782,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
         if etype == "laser_source":
             sp = el.get("params") or {}
             w0_src = max(_f(sp.get("w0_mm"), 3.0), 1e-4)
-            is_cw_el = bool(sp.get("cw")) or (sp.get("power_mw") is not None and _f(sp.get("pulse_fs"), 50.0) >= 1.0e8)
+            is_cw_el = is_cw_source(sp)
             if is_cw_el:
                 pw_w = max(_f(sp.get("power_mw"), 1.0), 0.0) * 1e-3
                 b_fl = 0.0
@@ -1833,8 +1853,8 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
     last_main = main_segs[-1] if main_segs else (eval_segs[-1] if eval_segs else None)
     src_el = next((e for e in elements if e.get("type") == "laser_source"), None)
     src_p = (src_el.get("params") or {}) if src_el else {}
-    is_cw_src = bool(src_p.get("cw")) or (src_p.get("power_mw") is not None and _f(src_p.get("pulse_fs"), 50.0) >= 1.0e8)
-    tl_pulse_fs = _f(src_p.get("pulse_fs"), 1.0e9) if src_el else 0.0
+    is_cw_src = is_cw_source(src_p) if src_el else False
+    tl_pulse_fs = _f(src_p.get("pulse_fs"), 1.0e9 if is_cw_src else 50.0) if src_el else 0.0
     src_init_gdd = _f(src_p.get("initial_gdd_fs2"), 0.0) if src_el else 0.0
     init_pulse_fs = tl_pulse_fs if is_cw_src else stretched_pulse_fs(tl_pulse_fs, src_init_gdd)
     total_gdd_fs2 = float(last_main.get("gdd_fs2", 0.0)) if last_main else 0.0

@@ -36,13 +36,13 @@ import presets as presets_mod
 
 OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.5.0"}
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.5.1"}
 
 
 def _export_root() -> Path:
     """Return the confined export directory for MCP file writes."""
     raw = os.environ.get("OPTIBENCH_EXPORT_DIR", "").strip()
-    return (Path(raw) if raw else (BASE_DIR / "_exports")).resolve()
+    return (Path(raw) if raw else (Path.cwd() / "_exports")).resolve()
 
 
 def _resolve_confined_export_path(raw_path: str) -> Path:
