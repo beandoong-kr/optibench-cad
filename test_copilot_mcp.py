@@ -555,9 +555,54 @@ class TestCopilotAndMCP(unittest.TestCase):
             )
             self.assertEqual(st_bad, 400)
             self.assertNotIn(b"Traceback", raw_bad)
+
+            # 7. v1.6 /api/tolerance and /api/beam-compare endpoints
+            st_tol, raw_tol = _req(
+                "POST",
+                "/api/tolerance",
+                body=json.dumps({"scene": self.scene, "n_trials": 20, "seed": 42}).encode("utf-8"),
+                headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_tol, 200)
+            tol_j = json.loads(raw_tol.decode("utf-8"))
+            self.assertTrue(tol_j["ok"])
+            self.assertIn("tornado", tol_j)
+            self.assertEqual(tol_j["monte_carlo"]["n_trials"], 20)
+
+            st_bc, raw_bc = _req(
+                "POST",
+                "/api/beam-compare",
+                body=json.dumps({"scene": self.scene, "sample_mode": True}).encode("utf-8"),
+                headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_bc, 200)
+            bc_j = json.loads(raw_bc.decode("utf-8"))
+            self.assertTrue(bc_j["ok"])
+            self.assertTrue(bc_j["raw_unsmoothed"])
+            self.assertGreater(bc_j["metrics"]["r2_x"], 0.95)
+
+            st_bc_bad, raw_bc_bad = _req(
+                "POST",
+                "/api/beam-compare",
+                body=json.dumps({"image_base64": "!!!bad!!!"}).encode("utf-8"),
+                headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_bc_bad, 400)
+            self.assertNotIn(b"Traceback", raw_bc_bad)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_v16_copilot_and_mcp_tolerance_tools(self) -> None:
+        r_tol = ce.run_copilot("check tolerance", self.scene, mode="local")
+        self.assertTrue(r_tol["ok"])
+        self.assertIn("Tolerance & Monte Carlo audit", r_tol["explanation"])
+        self.assertIn("RMS wander=", r_tol["explanation"])
+
+        mcp_out = mcp_server.handle_tool_call("run_tolerance_analysis", {"n_trials": 20})
+        self.assertNotIn("error", mcp_out)
+        self.assertIn("tornado", mcp_out)
+        self.assertEqual(mcp_out["monte_carlo"]["n_trials"], 20)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.5 — Optical Bench Physics Engine (physics_engine.py)
+OptiBench CAD v1.6 — Optical Bench Physics Engine (physics_engine.py)
 
 Provides 2D metric optical-table ray tracing, M^2-embedded complex Gaussian
 q-parameter ABCD beam propagation, opaque back-surface blocking for reflective
@@ -21,6 +21,8 @@ Coordinate convention:
 from __future__ import annotations
 
 import base64
+import copy
+import csv
 import io
 import math
 from dataclasses import dataclass, field
@@ -974,7 +976,12 @@ def nearest_m6_hole_index(x_mm: float, y_mm: float, grid_mm: float = 25.0) -> st
 # ==============================================================================
 # Core Optical Scene Tracer: trace_scene(scene)
 # ==============================================================================
-def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
+def trace_scene(
+    scene: Dict[str, Any],
+    *,
+    include_profile: bool = True,
+    include_mech: bool = True,
+) -> Dict[str, Any]:
     table = scene.get("table") or {}
     width_mm = _f(table.get("width_mm"), 1200.0)
     height_mm = _f(table.get("height_mm"), 600.0)
@@ -1714,7 +1721,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
     # --- Build 240-Point Continuous Axial Profile w(z) & Fluence(z) Along Main Beam ---
     profile: List[Dict[str, Any]] = []
     total_main_opl = sum(sl for _, sl, _ in main_seg_records)
-    if total_main_opl > 1e-6 and main_seg_records:
+    if include_profile and total_main_opl > 1e-6 and main_seg_records:
         n_total_samples = 240
         z_cursor = 0.0
         for s_ray, s_len, s_target in main_seg_records:
@@ -1841,7 +1848,10 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
     danger_cnt = sum(1 for h in hits if h["status"] == "DANGER")
     blocked_cnt = sum(1 for h in hits if h["status"] == "BLOCKED")
 
-    mech_audit = audit_mechanical_and_efl(scene, segments)
+    if include_mech:
+        mech_audit = audit_mechanical_and_efl(scene, segments)
+    else:
+        mech_audit = {"mount_collisions": [], "beam_clearances": [], "nonstandard_efl": []}
     mount_coll_cnt = sum(1 for c in mech_audit["mount_collisions"] if c["severity"] == "COLLISION")
     tight_mount_cnt = sum(1 for c in mech_audit["mount_collisions"] if c["severity"] == "TIGHT")
     beam_clr_cnt = len(mech_audit["beam_clearances"])
@@ -2026,5 +2036,619 @@ def render_focal_psf_preview(
             "wavelength_nm": round(wl_nm, 1),
             "focal_length_mm": round(f_mm, 2),
             "pupil_dia_mm": round(d_eff_mm, 2),
+        },
+    }
+
+
+# ==============================================================================
+# Alignment Sensitivity Tornado & Monte Carlo Tolerance Analyzer (v1.6)
+# ==============================================================================
+def _pick_primary_detector(
+    elements: List[Dict[str, Any]],
+    hits: List[Dict[str, Any]],
+    detector_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    if detector_id:
+        el = next((e for e in elements if str(e.get("id") or "") == str(detector_id)), None)
+        if el is not None:
+            return el
+    det_ids = {str(e.get("id") or "") for e in elements if e.get("type") in ("camera", "target")}
+    for h in reversed(hits):
+        if h.get("branch") == "main" and str(h.get("element_id") or "") in det_ids:
+            return next((e for e in elements if str(e.get("id") or "") == str(h["element_id"])), None)
+    for h in reversed(hits):
+        if str(h.get("element_id") or "") in det_ids:
+            return next((e for e in elements if str(e.get("id") or "") == str(h["element_id"])), None)
+    for e in reversed(elements):
+        if e.get("type") in ("camera", "target"):
+            return e
+    if hits:
+        last_id = str(hits[-1].get("element_id") or "")
+        return next((e for e in elements if str(e.get("id") or "") == last_id), None)
+    return None
+
+
+def _find_detector_hit(hits: List[Dict[str, Any]], det_id: str) -> Optional[Dict[str, Any]]:
+    for h in hits:
+        if str(h.get("element_id") or "") == det_id and h.get("branch") == "main":
+            return h
+    for h in hits:
+        if str(h.get("element_id") or "") == det_id:
+            return h
+    return None
+
+
+def _fixed_pupil_strehl(
+    wl_nm: float,
+    f_mm: float,
+    d_eff_mm: float,
+    c_def: float,
+    c_ast: float,
+    c_com: float,
+    c_sph: float,
+) -> float:
+    """Fast 64x64 fixed-pupil k-space 2D-FFT Strehl ratio (strictly fixed |A_pupil|)."""
+    N = 64
+    R_pup = 16.0
+    coords = (np.arange(N, dtype=np.float64) - N * 0.5) / R_pup
+    X, Y = np.meshgrid(coords, coords)
+    R = np.hypot(X, Y)
+    TH = np.arctan2(Y, X)
+    mask_f = (R <= 1.0).astype(np.float64)
+    r_c = np.minimum(R, 1.0)
+    A_pup = np.exp(-0.35 * (r_c ** 2)) * mask_f
+    Phi = (
+        c_def * (2.0 * r_c ** 2 - 1.0)
+        + c_ast * (r_c ** 2 * np.cos(2.0 * TH))
+        + c_com * ((3.0 * r_c ** 3 - 2.0 * r_c) * np.cos(TH))
+        + c_sph * (6.0 * r_c ** 4 - 6.0 * r_c ** 2 + 1.0)
+    ) * mask_f
+    F0 = np.fft.fft2(A_pup.astype(np.complex128))
+    F1 = np.fft.fft2(A_pup * np.exp(1j * Phi))
+    p0 = max(float(np.max(np.abs(F0) ** 2)), 1e-30)
+    p1 = float(np.max(np.abs(F1) ** 2))
+    return float(np.clip(p1 / p0, 0.0, 1.0))
+
+
+def run_tolerance_analysis(
+    scene: Dict[str, Any],
+    detector_id: Optional[str] = None,
+    sigma_angle_deg: float = 0.02,
+    sigma_pos_mm: float = 0.25,
+    delta_angle_deg: float = 0.05,
+    delta_pos_mm: float = 0.50,
+    n_trials: int = 100,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Deterministic per-element alignment sensitivity tornado + Monte Carlo
+    simultaneous angular/positional perturbation tolerance audit.
+
+    Computes exact ray/ABCD beam wander on the target detector, clear-aperture
+    margin degradation, fixed-pupil k-space Strehl sensitivity for focusing
+    optics, and Monte Carlo hit/safety pass rates.
+    """
+    sigma_ang = float(np.clip(_f(sigma_angle_deg, 0.02), 1e-4, 5.0))
+    sigma_pos = float(np.clip(_f(sigma_pos_mm, 0.25), 0.0, 25.0))
+    d_ang = float(np.clip(_f(delta_angle_deg, 0.05), 1e-3, 5.0))
+    d_pos = float(np.clip(_f(delta_pos_mm, 0.50), 0.01, 25.0))
+    trials = int(np.clip(int(_f(n_trials, 100)), 10, 500))
+    rng = np.random.default_rng(int(_f(seed, 42)))
+
+    base_scene = copy.deepcopy(scene)
+    elements: List[Dict[str, Any]] = list(base_scene.get("elements") or [])
+    base_trace = trace_scene(base_scene, include_profile=False, include_mech=False)
+    base_hits = base_trace.get("hits") or []
+    base_sum = base_trace.get("summary") or {}
+
+    det = _pick_primary_detector(elements, base_hits, detector_id=detector_id)
+    if det is None:
+        return {"error": "No detector or optical element found in scene for tolerance analysis."}
+
+    det_id = str(det.get("id") or "")
+    det_label = str(det.get("label") or det_id)
+    det_ca = max(_f(det.get("clear_aperture_mm"), _f(det.get("diameter_mm"), 24.0)), 1.0)
+    det_ang_rad = math.radians(_f(det.get("angle_deg"), 180.0))
+    det_tx, det_ty = -math.sin(det_ang_rad), math.cos(det_ang_rad)
+
+    base_det_hit = _find_detector_hit(base_hits, det_id)
+    x0 = _f(base_det_hit.get("x"), _f(det.get("x"), 0.0)) if base_det_hit else _f(det.get("x"), 0.0)
+    y0 = _f(base_det_hit.get("y"), _f(det.get("y"), 0.0)) if base_det_hit else _f(det.get("y"), 0.0)
+    dia0 = _f(base_det_hit.get("beam_dia_mm"), 0.0) if base_det_hit else 0.0
+    ca_fill0 = _f(base_det_hit.get("ca_fill_pct"), 0.0) if base_det_hit else 0.0
+
+    adj_indices: List[int] = [
+        idx for idx, el in enumerate(elements)
+        if str(el.get("type") or "") not in ("chamber", "camera", "target")
+        and str(el.get("id") or "") != det_id
+    ]
+
+    d_mrad = d_ang * (math.pi / 180.0) * 1000.0
+    tornado: List[Dict[str, Any]] = []
+
+    for idx in adj_indices:
+        el = elements[idx]
+        eid = str(el.get("id") or "")
+        etype = str(el.get("type") or "")
+        elbl = str(el.get("label") or eid)
+        el_params = el.get("params") or {}
+
+        # 1. Angular sensitivity (+/- d_ang)
+        ang_wanders: List[float] = []
+        ang_dia_deltas: List[float] = []
+        ang_missed = False
+        delta_blueshift_nm = 0.0
+
+        base_el_hit = _find_detector_hit(base_hits, eid)
+        base_bs = float((base_el_hit.get("filter_audit") or {}).get("blueshift_nm", 0.0)) if base_el_hit else 0.0
+
+        for sgn in (+1.0, -1.0):
+            sc_p = copy.deepcopy(base_scene)
+            sc_p["elements"][idx]["angle_deg"] = normalize_angle_deg(_f(el.get("angle_deg"), 0.0) + sgn * d_ang)
+            tr_p = trace_scene(sc_p, include_profile=False, include_mech=False)
+            dh = _find_detector_hit(tr_p.get("hits") or [], det_id)
+            if dh is None or dh.get("status") == "BLOCKED":
+                ang_missed = True
+                ang_wanders.append(det_ca)
+            else:
+                dr = math.hypot(_f(dh.get("x"), x0) - x0, _f(dh.get("y"), y0) - y0)
+                ang_wanders.append(dr)
+                ang_dia_deltas.append(abs(_f(dh.get("beam_dia_mm"), dia0) - dia0))
+            if etype in ("filter", "etalon"):
+                eh = _find_detector_hit(tr_p.get("hits") or [], eid)
+                if eh and isinstance(eh.get("filter_audit"), dict):
+                    delta_blueshift_nm = max(delta_blueshift_nm, abs(float(eh["filter_audit"].get("blueshift_nm", 0.0)) - base_bs))
+
+        tilt_wander_mm = max(ang_wanders) if ang_wanders else 0.0
+        mm_per_mrad = tilt_wander_mm / max(d_mrad, 1e-6)
+
+        # 2. Positional sensitivity (+/- d_pos in x and y)
+        pos_wanders: List[float] = []
+        pos_dia_deltas: List[float] = []
+        pos_missed = False
+        for axis in ("x", "y"):
+            for sgn in (+1.0, -1.0):
+                sc_p = copy.deepcopy(base_scene)
+                sc_p["elements"][idx][axis] = _f(el.get(axis), 0.0) + sgn * d_pos
+                tr_p = trace_scene(sc_p, include_profile=False, include_mech=False)
+                dh = _find_detector_hit(tr_p.get("hits") or [], det_id)
+                if dh is None or dh.get("status") == "BLOCKED":
+                    pos_missed = True
+                    pos_wanders.append(det_ca)
+                else:
+                    dr = math.hypot(_f(dh.get("x"), x0) - x0, _f(dh.get("y"), y0) - y0)
+                    pos_wanders.append(dr)
+                    pos_dia_deltas.append(abs(_f(dh.get("beam_dia_mm"), dia0) - dia0))
+
+        pos_wander_mm = max(pos_wanders) if pos_wanders else 0.0
+        dia_delta_mm = max(ang_dia_deltas + pos_dia_deltas, default=0.0)
+
+        # 3. Fixed-pupil k-space Strehl sensitivity for focusing optics under tilt d_ang
+        strehl_nom = None
+        strehl_drop = 0.0
+        if etype in FOCUS_OPTIC_TYPES and base_el_hit is not None:
+            wl_nm = _f(base_el_hit.get("wavelength_nm"), 800.0)
+            f_mm = abs(_f(el.get("focal_length_mm") or el_params.get("efl_mm"), 200.0))
+            d_eff = max(_f(base_el_hit.get("beam_dia_mm"), 10.0), 0.5)
+            f_num = max(f_mm / d_eff, 0.5)
+            c_def = _f(el_params.get("defocus_rad"), 0.0)
+            c_ast = _f(el_params.get("astig_rad"), 0.0)
+            c_com = _f(el_params.get("coma_rad"), 0.0)
+            c_sph = _f(el_params.get("spherical_rad"), 0.0)
+            s0 = _fixed_pupil_strehl(wl_nm, f_mm, d_eff, c_def, c_ast, c_com, c_sph)
+            d_rad = math.radians(d_ang)
+            if etype == "oap":
+                d_coma = (2.0 * math.pi / (wl_nm * 1e-6)) * (d_rad * d_eff) / (16.0 * (f_num ** 2))
+                d_ast = 0.25 * d_coma
+            else:
+                d_ast = (2.0 * math.pi / (wl_nm * 1e-6)) * (d_eff * (d_rad ** 2)) / (16.0 * f_num)
+                d_coma = 0.2 * d_ast
+            s1 = _fixed_pupil_strehl(wl_nm, f_mm, d_eff, c_def, c_ast + d_ast, c_com + d_coma, c_sph)
+            strehl_nom = round(s0, 4)
+            strehl_drop = round(max(0.0, s0 - s1), 4)
+
+        tornado.append({
+            "element_id": eid,
+            "label": elbl,
+            "type": etype,
+            "tilt_wander_mm": round(tilt_wander_mm, 4),
+            "pos_wander_mm": round(pos_wander_mm, 4),
+            "max_wander_mm": round(max(tilt_wander_mm, pos_wander_mm), 4),
+            "mm_per_mrad": round(mm_per_mrad, 4),
+            "dia_delta_mm": round(dia_delta_mm, 4),
+            "strehl_nominal": strehl_nom,
+            "strehl_drop": strehl_drop,
+            "delta_blueshift_nm": round(delta_blueshift_nm, 4),
+            "missed_on_tilt": bool(ang_missed),
+            "missed_on_pos": bool(pos_missed),
+        })
+
+    tornado.sort(key=lambda r: (r["missed_on_tilt"] or r["missed_on_pos"], r["max_wander_mm"], r["strehl_drop"], r["dia_delta_mm"]), reverse=True)
+
+    # 4. Monte Carlo simultaneous perturbation trials
+    hit_ok_cnt = 0
+    safe_ok_cnt = 0
+    wanders_r: List[float] = []
+    dias_mc: List[float] = []
+    gdds_mc: List[float] = []
+    bs_mc: List[float] = []
+    scatter_samples: List[Dict[str, Any]] = []
+
+    base_angles = [_f(elements[i].get("angle_deg"), 0.0) for i in adj_indices]
+    base_xs = [_f(elements[i].get("x"), 0.0) for i in adj_indices]
+    base_ys = [_f(elements[i].get("y"), 0.0) for i in adj_indices]
+
+    ang_draws = rng.normal(0.0, sigma_ang, size=(trials, len(adj_indices))) if adj_indices else np.zeros((trials, 0))
+    dx_draws = rng.normal(0.0, sigma_pos, size=(trials, len(adj_indices))) if adj_indices else np.zeros((trials, 0))
+    dy_draws = rng.normal(0.0, sigma_pos, size=(trials, len(adj_indices))) if adj_indices else np.zeros((trials, 0))
+
+    trial_scene = copy.deepcopy(base_scene)
+    trial_elems = trial_scene["elements"]
+
+    for t_i in range(trials):
+        for k, e_idx in enumerate(adj_indices):
+            trial_elems[e_idx]["angle_deg"] = normalize_angle_deg(base_angles[k] + float(ang_draws[t_i, k]))
+            trial_elems[e_idx]["x"] = base_xs[k] + float(dx_draws[t_i, k])
+            trial_elems[e_idx]["y"] = base_ys[k] + float(dy_draws[t_i, k])
+
+        tr_t = trace_scene(trial_scene, include_profile=False, include_mech=False)
+        t_hits = tr_t.get("hits") or []
+        t_sum = tr_t.get("summary") or {}
+        dh = _find_detector_hit(t_hits, det_id)
+
+        hit_ok = dh is not None and dh.get("status") != "BLOCKED"
+        non_tgt_dangers = sum(1 for h in t_hits if h.get("status") == "DANGER" and h.get("type") != "target")
+        safe_ok = hit_ok and int(t_sum.get("blocked_count", 0)) == 0 and non_tgt_dangers == 0
+
+        if hit_ok:
+            hit_ok_cnt += 1
+            dx_hit = _f(dh.get("x"), x0) - x0
+            dy_hit = _f(dh.get("y"), y0) - y0
+            dr_hit = math.hypot(dx_hit, dy_hit)
+            du_hit = dx_hit * det_tx + dy_hit * det_ty
+            dn_hit = -dx_hit * det_ty + dy_hit * det_tx
+            wanders_r.append(dr_hit)
+            dias_mc.append(_f(dh.get("beam_dia_mm"), dia0))
+            if len(scatter_samples) < 250:
+                scatter_samples.append({
+                    "dx_mm": round(dx_hit, 4),
+                    "dy_mm": round(dy_hit, 4),
+                    "du_mm": round(du_hit, 4),
+                    "dn_mm": round(dn_hit, 4),
+                    "dr_mm": round(dr_hit, 4),
+                    "safe": bool(safe_ok),
+                })
+        if safe_ok:
+            safe_ok_cnt += 1
+        gdds_mc.append(float(t_sum.get("total_gdd_fs2", 0.0)))
+        bs_mc.append(float(t_sum.get("max_b_integral_rad", 0.0)))
+
+    if wanders_r:
+        w_arr = np.array(wanders_r, dtype=np.float64)
+        wander_rms = float(np.sqrt(np.mean(w_arr ** 2)))
+        wander_p95 = float(np.percentile(w_arr, 95))
+        wander_max = float(np.max(w_arr))
+    else:
+        wander_rms = wander_p95 = wander_max = 0.0
+
+    dia_arr = np.array(dias_mc, dtype=np.float64) if dias_mc else np.array([dia0], dtype=np.float64)
+    gdd_arr = np.array(gdds_mc, dtype=np.float64) if gdds_mc else np.array([0.0], dtype=np.float64)
+    b_arr = np.array(bs_mc, dtype=np.float64) if bs_mc else np.array([0.0], dtype=np.float64)
+
+    return {
+        "detector": {
+            "id": det_id,
+            "label": det_label,
+            "clear_aperture_mm": round(det_ca, 2),
+            "nominal_x_mm": round(x0, 3),
+            "nominal_y_mm": round(y0, 3),
+            "nominal_beam_dia_mm": round(dia0, 4),
+            "nominal_ca_fill_pct": round(ca_fill0, 2),
+        },
+        "params": {
+            "sigma_angle_deg": sigma_ang,
+            "sigma_pos_mm": sigma_pos,
+            "delta_angle_deg": d_ang,
+            "delta_pos_mm": d_pos,
+            "n_trials": trials,
+            "seed": int(_f(seed, 42)),
+        },
+        "tornado": tornado,
+        "monte_carlo": {
+            "n_trials": trials,
+            "hit_rate_pct": round(100.0 * hit_ok_cnt / trials, 2),
+            "safe_rate_pct": round(100.0 * safe_ok_cnt / trials, 2),
+            "wander_rms_mm": round(wander_rms, 4),
+            "wander_p95_mm": round(wander_p95, 4),
+            "wander_max_mm": round(wander_max, 4),
+            "beam_dia_mean_mm": round(float(np.mean(dia_arr)), 4),
+            "beam_dia_std_mm": round(float(np.std(dia_arr)), 4),
+            "gdd_std_fs2": round(float(np.std(gdd_arr)), 2),
+            "b_p95_rad": round(float(np.percentile(b_arr, 95)), 4),
+            "samples": scatter_samples,
+        },
+        "baseline_summary": {
+            "total_opl_mm": base_sum.get("total_opl_mm", 0.0),
+            "min_waist_um": base_sum.get("min_waist_um", 0.0),
+        },
+    }
+
+
+# ==============================================================================
+# Raw-Data-First Measured Beam Profile Comparison Analyzer (v1.6)
+# ==============================================================================
+def _fit_1d_gaussian_width_mm(axis_mm: np.ndarray, raw_vals: np.ndarray, center_mm: float) -> Optional[float]:
+    """Compute unweighted log-linear 1/e^2 diameter (2w) above 13.5% peak as scalar metric only."""
+    v = np.asarray(raw_vals, dtype=np.float64)
+    vmax = float(np.max(v)) if v.size else 0.0
+    if vmax <= 1e-12:
+        return None
+    norm = v / vmax
+    mask = norm > 0.135335  # 1/e^2 threshold
+    if int(np.sum(mask)) < 4:
+        return None
+    r2 = (axis_mm[mask] - center_mm) ** 2
+    y_log = np.log(np.maximum(norm[mask], 1e-12))
+    denom = float(np.sum((r2 - np.mean(r2)) ** 2))
+    if denom <= 1e-15:
+        return None
+    slope = float(np.sum((r2 - np.mean(r2)) * (y_log - np.mean(y_log)))) / denom
+    if slope >= -1e-12:
+        return None
+    w_mm = math.sqrt(-2.0 / slope)
+    return 2.0 * w_mm
+
+
+def _pearson_r2_and_rmse(raw_slice: np.ndarray, sim_slice: np.ndarray) -> Tuple[float, float]:
+    a = np.asarray(raw_slice, dtype=np.float64)
+    b = np.asarray(sim_slice, dtype=np.float64)
+    if a.size < 3 or float(np.max(a)) <= 1e-12 or float(np.max(b)) <= 1e-12:
+        return 0.0, 1.0
+    an = a / float(np.max(a))
+    bn = b / float(np.max(b))
+    da = an - float(np.mean(an))
+    db = bn - float(np.mean(bn))
+    den = math.sqrt(float(np.sum(da * da) * np.sum(db * db)))
+    r = float(np.sum(da * db)) / den if den > 1e-15 else 0.0
+    r2 = max(0.0, min(1.0, r * r))
+    rmse = math.sqrt(float(np.mean((an - bn) ** 2)))
+    return r2, rmse
+
+
+def _render_raw_2d_preview_png(img: np.ndarray, cx_px: float, cy_px: float) -> str:
+    """Render an unblurred nearest-neighbor 192x192 raw pixel intensity PNG (zero smoothing/blur)."""
+    h, w = img.shape
+    v_min = float(np.min(img))
+    v_max = float(np.max(img))
+    span = max(v_max - v_min, 1e-12)
+    norm = np.clip((img - v_min) / span, 0.0, 1.0)
+
+    tile = 192
+    ys = np.clip(np.floor(np.linspace(0, h - 1e-6, tile)).astype(np.int32), 0, h - 1)
+    xs = np.clip(np.floor(np.linspace(0, w - 1e-6, tile)).astype(np.int32), 0, w - 1)
+    sampled = norm[np.ix_(ys, xs)]
+    idx_lut = np.clip((sampled * 255.0).astype(np.int32), 0, 255)
+    rgb = _INFERNO_LUT[idx_lut].copy()
+
+    cx_t = int(np.clip(round((cx_px / max(w - 1, 1)) * (tile - 1)), 0, tile - 1))
+    cy_t = int(np.clip(round((cy_px / max(h - 1, 1)) * (tile - 1)), 0, tile - 1))
+    tick_col = np.array([56, 166, 255], dtype=np.uint8)
+    rgb[0:6, max(0, cx_t - 1):min(tile, cx_t + 2)] = tick_col
+    rgb[tile - 6:tile, max(0, cx_t - 1):min(tile, cx_t + 2)] = tick_col
+    rgb[max(0, cy_t - 1):min(tile, cy_t + 2), 0:6] = tick_col
+    rgb[max(0, cy_t - 1):min(tile, cy_t + 2), tile - 6:tile] = tick_col
+
+    return base64.b64encode(_encode_rgb_png_bytes(rgb)).decode("ascii")
+
+
+def analyze_measured_beam_profile(
+    image_base64: Optional[str] = None,
+    csv_text: Optional[str] = None,
+    pixel_um: float = 5.5,
+    sim_dia_x_mm: Optional[float] = None,
+    sim_dia_y_mm: Optional[float] = None,
+    sample_mode: bool = False,
+    sample_seed: int = 7,
+) -> Dict[str, Any]:
+    """
+    Raw-data-first measured camera beam profile analyzer & ABCD simulation comparator.
+
+    Applies ZERO unrequested smoothing, Gaussian blur, or background subtraction.
+    Computes exact ISO 11146 D4-sigma diameters, centroid, ellipticity, raw 1D
+    horizontal/vertical cross-sections, Gaussian 1/e^2 fit reference, and direct
+    Pearson R^2 / RMSE comparison against simulated OptiBench ABCD beam diameters.
+    """
+    px_um = float(np.clip(_f(pixel_um, 5.5), 0.1, 500.0))
+    px_mm = px_um * 1e-3
+    sim_dx = max(_f(sim_dia_x_mm, 4.0), 1e-4)
+    sim_dy = max(_f(sim_dia_y_mm, sim_dx), 1e-4)
+    source_kind = "uploaded_image"
+    img: Optional[np.ndarray] = None
+
+    if sample_mode or (not image_base64 and not csv_text):
+        source_kind = "synthetic_sample_raw"
+        n_px = 160
+        px_mm = max((2.6 * max(sim_dx, sim_dy)) / n_px, 1e-4)
+        px_um = px_mm * 1000.0
+        rng = np.random.default_rng(int(_f(sample_seed, 7)))
+        coords = (np.arange(n_px, dtype=np.float64) - 0.5 * (n_px - 1)) * px_mm
+        XX, YY = np.meshgrid(coords, coords)
+        wx_true = 0.5 * sim_dx * 1.045
+        wy_true = 0.5 * sim_dy * 0.965
+        off_x = 0.035 * sim_dx
+        off_y = -0.025 * sim_dy
+        clean = 3600.0 * np.exp(-2.0 * (((XX - off_x) / wx_true) ** 2 + ((YY - off_y) / wy_true) ** 2))
+        # Realistic photon shot noise (sqrt(I)) without artificial DC background offset
+        shot = rng.normal(0.0, np.sqrt(np.maximum(clean, 0.0)) * 1.4)
+        img = np.clip(np.round(clean + shot), 0.0, 4095.0)
+    elif csv_text:
+        source_kind = "uploaded_csv"
+        rows: List[List[float]] = []
+        for row in csv.reader(io.StringIO(csv_text.strip())):
+            nums: List[float] = []
+            for cell in row:
+                c = cell.strip()
+                if not c:
+                    continue
+                try:
+                    nums.append(float(c))
+                except ValueError:
+                    nums = []
+                    break
+            if nums:
+                rows.append(nums)
+        if not rows:
+            raise ValueError("CSV contains no numeric intensity rows.")
+        if len(rows) >= 6 and all(len(r) == 2 for r in rows):
+            arr1d = np.array(rows, dtype=np.float64)
+            x_mm_1d = arr1d[:, 0]
+            raw_x = arr1d[:, 1]
+            w_pos = np.maximum(raw_x, 0.0)
+            s_tot = max(float(np.sum(w_pos)), 1e-15)
+            cx_mm = float(np.sum(x_mm_1d * w_pos)) / s_tot
+            d4_x = 4.0 * math.sqrt(max(float(np.sum(((x_mm_1d - cx_mm) ** 2) * w_pos)) / s_tot, 0.0))
+            fit_x = _fit_1d_gaussian_width_mm(x_mm_1d, raw_x, cx_mm)
+            pk = max(float(np.max(raw_x)), 1e-12)
+            sim_x = pk * np.exp(-2.0 * (((x_mm_1d - cx_mm) / (0.5 * sim_dx)) ** 2))
+            r2_x, rmse_x = _pearson_r2_and_rmse(raw_x, sim_x)
+            return {
+                "source_kind": "uploaded_csv_1d",
+                "raw_unsmoothed": True,
+                "shape_px": [1, int(raw_x.size)],
+                "pixel_um": round(px_um, 3),
+                "preview_png_base64": "",
+                "metrics": {
+                    "d4sigma_x_mm": round(d4_x, 4),
+                    "d4sigma_y_mm": None,
+                    "fit_2w_x_mm": round(fit_x, 4) if fit_x is not None else None,
+                    "fit_2w_y_mm": None,
+                    "sim_dia_x_mm": round(sim_dx, 4),
+                    "sim_dia_y_mm": round(sim_dy, 4),
+                    "delta_x_pct": round(100.0 * (d4_x - sim_dx) / sim_dx, 2),
+                    "delta_y_pct": None,
+                    "centroid_x_mm": round(cx_mm, 4),
+                    "centroid_y_mm": 0.0,
+                    "ellipticity": None,
+                    "r2_x": round(r2_x, 4),
+                    "r2_y": None,
+                    "rmse_x": round(rmse_x, 4),
+                    "rmse_y": None,
+                },
+                "slices": {
+                    "x_mm": [round(float(v), 5) for v in x_mm_1d],
+                    "raw_x": [round(float(v), 5) for v in raw_x],
+                    "sim_x": [round(float(v), 5) for v in sim_x],
+                    "y_mm": [],
+                    "raw_y": [],
+                    "sim_y": [],
+                },
+            }
+        min_cols = min(len(r) for r in rows)
+        if min_cols < 4 or len(rows) < 4:
+            raise ValueError("2D CSV beam image must be at least 4x4 numeric pixels.")
+        if len(rows) > 2048 or min_cols > 2048:
+            raise ValueError("Uploaded 2D CSV exceeds maximum supported size of 2048x2048 pixels.")
+        img = np.array([r[:min_cols] for r in rows], dtype=np.float64)
+    else:
+        b64 = str(image_base64 or "").strip()
+        if "," in b64 and b64[:40].lower().startswith("data:"):
+            b64 = b64.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid base64 image payload: {exc}") from exc
+        if len(raw_bytes) > 2 * 1024 * 1024:
+            raise ValueError("Uploaded image exceeds 2 MiB limit.")
+        import matplotlib.image as mpimg
+        try:
+            decoded = mpimg.imread(io.BytesIO(raw_bytes))
+        except Exception as exc:
+            raise ValueError(f"Unable to decode image file (use PNG/JPG/BMP): {exc}") from exc
+        arr = np.asarray(decoded, dtype=np.float64)
+        if arr.ndim == 3 and arr.shape[2] >= 3:
+            img = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        elif arr.ndim == 2:
+            img = arr
+        else:
+            raise ValueError("Uploaded image must be a 2D grayscale or RGB bitmap.")
+        if img.shape[0] < 4 or img.shape[1] < 4:
+            raise ValueError("Uploaded image must be at least 4x4 pixels.")
+        if img.shape[0] > 2048 or img.shape[1] > 2048:
+            raise ValueError("Uploaded image exceeds maximum supported dimensions (2048x2048).")
+
+    assert img is not None
+    h, w = img.shape
+    w_pos = np.maximum(img, 0.0)
+    total_i = float(np.sum(w_pos))
+    if total_i <= 1e-15:
+        raise ValueError("Uploaded beam profile has zero intensity.")
+
+    xs_px = np.arange(w, dtype=np.float64)
+    ys_px = np.arange(h, dtype=np.float64)
+    proj_x = np.sum(w_pos, axis=0)
+    proj_y = np.sum(w_pos, axis=1)
+    cx_px = float(np.sum(xs_px * proj_x)) / total_i
+    cy_px = float(np.sum(ys_px * proj_y)) / total_i
+
+    var_x = max(float(np.sum(((xs_px - cx_px) ** 2) * proj_x)) / total_i, 0.0)
+    var_y = max(float(np.sum(((ys_px - cy_px) ** 2) * proj_y)) / total_i, 0.0)
+    d4_x_mm = 4.0 * math.sqrt(var_x) * px_mm
+    d4_y_mm = 4.0 * math.sqrt(var_y) * px_mm
+
+    cx_mm = (cx_px - 0.5 * (w - 1)) * px_mm
+    cy_mm = (cy_px - 0.5 * (h - 1)) * px_mm
+
+    # Exact raw 1D cross-sections through the centroid (ZERO smoothing or filtering!)
+    row_c = int(np.clip(round(cy_px), 0, h - 1))
+    col_c = int(np.clip(round(cx_px), 0, w - 1))
+    raw_x = img[row_c, :]
+    raw_y = img[:, col_c]
+    x_mm = (xs_px - 0.5 * (w - 1)) * px_mm
+    y_mm = (ys_px - 0.5 * (h - 1)) * px_mm
+
+    fit_x_mm = _fit_1d_gaussian_width_mm(x_mm, raw_x, cx_mm)
+    fit_y_mm = _fit_1d_gaussian_width_mm(y_mm, raw_y, cy_mm)
+
+    pk_x = max(float(np.max(raw_x)), 1e-12)
+    pk_y = max(float(np.max(raw_y)), 1e-12)
+    sim_x = pk_x * np.exp(-2.0 * (((x_mm - cx_mm) / (0.5 * sim_dx)) ** 2))
+    sim_y = pk_y * np.exp(-2.0 * (((y_mm - cy_mm) / (0.5 * sim_dy)) ** 2))
+
+    r2_x, rmse_x = _pearson_r2_and_rmse(raw_x, sim_x)
+    r2_y, rmse_y = _pearson_r2_and_rmse(raw_y, sim_y)
+    ellip = min(d4_x_mm, d4_y_mm) / max(d4_x_mm, d4_y_mm, 1e-9)
+
+    preview_b64 = _render_raw_2d_preview_png(img, cx_px, cy_px)
+
+    return {
+        "source_kind": source_kind,
+        "raw_unsmoothed": True,
+        "shape_px": [int(h), int(w)],
+        "pixel_um": round(px_um, 3),
+        "preview_png_base64": preview_b64,
+        "metrics": {
+            "d4sigma_x_mm": round(d4_x_mm, 4),
+            "d4sigma_y_mm": round(d4_y_mm, 4),
+            "fit_2w_x_mm": round(fit_x_mm, 4) if fit_x_mm is not None else None,
+            "fit_2w_y_mm": round(fit_y_mm, 4) if fit_y_mm is not None else None,
+            "sim_dia_x_mm": round(sim_dx, 4),
+            "sim_dia_y_mm": round(sim_dy, 4),
+            "delta_x_pct": round(100.0 * (d4_x_mm - sim_dx) / sim_dx, 2),
+            "delta_y_pct": round(100.0 * (d4_y_mm - sim_dy) / sim_dy, 2),
+            "centroid_x_mm": round(cx_mm, 4),
+            "centroid_y_mm": round(cy_mm, 4),
+            "ellipticity": round(ellip, 4),
+            "r2_x": round(r2_x, 4),
+            "r2_y": round(r2_y, 4),
+            "rmse_x": round(rmse_x, 4),
+            "rmse_y": round(rmse_y, 4),
+        },
+        "slices": {
+            "x_mm": [round(float(v), 5) for v in x_mm],
+            "raw_x": [round(float(v), 5) for v in raw_x],
+            "sim_x": [round(float(v), 5) for v in sim_x],
+            "y_mm": [round(float(v), 5) for v in y_mm],
+            "raw_y": [round(float(v), 5) for v in raw_y],
+            "sim_y": [round(float(v), 5) for v in sim_y],
         },
     }

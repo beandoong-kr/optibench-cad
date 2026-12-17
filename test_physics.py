@@ -655,6 +655,62 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertTrue(tr_cw["hits"][0]["cw"])
         self.assertTrue(tr_cw["bom"][0]["cw"])
 
+    def test_alignment_sensitivity_tornado_and_monte_carlo(self) -> None:
+        p1 = presets.list_presets()[1]  # 90-deg OAP Ultrafast Beamline
+        r1 = pe.run_tolerance_analysis(p1, sigma_angle_deg=0.02, sigma_pos_mm=0.25, n_trials=40, seed=42)
+        r2 = pe.run_tolerance_analysis(p1, sigma_angle_deg=0.02, sigma_pos_mm=0.25, n_trials=40, seed=42)
+        self.assertEqual(r1["detector"]["id"], "target_focus")
+        self.assertGreaterEqual(len(r1["tornado"]), 4)
+        self.assertEqual(r1["monte_carlo"]["wander_rms_mm"], r2["monte_carlo"]["wander_rms_mm"])
+        self.assertGreaterEqual(r1["monte_carlo"]["hit_rate_pct"], 80.0)
+        self.assertLessEqual(r1["monte_carlo"]["safe_rate_pct"], r1["monte_carlo"]["hit_rate_pct"])
+        self.assertGreater(r1["tornado"][0]["mm_per_mrad"], 0.5)
+
+        # Fast f/2 OAP tilt must report non-zero fixed-pupil k-space Strehl drop
+        p_fast = presets.list_presets()[1]
+        for el in p_fast["elements"]:
+            if el["id"] == "oap_focus":
+                el["focal_length_mm"] = 40.0
+                el["params"]["efl_mm"] = 40.0
+        r_fast = pe.run_tolerance_analysis(p_fast, delta_angle_deg=0.1, n_trials=15, seed=7)
+        oap_row = next(row for row in r_fast["tornado"] if row["element_id"] == "oap_focus")
+        self.assertIsNotNone(oap_row["strehl_nominal"])
+        self.assertGreater(oap_row["strehl_drop"], 0.01)
+
+    def test_raw_measured_beam_profile_comparison(self) -> None:
+        # 1. Exact 2D Gaussian bitmap (8.0 mm x 6.0 mm, 200 um/px, 128x128) + single-pixel raw spike preservation
+        n_px = 128
+        px_um = 200.0
+        px_mm = px_um * 1e-3
+        coords = (np.arange(n_px, dtype=np.float64) - 0.5 * (n_px - 1)) * px_mm
+        XX, YY = np.meshgrid(coords, coords)
+        wx, wy = 4.0, 3.0  # diameters 8.0 mm and 6.0 mm
+        gauss = np.exp(-2.0 * ((XX / wx) ** 2 + (YY / wy) ** 2))
+        rgb = np.repeat(np.clip(np.round(gauss * 255.0), 0, 255).astype(np.uint8)[:, :, None], 3, axis=2)
+        png_b64 = base64.b64encode(pe._encode_rgb_png_bytes(rgb)).decode("ascii")
+
+        res = pe.analyze_measured_beam_profile(image_base64=png_b64, pixel_um=px_um, sim_dia_x_mm=8.0, sim_dia_y_mm=6.0)
+        self.assertTrue(res["raw_unsmoothed"])
+        self.assertAlmostEqual(res["metrics"]["d4sigma_x_mm"], 8.0, delta=0.2)
+        self.assertAlmostEqual(res["metrics"]["d4sigma_y_mm"], 6.0, delta=0.2)
+        self.assertAlmostEqual(res["metrics"]["fit_2w_x_mm"], 8.0, delta=0.2)
+        self.assertGreater(res["metrics"]["r2_x"], 0.998)
+        self.assertAlmostEqual(res["metrics"]["ellipticity"], 0.75, delta=0.03)
+        self.assertTrue(base64.b64decode(res["preview_png_base64"]).startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # 2. Verify ZERO smoothing on 1D CSV with a sharp single-pixel impulse
+        xs = np.linspace(-5.0, 5.0, 41)
+        ys = 100.0 * np.exp(-2.0 * (xs / 2.0) ** 2)
+        ys[15] = 250.0  # deliberate sharp spike that any moving-average filter would smear
+        csv_1d = "\n".join(f"{x:.4f},{y:.4f}" for x, y in zip(xs, ys))
+        res_1d = pe.analyze_measured_beam_profile(csv_text=csv_1d, sim_dia_x_mm=4.0)
+        self.assertEqual(res_1d["slices"]["raw_x"][15], 250.0)
+        self.assertAlmostEqual(res_1d["slices"]["raw_x"][14], float(ys[14]), places=3)
+
+        # 3. Invalid base64 rejected cleanly
+        with self.assertRaises(ValueError):
+            pe.analyze_measured_beam_profile(image_base64="not-valid-base64!!!")
+
 
 if __name__ == "__main__":
     unittest.main()

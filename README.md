@@ -15,7 +15,7 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![4f Spatial Filter & 2x Relay Telescope (Dark Theme)](docs/preview_4f_dark.png) | ![90-deg OAP Ultrafast Focusing Beamline (Paper Theme)](docs/preview_oap_paper.png) |
 
-### Interactive CAD UI, Ultrafast Dispersion & Physics-Verified AI Copilot (v1.3–v1.5)
+### Interactive CAD UI, Ultrafast Dispersion, Monte Carlo Tolerance & Raw Beam Compare (v1.3–v1.6)
 
 | High-Contrast 1:1 Beam Envelope & Standard EFL Snap | 3× Vis Toggle & Collimation-Preserving AI Copilot Snap |
 |---|---|
@@ -25,9 +25,13 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![Mechanical Mount Collision and Beam-Edge Clearance Overlay](docs/ui_v13_clearance.png) | ![Treacy Grating Pair Compressor and GDD/B-Integral Panel](docs/ui_v14_grating_gdd.png) |
 
-| Annular Hole Mirror, 8°-Tilted Fabry-Pérot Etalon, Prism & 1-Click Copilot Fix |
+| Annular Hole Mirror, 8°-Tilted Fabry-Pérot Etalon, Prism & 1-Click Copilot Fix | Alignment Sensitivity Tornado & Monte Carlo Tolerance (`Tab 5`) |
+|---|---|
+| ![Annular Hole Mirror, Tilted Etalon, Dispersing Prism and Copilot Audit](docs/ui_v14_etalon_prism.png) | ![Alignment Sensitivity Tornado and Monte Carlo Tolerance Scatter](docs/ui_v16_tolerance_mc.png) |
+
+| Raw-Data Measured Beam Profile Upload vs. Simulated ABCD Gaussian (`Tab 6`) |
 |---|
-| ![Annular Hole Mirror, Tilted Etalon, Dispersing Prism and Copilot Audit](docs/ui_v14_etalon_prism.png) |
+| ![Raw-Data Measured Beam Profile Upload vs Simulated ABCD Gaussian](docs/ui_v16_beam_compare.png) |
 
 ---
 
@@ -41,6 +45,10 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
   - Real-time clear-aperture clipping (including decentered ray offset & sagittal width, `WARN > 75%`, `DANGER ≥ 125%`), native CW irradiance ($I = 2P/(\pi w_t w_s)$) vs. pulsed surface fluence ($\mathrm{J/cm^2}$) and LIDT percentage, peak focal intensity ($\mathrm{W/cm^2}$), normalized vector potential $a_0$, and 2D OBB mechanical mount-collision / passing beam-edge clearance auditing.
 - **Live 2D-FFT Focal-Plane PSF & Strehl Analyzer**
   - Side-by-side 128×128 2D-FFT comparison of diffraction-limited Airy PSF vs. Zernike-aberrated focal PSF (Defocus, Astigmatism, Coma, Spherical) with Strehl ratio, RMS wavefront error, Airy radius ($1.22\lambda f/D$), and encircled energy radii ($EE_{50}$, $EE_{80}$).
+- **Alignment Sensitivity Tornado & Monte Carlo Tolerance Analyzer (`Tab 5`, `/api/tolerance`, MCP)**
+  - Deterministic per-element angular (`±0.05°`) and positional (`±0.5 mm`) Jacobian tornado ranking (`mm/mrad` beam wander + fixed-pupil $k$-space Strehl drop on focusing optics/OAPs) paired with reproducible simultaneous Gaussian Monte Carlo trials (`N = 10–500`), live 2D detector-wander scatter plotting, hit/safety pass rates, and RMS/P95 wander statistics.
+- **Raw-Data Measured Beam Profile Upload & ABCD Comparison (`Tab 6`, `/api/beam-compare`)**
+  - Upload measured 2D camera bitmaps (`PNG`/`JPG`/`BMP`) or `1D`/`2D CSV` intensity files (or load a synthetic raw CMOS sample), calibrate sensor pixel pitch (`µm/px`), and compare exact **unsmoothed raw pixel cross-sections** directly against OptiBench's simulated ABCD Gaussian beam width with ISO 11146 $D4\sigma$, $1/e^2$ fit width, ellipticity, Pearson $R^2$, and normalized RMSE.
 - **Precision Engineering Web UI (`static/`)**
   - Millimeter rulers, 25 mm / 5 mm / free snap, interactive distance & angle measurement tool (`M`), Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), one-click mirror Auto-Aim, Dark / Publication White canvas toggle, high-contrast **1:1 True / 3× Vis** Gaussian beam-envelope toggle, inline **Standard Catalog EFL Snap** (`15–2000 mm` metric series with collimation-preserving shift), and live **Mechanical Mount Collision & Beam-Edge Clearance (`CLR`)** visual overlays.
 - **Physics-Verified Natural-Language AI Copilot (`copilot_engine.py`, `Ctrl+K`)**
@@ -118,6 +126,8 @@ python -m unittest discover -s . -p "test_*.py" -v
 | `/api/copilot` | `POST` | Natural-language CAD command with physics verification loop |
 | `/api/trace` | `POST` | Trace scene JSON (rays, Gaussian beam profile, safety audit, BOM) |
 | `/api/focal-psf` | `POST` | Compute 128×128 2D-FFT focal PSF (Airy vs. aberrated) & Strehl metrics |
+| `/api/tolerance` | `POST` | Run deterministic alignment sensitivity tornado & Monte Carlo tolerance audit |
+| `/api/beam-compare` | `POST` | Analyze raw measured PNG/JPG/CSV beam profile against simulated ABCD width |
 | `/api/export/svg` | `POST` | Download vector SVG layout |
 | `/api/export/png` | `POST` | Download 300-DPI PNG layout |
 | `/api/export/dxf` | `POST` | Download AutoCAD R12 DXF (units: mm) |

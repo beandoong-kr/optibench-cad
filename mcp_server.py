@@ -36,7 +36,7 @@ import presets as presets_mod
 
 OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.5.4"}
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.6.0"}
 
 
 def _export_root() -> Path:
@@ -162,6 +162,19 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "run_tolerance_analysis",
+        "description": "Run deterministic per-element alignment sensitivity tornado and Monte Carlo angular/positional perturbation tolerance audit on the current scene.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "detector_id": {"type": "string", "description": "Optional target detector element id."},
+                "sigma_angle_deg": {"type": "number", "description": "Monte Carlo angular jitter 1-sigma in deg (default: 0.02)."},
+                "sigma_pos_mm": {"type": "number", "description": "Monte Carlo position jitter 1-sigma in mm (default: 0.25)."},
+                "n_trials": {"type": "integer", "description": "Number of Monte Carlo trials (10..500, default: 100)."},
+            },
+        },
+    },
+    {
         "name": "export_layout",
         "description": "Export the current optical bench layout as SVG, AutoCAD R12 DXF, or BOM CSV text (optionally saving inside OPTIBENCH_EXPORT_DIR).",
         "inputSchema": {
@@ -245,6 +258,22 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         hit = next((h for h in (tr.get("hits") or []) if h.get("element_id") == el.get("id")), {})
         psf = pe.render_focal_psf_preview(hit, el)
         return {"element_id": el.get("id"), "label": el.get("label"), "metrics": psf["metrics"]}
+
+    if name == "run_tolerance_analysis":
+        sc = BRIDGE.get_scene()
+        tol = pe.run_tolerance_analysis(
+            sc,
+            detector_id=args.get("detector_id"),
+            sigma_angle_deg=args.get("sigma_angle_deg", 0.02),
+            sigma_pos_mm=args.get("sigma_pos_mm", 0.25),
+            n_trials=args.get("n_trials", 100),
+            seed=args.get("seed", 42),
+        )
+        # Keep MCP response compact (omit raw scatter points array unless needed)
+        if "monte_carlo" in tol:
+            tol = copy.deepcopy(tol)
+            tol["monte_carlo"].pop("samples", None)
+        return {"live_server_online": BRIDGE.online, **tol}
 
     if name == "export_layout":
         fmt = str(args.get("format") or "svg").lower()

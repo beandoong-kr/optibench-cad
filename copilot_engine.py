@@ -878,7 +878,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
             "• move <id/label> to <x>,<y> | rotate <id/label> to <deg> | flip <id/label>\n"
             "• set <id/label> f=<mm> / material=<fused_silica|bk7|caf2|sapphire> / thickness=<mm> / defocus=<rad>\n"
             "• auto-aim <mirror> to <target> | delete <id/label>\n"
-            "• snap efl [id/all] | check safety | check dispersion | fix safety"
+            "• snap efl [id/all] | check safety | check dispersion | check tolerance | fix safety"
         )
 
     # 1. Preset switching
@@ -896,6 +896,21 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
     if re.search(r"\bfix\s+(?:safety|lidt|clipping|blocked|collisions?|all)\b", low):
         actions.append({"op": "fix_safety"})
         return actions, "Running automated optical safety and collision remediation."
+    if re.search(r"\b(?:check|run|audit)\s+(?:tolerance|sensitivity|monte[\s-]*carlo|jitter)\b", low):
+        tol = pe.run_tolerance_analysis(scene, n_trials=100, seed=42)
+        if "error" in tol:
+            return [], f"Tolerance analysis unavailable: {tol['error']}"
+        mc = tol["monte_carlo"]
+        det = tol["detector"]
+        top_str = ""
+        if tol["tornado"]:
+            t0 = tol["tornado"][0]
+            top_str = f" Top sensitivity: '{t0['element_id']}' ({t0['mm_per_mrad']:.2f} mm/mrad, ±{t0['tilt_wander_mm']:.2f} mm @ ±{tol['params']['delta_angle_deg']}°)."
+        return [], (
+            f"Tolerance & Monte Carlo audit ({mc['n_trials']} trials on '{det['id']}'): "
+            f"Hit={mc['hit_rate_pct']:.1f}%, Safe={mc['safe_rate_pct']:.1f}%, "
+            f"RMS wander={mc['wander_rms_mm']:.2f} mm (P95={mc['wander_p95_mm']:.2f} mm).{top_str}"
+        )
     if re.search(r"\b(?:check|audit|inspect)\s+(?:safety|lidt|beam|scene|clearance|collision|efl|dispersion|gdd|b[\s-]*integral|etalon)\b", low):
         ver_now = verify_scene_physics(scene)
         return [], f"Live optical audit complete. {_format_telemetry_line(ver_now)}"

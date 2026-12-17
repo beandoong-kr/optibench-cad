@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.5 — Precision Optical Bench CAD Backend Server
+OptiBench CAD v1.6 — Precision Optical Bench CAD Backend Server
 ================================================================
 Zero external web-framework dependencies (Python stdlib ThreadingHTTPServer).
 Default endpoint: http://127.0.0.1:8785
@@ -15,6 +15,8 @@ API Endpoints:
   POST /api/copilot              -> natural-language optical design & physics verification
   POST /api/trace                -> ray-trace & Gaussian ABCD propagation (trace_scene)
   POST /api/focal-psf            -> live 128x128 2D-FFT focal-plane PSF & Strehl preview
+  POST /api/tolerance            -> alignment sensitivity tornado & Monte Carlo tolerance audit
+  POST /api/beam-compare         -> raw-data measured beam profile upload & ABCD comparison
   POST /api/export/svg           -> publication vector SVG download
   POST /api/export/png           -> 300-DPI Matplotlib PNG download
   POST /api/export/dxf           -> AutoCAD/SolidWorks ASCII DXF download
@@ -160,7 +162,7 @@ class _PayloadTooLargeError(ValueError):
 
 
 class CadHandler(BaseHTTPRequestHandler):
-    server_version = "OptiBench-CAD/1.5"
+    server_version = "OptiBench-CAD/1.6"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return  # silent access log
@@ -323,8 +325,8 @@ class CadHandler(BaseHTTPRequestHandler):
                 codex_ready = False
             self._send_json({
                 "ok": True,
-                "app": "OptiBench CAD v1.5",
-                "version": "1.5.4",
+                "app": "OptiBench CAD v1.6",
+                "version": "1.6.0",
                 "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,
@@ -471,6 +473,64 @@ class CadHandler(BaseHTTPRequestHandler):
                 self._send_error_json(exc, 500)
             return
 
+        if path == "/api/tolerance":
+            try:
+                import physics_engine  # type: ignore
+
+                scene = body.get("scene") if isinstance(body.get("scene"), dict) else _ensure_live_scene()["scene"]
+                res = physics_engine.run_tolerance_analysis(
+                    scene,
+                    detector_id=body.get("detector_id"),
+                    sigma_angle_deg=body.get("sigma_angle_deg", 0.02),
+                    sigma_pos_mm=body.get("sigma_pos_mm", 0.25),
+                    delta_angle_deg=body.get("delta_angle_deg", 0.05),
+                    delta_pos_mm=body.get("delta_pos_mm", 0.50),
+                    n_trials=body.get("n_trials", 100),
+                    seed=body.get("seed", 42),
+                )
+                if "error" in res:
+                    self._send_json({"ok": False, "error": res["error"]}, 400)
+                    return
+                self._send_json({"ok": True, **res})
+            except Exception as exc:
+                self._send_error_json(exc, 500)
+            return
+
+        if path == "/api/beam-compare":
+            try:
+                import physics_engine  # type: ignore
+
+                scene = body.get("scene") if isinstance(body.get("scene"), dict) else None
+                det_id = body.get("detector_id")
+                sim_dx = body.get("sim_dia_x_mm")
+                sim_dy = body.get("sim_dia_y_mm")
+                det_info: Dict[str, Any] = {}
+                if scene is not None and sim_dx is None:
+                    tr = physics_engine.trace_scene(scene, include_profile=False, include_mech=False)
+                    det = physics_engine._pick_primary_detector(scene.get("elements") or [], tr.get("hits") or [], detector_id=det_id)
+                    if det is not None:
+                        did = str(det.get("id") or "")
+                        dh = physics_engine._find_detector_hit(tr.get("hits") or [], did)
+                        det_info = {"id": did, "label": str(det.get("label") or did)}
+                        if dh is not None:
+                            sim_dx = dh.get("beam_dia_mm")
+                            sim_dy = dh.get("beam_dia_mm")
+                res = physics_engine.analyze_measured_beam_profile(
+                    image_base64=body.get("image_base64"),
+                    csv_text=body.get("csv_text"),
+                    pixel_um=body.get("pixel_um", 5.5),
+                    sim_dia_x_mm=sim_dx,
+                    sim_dia_y_mm=sim_dy,
+                    sample_mode=bool(body.get("sample_mode", False)),
+                    sample_seed=body.get("sample_seed", 7),
+                )
+                self._send_json({"ok": True, "detector": det_info, **res})
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
+            except Exception as exc:
+                self._send_error_json(exc, 500)
+            return
+
         if path == "/api/export/svg":
             try:
                 import exporters  # type: ignore
@@ -546,7 +606,7 @@ class CadHandler(BaseHTTPRequestHandler):
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="OptiBench CAD v1.5 Local Web Server")
+    parser = argparse.ArgumentParser(description="OptiBench CAD v1.6 Local Web Server")
     parser.add_argument("--host", default=HOST, help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=PORT, help="Bind port (default: 8785)")
     args = parser.parse_args()

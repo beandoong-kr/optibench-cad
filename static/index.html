@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>OptiBench CAD v1.5 // Open-Source Optical Table CAD &amp; AI Copilot</title>
+  <title>OptiBench CAD v1.6 // Open-Source Optical Table CAD &amp; AI Copilot</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -150,6 +150,14 @@
           <span>4. AI Copilot [Ctrl+K]</span>
           <span id="dockCopilotBadge" class="dock-badge ok">BUILT-IN</span>
         </button>
+        <button class="dock-tab" data-dock="tolerance">
+          <span>5. Tolerance &amp; MC</span>
+          <span id="dockTolBadge" class="dock-badge">READY</span>
+        </button>
+        <button class="dock-tab" data-dock="beamcmp">
+          <span>6. Beam Compare</span>
+          <span id="dockBcBadge" class="dock-badge">RAW</span>
+        </button>
       </div>
       <div class="tb-group">
         <span id="dockSummaryText" style="font-family:var(--mono);font-size:10.5px;color:var(--muted)"></span>
@@ -242,6 +250,7 @@
               <button class="cp-chip" data-cmd="load preset etalon">Preset: Etalon</button>
               <button class="cp-chip" data-cmd="snap efl">Snap Std EFL</button>
               <button class="cp-chip" data-cmd="check dispersion">Audit GDD/B-int</button>
+              <button class="cp-chip" data-cmd="check tolerance">Monte Carlo Tol</button>
               <button class="cp-chip" data-cmd="fix safety">Auto-Fix Safety</button>
               <button class="cp-chip" data-cmd="help">Help</button>
             </div>
@@ -251,6 +260,88 @@
           </div>
           <div id="copilotLog" class="copilot-log">
             <div class="cp-entry muted">[READY] Physics-verified Optical CAD Copilot initialized. Try a quick chip or type a command (Ctrl+K).</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 5: Alignment Sensitivity Tornado & Monte Carlo Tolerance Analyzer -->
+      <div id="pane-tolerance" class="dock-pane">
+        <div class="tol-wrap">
+          <div class="tol-ctrl">
+            <div class="tol-hdr">
+              <span>MONTE CARLO TOLERANCE</span>
+              <button id="btnRunTol" class="tb-btn ok" style="height:20px;padding:0 8px">RUN MC</button>
+            </div>
+            <div class="tol-grid">
+              <label class="insp-lbl">Detector</label>
+              <select id="tolDetSelect" class="insp-sel"></select>
+              <label class="insp-lbl">σ_θ (deg)</label>
+              <input id="tolSigmaAng" class="insp-inp" type="number" step="0.005" min="0.001" max="2" value="0.02" />
+              <label class="insp-lbl">σ_pos (mm)</label>
+              <input id="tolSigmaPos" class="insp-inp" type="number" step="0.05" min="0" max="10" value="0.25" />
+              <label class="insp-lbl">Trials (N)</label>
+              <input id="tolTrials" class="insp-inp" type="number" step="25" min="10" max="500" value="100" />
+            </div>
+            <div id="tolKpiBox" class="tol-kpis">
+              <div class="pstat-row"><span>Status</span><span>Click RUN MC</span></div>
+            </div>
+          </div>
+          <div class="tol-canvas-box">
+            <div class="subpane-hdr">
+              <span>ALIGNMENT SENSITIVITY TORNADO (±0.05° TILT · ±0.5 mm POS)</span>
+              <span id="tolTopTag" style="color:var(--warn)">-</span>
+            </div>
+            <canvas id="tolTornadoCanvas"></canvas>
+          </div>
+          <div class="tol-scatter-box">
+            <div class="subpane-hdr">
+              <span>DETECTOR WANDER (MC)</span>
+              <span id="tolRmsTag" style="color:var(--accent)">-</span>
+            </div>
+            <canvas id="tolScatterCanvas"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 6: Raw-Data Measured Beam Profile Upload & ABCD Comparison -->
+      <div id="pane-beamcmp" class="dock-pane">
+        <div class="bc-wrap">
+          <div class="bc-left">
+            <div class="tol-hdr">
+              <span>MEASURED PROFILE (RAW)</span>
+              <div style="display:flex;gap:4px">
+                <button id="btnBcUpload" class="tb-btn accent" style="height:20px;padding:0 7px" title="Upload PNG/JPG/BMP or CSV intensity map">UPLOAD</button>
+                <button id="btnBcSample" class="tb-btn ok" style="height:20px;padding:0 7px" title="Load synthetic raw CMOS sample">SAMPLE</button>
+                <input id="fileBcInput" type="file" accept=".png,.jpg,.jpeg,.bmp,.csv,image/*,text/csv" style="display:none" />
+              </div>
+            </div>
+            <div class="bc-ctrl-row">
+              <select id="bcDetSelect" class="insp-sel" style="flex:1" title="Detector in CAD scene to compare against"></select>
+              <input id="bcPixelUm" class="insp-inp" type="number" step="0.1" min="0.1" max="500" value="5.5" style="width:62px" title="Sensor pixel pitch (um/px)" />
+              <span class="insp-lbl" style="width:auto">µm</span>
+            </div>
+            <div id="bcImgBox" class="bc-img-box">
+              <span style="font-family:var(--mono);font-size:10px;color:var(--muted);text-align:center;padding:6px">Upload PNG/CSV or click SAMPLE</span>
+            </div>
+          </div>
+          <div class="bc-slice-box">
+            <div class="subpane-hdr">
+              <span>RAW 1D SLICE vs. SIMULATED ABCD GAUSSIAN (UNSMOOTHED)</span>
+              <div style="display:flex;gap:4px;align-items:center">
+                <button id="btnBcAxisX" class="tb-btn active" style="height:18px;padding:0 6px;font-size:9.5px">X-SLICE</button>
+                <button id="btnBcAxisY" class="tb-btn" style="height:18px;padding:0 6px;font-size:9.5px">Y-SLICE</button>
+              </div>
+            </div>
+            <canvas id="bcSliceCanvas"></canvas>
+          </div>
+          <div id="bcMetricsBox" class="bc-metrics">
+            <div style="font-size:10px;color:var(--accent);font-weight:700;letter-spacing:0.6px;margin-bottom:2px">ISO 11146 COMPARISON</div>
+            <div class="pstat-row"><span>Mode</span><span>Raw Unsmoothed</span></div>
+            <div class="pstat-row"><span>ISO D4σ X / Y</span><span>-</span></div>
+            <div class="pstat-row"><span>1/e² Fit 2w</span><span>-</span></div>
+            <div class="pstat-row"><span>ABCD Sim 2w</span><span>-</span></div>
+            <div class="pstat-row"><span>Size Delta</span><span>-</span></div>
+            <div class="pstat-row"><span>Pearson R²</span><span>-</span></div>
           </div>
         </div>
       </div>

@@ -105,6 +105,11 @@ const STATE = {
   liveVersion: 0,
   livePushTimer: null,
   copilotBusy: false,
+  tolResult: null,
+  tolBusy: false,
+  bcResult: null,
+  bcAxis: 'x',
+  bcLastPayload: null,
   // Cached hatch patterns
   hatchDark: null,
   hatchPaper: null,
@@ -465,8 +470,13 @@ function loadPresetById(presetId, recordUndo = true, skipLivePush = false) {
   STATE.selectedId = null;
   STATE.measurePts = [];
   STATE.psfCacheKey = '';
+  STATE.tolResult = null;
+  STATE.bcResult = null;
+  if (dom.dockTolBadge) { dom.dockTolBadge.textContent = 'READY'; dom.dockTolBadge.className = 'dock-badge'; }
   fitToView();
   onSceneChanged(true, skipLivePush);
+  if (STATE.dockTab === 'tolerance') setTimeout(runToleranceAudit, 120);
+  if (STATE.dockTab === 'beamcmp') setTimeout(() => runBeamCompare(null), 120);
   setStatus(`LOADED PRESET: ${p.name}`);
 }
 
@@ -808,6 +818,28 @@ function updatePsfSelector() {
     dom.psfElemSelect.value = sel.id;
   } else if (focusElems.some(e => e.id === cur)) {
     dom.psfElemSelect.value = cur;
+  }
+  updateDetectorSelectors();
+}
+
+function updateDetectorSelectors() {
+  const elems = STATE.scene.elements || [];
+  const dets = elems.filter(e => e.type === 'camera' || e.type === 'target');
+  const pool = dets.length ? dets : elems.filter(e => e.type !== 'laser_source' && e.type !== 'chamber');
+  const htmlOpts = pool.map(e => {
+    const rawLbl = `${e.label || e.id} (${e.id})`;
+    const shortLbl = rawLbl.length > 26 ? rawLbl.slice(0, 25) + '…' : rawLbl;
+    return `<option value="${escHtml(e.id)}" title="${escHtml(rawLbl)}">${escHtml(shortLbl)}</option>`;
+  }).join('');
+  for (const selEl of [dom.tolDetSelect, dom.bcDetSelect]) {
+    if (!selEl) continue;
+    const prev = selEl.value;
+    selEl.innerHTML = htmlOpts;
+    if (pool.some(e => e.id === prev)) {
+      selEl.value = prev;
+    } else if (pool.length) {
+      selEl.value = pool[pool.length - 1].id;
+    }
   }
 }
 
@@ -1346,6 +1378,373 @@ function renderProfileChart() {
   ctx.closePath();
   ctx.fillStyle = 'rgba(56, 166, 255, 0.10)';
   ctx.fill();
+}
+
+// =========================================================================
+// TAB 5: ALIGNMENT SENSITIVITY TORNADO & MONTE CARLO TOLERANCE ANALYZER
+// =========================================================================
+async function runToleranceAudit() {
+  if (STATE.tolBusy) return;
+  STATE.tolBusy = true;
+  if (dom.btnRunTol) {
+    dom.btnRunTol.disabled = true;
+    dom.btnRunTol.textContent = '...';
+  }
+  setStatus('RUNNING MONTE CARLO TOLERANCE & SENSITIVITY AUDIT...');
+  try {
+    const payload = {
+      scene: STATE.scene,
+      detector_id: dom.tolDetSelect ? dom.tolDetSelect.value : null,
+      sigma_angle_deg: Number(dom.tolSigmaAng && dom.tolSigmaAng.value) || 0.02,
+      sigma_pos_mm: Number(dom.tolSigmaPos && dom.tolSigmaPos.value) || 0.25,
+      n_trials: Number(dom.tolTrials && dom.tolTrials.value) || 100,
+      seed: 42,
+    };
+    const res = await fetch('/api/tolerance', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    STATE.tolResult = data;
+    renderTolerancePanels();
+    const mc = data.monte_carlo || {};
+    if (dom.dockTolBadge) {
+      dom.dockTolBadge.textContent = `${fmtNum(mc.safe_rate_pct, 0)}% SAFE`;
+      dom.dockTolBadge.className = `dock-badge ${mc.safe_rate_pct >= 90 ? 'ok' : (mc.safe_rate_pct >= 50 ? 'warn' : 'danger')}`;
+    }
+    setStatus(`TOLERANCE DONE // Hit ${fmtNum(mc.hit_rate_pct, 1)}% · Safe ${fmtNum(mc.safe_rate_pct, 1)}% · RMS ${fmtNum(mc.wander_rms_mm, 2)} mm`);
+  } catch (err) {
+    if (dom.tolKpiBox) {
+      dom.tolKpiBox.innerHTML = `<div style="color:var(--danger)">${escHtml(err.message)}</div>`;
+    }
+    setStatus(`TOLERANCE ERROR: ${err.message}`);
+  } finally {
+    STATE.tolBusy = false;
+    if (dom.btnRunTol) {
+      dom.btnRunTol.disabled = false;
+      dom.btnRunTol.textContent = 'RUN MC';
+    }
+  }
+}
+
+function renderTolerancePanels() {
+  const data = STATE.tolResult;
+  if (!data) return;
+  const mc = data.monte_carlo || {};
+  const det = data.detector || {};
+  const torn = data.tornado || [];
+
+  if (dom.tolKpiBox) {
+    const safeCls = mc.safe_rate_pct >= 90 ? 'var(--ok)' : (mc.safe_rate_pct >= 50 ? 'var(--warn)' : 'var(--danger)');
+    dom.tolKpiBox.innerHTML = `
+      <div class="pstat-row"><span>MC Hit / Safe</span><span style="color:${safeCls}">${fmtNum(mc.hit_rate_pct, 0)}% / ${fmtNum(mc.safe_rate_pct, 0)}%</span></div>
+      <div class="pstat-row"><span>RMS / P95</span><span>${fmtNum(mc.wander_rms_mm, 2)} / ${fmtNum(mc.wander_p95_mm, 2)} mm</span></div>
+      <div class="pstat-row"><span>2w Mean ± σ</span><span>${fmtNum(mc.beam_dia_mean_mm, 2)} ± ${fmtNum(mc.beam_dia_std_mm, 2)} mm</span></div>
+      <div class="pstat-row"><span>Det CA</span><span>${fmtNum(det.clear_aperture_mm, 1)} mm</span></div>`;
+  }
+  if (dom.tolTopTag) {
+    dom.tolTopTag.textContent = torn.length
+      ? `#1 ${torn[0].element_id} (${fmtNum(torn[0].mm_per_mrad, 2)} mm/mrad)`
+      : '-';
+  }
+  if (dom.tolRmsTag) {
+    dom.tolRmsTag.textContent = `RMS ${fmtNum(mc.wander_rms_mm, 2)} mm`;
+  }
+
+  // 1. Tornado Horizontal Bar Chart
+  const tCanvas = dom.tolTornadoCanvas;
+  if (tCanvas) {
+    const rect = tCanvas.getBoundingClientRect();
+    const W = Math.max(80, Math.floor(rect.width));
+    const H = Math.max(60, Math.floor(rect.height));
+    const dpr = window.devicePixelRatio || 1;
+    tCanvas.width = Math.round(W * dpr);
+    tCanvas.height = Math.round(H * dpr);
+    const ctx = tCanvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0e1319';
+    ctx.fillRect(0, 0, W, H);
+
+    const rows = torn.slice(0, 6);
+    if (!rows.length) {
+      ctx.fillStyle = '#7c8b9e';
+      ctx.font = '10.5px Consolas, monospace';
+      ctx.fillText('No adjustable optics to audit.', 12, H / 2);
+    } else {
+      const padL = 94, padR = 96, padT = 6, padB = 18;
+      const bw = Math.max(40, W - padL - padR);
+      const bh = Math.max(20, H - padT - padB);
+      const rowH = bh / rows.length;
+      const maxVal = Math.max(0.05, ...rows.map(r => Math.max(r.tilt_wander_mm || 0, r.pos_wander_mm || 0))) * 1.08;
+
+      ctx.font = '10px Consolas, monospace';
+      rows.forEach((r, i) => {
+        const y0 = padT + i * rowH;
+        const cy = y0 + rowH * 0.5;
+        ctx.fillStyle = '#c8d5e6';
+        ctx.textAlign = 'right';
+        const nm = r.element_id.length > 12 ? r.element_id.slice(0, 11) + '…' : r.element_id;
+        ctx.fillText(nm, padL - 6, cy + 3);
+
+        // Background track
+        ctx.fillStyle = '#18202c';
+        ctx.fillRect(padL, y0 + 2, bw, Math.max(6, rowH - 5));
+
+        // Tilt wander bar (amber / danger if missed)
+        const wTilt = Math.max(2, (Math.min(r.tilt_wander_mm || 0, maxVal) / maxVal) * bw);
+        ctx.fillStyle = r.missed_on_tilt ? '#f25c54' : '#f0a500';
+        ctx.fillRect(padL, y0 + 3, wTilt, Math.max(3, (rowH - 7) * 0.56));
+
+        // Pos wander bar (cyan)
+        const wPos = Math.max(1, (Math.min(r.pos_wander_mm || 0, maxVal) / maxVal) * bw);
+        ctx.fillStyle = '#38a6ff';
+        ctx.fillRect(padL, y0 + 3 + Math.max(3, (rowH - 7) * 0.58), wPos, Math.max(2, (rowH - 7) * 0.38));
+
+        // Right numeric readout
+        ctx.fillStyle = r.missed_on_tilt ? '#ff8b85' : '#9fb0c6';
+        ctx.textAlign = 'left';
+        const sTag = r.strehl_drop > 0.001 ? ` ΔS-${fmtNum(r.strehl_drop, 2)}` : '';
+        const valTxt = r.missed_on_tilt ? 'MISSED' : `${fmtNum(r.tilt_wander_mm, 2)}mm${sTag}`;
+        ctx.fillText(valTxt, padL + bw + 5, cy + 3);
+      });
+
+      // Legend footer
+      ctx.fillStyle = '#8292a6';
+      ctx.textAlign = 'left';
+      ctx.font = '9.5px Consolas, monospace';
+      ctx.fillText('■ Tilt ±0.05° (amber)  ■ Pos ±0.5 mm (cyan)', padL, H - 5);
+    }
+  }
+
+  // 2. 2D Detector Wander Scatter Plot
+  const sCanvas = dom.tolScatterCanvas;
+  if (sCanvas) {
+    const rect = sCanvas.getBoundingClientRect();
+    const W = Math.max(80, Math.floor(rect.width));
+    const H = Math.max(60, Math.floor(rect.height));
+    const dpr = window.devicePixelRatio || 1;
+    sCanvas.width = Math.round(W * dpr);
+    sCanvas.height = Math.round(H * dpr);
+    const ctx = sCanvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0e1319';
+    ctx.fillRect(0, 0, W, H);
+
+    const cx = W * 0.5, cy = H * 0.5;
+    const radPx = Math.max(18, Math.min(W, H) * 0.41);
+    const samples = mc.samples || [];
+    const maxDr = Math.max(0.5, mc.wander_max_mm || 0.5, (det.clear_aperture_mm || 24) * 0.25);
+    const scaleR = Math.max(maxDr * 1.25, 0.5);
+
+    // Crosshairs
+    ctx.strokeStyle = '#243040';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx - radPx, cy); ctx.lineTo(cx + radPx, cy);
+    ctx.moveTo(cx, cy - radPx); ctx.lineTo(cx, cy + radPx);
+    ctx.stroke();
+
+    // Outer scale circle
+    ctx.strokeStyle = '#334257';
+    ctx.beginPath();
+    ctx.arc(cx, cy, radPx, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Clear aperture half-radius circle (if within view)
+    const caHalf = (det.clear_aperture_mm || 24) * 0.5;
+    if (caHalf <= scaleR * 1.15) {
+      ctx.strokeStyle = 'rgba(242, 92, 84, 0.55)';
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.arc(cx, cy, (caHalf / scaleR) * radPx, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // RMS circle
+    if (mc.wander_rms_mm > 0) {
+      ctx.strokeStyle = '#38a6ff';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.min(radPx, (mc.wander_rms_mm / scaleR) * radPx), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Individual raw Monte Carlo hit samples
+    for (const pt of samples) {
+      const px = cx + (pt.du_mm / scaleR) * radPx;
+      const py = cy + (pt.dn_mm / scaleR) * radPx;
+      ctx.fillStyle = pt.safe ? 'rgba(41, 204, 138, 0.78)' : 'rgba(242, 92, 84, 0.85)';
+      ctx.beginPath();
+      ctx.arc(px, py, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = '#8292a6';
+    ctx.font = '9px Consolas, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(`±${fmtNum(scaleR, 1)} mm`, 5, H - 5);
+    ctx.textAlign = 'right';
+    ctx.fillText(`n=${samples.length}`, W - 5, H - 5);
+  }
+}
+
+// =========================================================================
+// TAB 6: RAW-DATA MEASURED BEAM PROFILE UPLOAD & ABCD COMPARISON
+// =========================================================================
+async function runBeamCompare(extraPayload = null) {
+  const detId = dom.bcDetSelect ? dom.bcDetSelect.value : null;
+  const pxUm = Number(dom.bcPixelUm && dom.bcPixelUm.value) || 5.5;
+  const basePayload = extraPayload || STATE.bcLastPayload || { sample_mode: true };
+  const payload = {
+    ...basePayload,
+    scene: STATE.scene,
+    detector_id: detId,
+    pixel_um: pxUm,
+  };
+  STATE.bcLastPayload = basePayload;
+  setStatus('ANALYZING RAW MEASURED BEAM PROFILE...');
+  try {
+    const res = await fetch('/api/beam-compare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    STATE.bcResult = data;
+    if (data.pixel_um && dom.bcPixelUm && basePayload.sample_mode) {
+      dom.bcPixelUm.value = String(data.pixel_um);
+    }
+    renderBeamComparePanels();
+    const m = data.metrics || {};
+    if (dom.dockBcBadge) {
+      dom.dockBcBadge.textContent = m.r2_x !== undefined ? `R² ${fmtNum(m.r2_x, 3)}` : 'RAW';
+      dom.dockBcBadge.className = `dock-badge ${(m.r2_x || 0) >= 0.95 ? 'ok' : 'warn'}`;
+    }
+    setStatus(`BEAM COMPARE DONE (RAW) // D4σ=${fmtNum(m.d4sigma_x_mm, 2)} mm vs Sim=${fmtNum(m.sim_dia_x_mm, 2)} mm · R²=${fmtNum(m.r2_x, 4)}`);
+  } catch (err) {
+    if (dom.bcImgBox) {
+      dom.bcImgBox.innerHTML = `<span style="font-family:var(--mono);font-size:10px;color:var(--danger);padding:6px">${escHtml(err.message)}</span>`;
+    }
+    setStatus(`BEAM COMPARE ERROR: ${err.message}`);
+  }
+}
+
+function renderBeamComparePanels() {
+  const data = STATE.bcResult;
+  if (!data) return;
+  const m = data.metrics || {};
+  const sl = data.slices || {};
+
+  if (dom.bcImgBox) {
+    if (data.preview_png_base64) {
+      dom.bcImgBox.innerHTML = `<img src="data:image/png;base64,${data.preview_png_base64}" alt="Raw 2D Beam Profile" />`;
+    } else {
+      dom.bcImgBox.innerHTML = '<span style="font-family:var(--mono);font-size:10px;color:var(--muted)">1D CSV Profile (No 2D bitmap)</span>';
+    }
+  }
+
+  if (dom.bcMetricsBox) {
+    const dStr = m.d4sigma_y_mm !== null && m.d4sigma_y_mm !== undefined
+      ? `${fmtNum(m.d4sigma_x_mm, 2)} / ${fmtNum(m.d4sigma_y_mm, 2)} mm`
+      : `${fmtNum(m.d4sigma_x_mm, 2)} mm`;
+    const fitStr = m.fit_2w_x_mm !== null && m.fit_2w_x_mm !== undefined
+      ? `${fmtNum(m.fit_2w_x_mm, 2)}${m.fit_2w_y_mm ? ' / ' + fmtNum(m.fit_2w_y_mm, 2) : ''} mm`
+      : '-';
+    const delCls = Math.abs(m.delta_x_pct || 0) <= 10 ? 'var(--ok)' : 'var(--warn)';
+    dom.bcMetricsBox.innerHTML = `
+      <div style="font-size:10px;color:var(--accent);font-weight:700;letter-spacing:0.6px;margin-bottom:2px">ISO 11146 · RAW UNSMOOTHED</div>
+      <div class="pstat-row"><span>Source</span><span>${escHtml(data.source_kind === 'synthetic_sample_raw' ? 'Sample (Raw)' : data.source_kind)}</span></div>
+      <div class="pstat-row"><span>ISO D4σ X/Y</span><span>${dStr}</span></div>
+      <div class="pstat-row"><span>1/e² Fit 2w</span><span>${fitStr}</span></div>
+      <div class="pstat-row"><span>ABCD Sim 2w</span><span>${fmtNum(m.sim_dia_x_mm, 2)} mm</span></div>
+      <div class="pstat-row"><span>Size ΔX / ΔY</span><span style="color:${delCls}">${m.delta_x_pct >= 0 ? '+' : ''}${fmtNum(m.delta_x_pct, 1)}%${m.delta_y_pct !== null && m.delta_y_pct !== undefined ? ` / ${m.delta_y_pct >= 0 ? '+' : ''}${fmtNum(m.delta_y_pct, 1)}%` : ''}</span></div>
+      <div class="pstat-row"><span>Ellipticity</span><span>${m.ellipticity !== null && m.ellipticity !== undefined ? fmtNum(m.ellipticity, 3) : '-'}</span></div>
+      <div class="pstat-row"><span>R² / RMSE</span><span>${fmtNum(m.r2_x, 4)} / ${fmtNum(m.rmse_x, 3)}</span></div>`;
+  }
+
+  // Raw 1D Cross-Section vs Simulated ABCD Gaussian Overlay (ZERO smoothing!)
+  const canvas = dom.bcSliceCanvas;
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const W = Math.max(80, Math.floor(rect.width));
+  const H = Math.max(60, Math.floor(rect.height));
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#0e1319';
+  ctx.fillRect(0, 0, W, H);
+
+  const useY = STATE.bcAxis === 'y' && Array.isArray(sl.raw_y) && sl.raw_y.length > 2;
+  const ax = useY ? sl.y_mm : (sl.x_mm || []);
+  const rawArr = useY ? sl.raw_y : (sl.raw_x || []);
+  const simArr = useY ? sl.sim_y : (sl.sim_x || []);
+  if (!ax.length || ax.length < 2) return;
+
+  const padL = 44, padR = 26, padT = 8, padB = 20;
+  const pw = Math.max(30, W - padL - padR);
+  const ph = Math.max(20, H - padT - padB);
+  const xMin = ax[0], xMax = ax[ax.length - 1];
+  const yMax = Math.max(1e-6, ...rawArr, ...simArr) * 1.08;
+
+  const xOf = v => padL + ((v - xMin) / Math.max(xMax - xMin, 1e-9)) * pw;
+  const yOf = v => padT + ph - (Math.max(0, v) / yMax) * ph;
+
+  // Grid & border
+  ctx.strokeStyle = '#1d2531';
+  ctx.lineWidth = 1;
+  ctx.font = '9.5px Consolas, monospace';
+  for (let i = 0; i <= 4; i++) {
+    const gy = padT + (i / 4) * ph;
+    ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + pw, gy); ctx.stroke();
+    ctx.fillStyle = '#8292a6';
+    ctx.textAlign = 'right';
+    ctx.fillText(`${Math.round((1 - i / 4) * 100)}%`, padL - 5, gy + 3);
+  }
+  ctx.strokeStyle = '#313d4f';
+  ctx.strokeRect(padL, padT, pw, ph);
+
+  // X ticks
+  ctx.fillStyle = '#8292a6';
+  ctx.textAlign = 'center';
+  for (let i = 0; i <= 4; i++) {
+    const xv = xMin + (i / 4) * (xMax - xMin);
+    ctx.fillText(`${fmtNum(xv, 1)} mm`, xOf(xv), padT + ph + 14);
+  }
+
+  // Simulated ABCD Gaussian (amber dashed)
+  ctx.strokeStyle = '#f0a500';
+  ctx.lineWidth = 1.6;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ax.forEach((xv, i) => {
+    const px = xOf(xv), py = yOf(simArr[i] || 0);
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Measured RAW intensity slice (cyan solid — exact raw pixels, ZERO smoothing)
+  ctx.strokeStyle = '#38a6ff';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ax.forEach((xv, i) => {
+    const px = xOf(xv), py = yOf(rawArr[i] || 0);
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+
+  // Compact stacked top-left legend (clear of central Gaussian peak)
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#38a6ff';
+  ctx.fillText(`━ Raw ${useY ? 'Y' : 'X'} Slice`, padL + 6, padT + 12);
+  ctx.fillStyle = '#f0a500';
+  ctx.fillText('╌ ABCD Sim', padL + 6, padT + 24);
 }
 
 // =========================================================================
@@ -2470,6 +2869,8 @@ function init() {
     'inspSelTag', 'inspectorBody', 'dockAlertBadge', 'dockFocusBadge', 'dockCopilotBadge', 'dockSummaryText', 'btnToggleDock',
     'profileCanvas', 'profileStats', 'bomTbody', 'psfImgBox', 'psfElemSelect', 'btnRefreshPsf', 'psfMetricsGrid',
     'copilotMode', 'copilotPrompt', 'btnRunCopilot', 'copilotLlmCfg', 'llmBaseUrl', 'llmModel', 'llmApiKey', 'copilotLog',
+    'dockTolBadge', 'btnRunTol', 'tolDetSelect', 'tolSigmaAng', 'tolSigmaPos', 'tolTrials', 'tolKpiBox', 'tolTopTag', 'tolRmsTag', 'tolTornadoCanvas', 'tolScatterCanvas',
+    'dockBcBadge', 'btnBcUpload', 'btnBcSample', 'fileBcInput', 'bcDetSelect', 'bcPixelUm', 'bcImgBox', 'btnBcAxisX', 'btnBcAxisY', 'bcSliceCanvas', 'bcMetricsBox',
     'statusMsg', 'sbWaist', 'sbIntensity', 'sbA0', 'sbAlerts'
   ].forEach(id => { dom[id] = $(id); });
 
@@ -2611,8 +3012,63 @@ function init() {
       }
       if (STATE.dockTab === 'profile') setTimeout(renderProfileChart, 10);
       if (STATE.dockTab === 'psf') refreshFocalPsf(false);
+      if (STATE.dockTab === 'tolerance') {
+        if (!STATE.tolResult) runToleranceAudit();
+        else setTimeout(renderTolerancePanels, 10);
+      }
+      if (STATE.dockTab === 'beamcmp') {
+        if (!STATE.bcResult) runBeamCompare({ sample_mode: true });
+        else setTimeout(renderBeamComparePanels, 10);
+      }
     });
   });
+
+  if (dom.btnRunTol) dom.btnRunTol.addEventListener('click', runToleranceAudit);
+  if (dom.tolDetSelect) dom.tolDetSelect.addEventListener('change', runToleranceAudit);
+  if (dom.btnBcSample) dom.btnBcSample.addEventListener('click', () => runBeamCompare({ sample_mode: true }));
+  if (dom.bcDetSelect) dom.bcDetSelect.addEventListener('change', () => runBeamCompare(null));
+  if (dom.bcPixelUm) dom.bcPixelUm.addEventListener('change', () => {
+    if (STATE.bcLastPayload && !STATE.bcLastPayload.sample_mode) runBeamCompare(null);
+  });
+  if (dom.btnBcUpload && dom.fileBcInput) {
+    dom.btnBcUpload.addEventListener('click', () => dom.fileBcInput.click());
+    dom.fileBcInput.addEventListener('change', async () => {
+      const f = dom.fileBcInput.files && dom.fileBcInput.files[0];
+      if (!f) return;
+      try {
+        if (f.size > 2 * 1024 * 1024) throw new Error('File exceeds 2 MiB limit');
+        if (f.name.toLowerCase().endsWith('.csv') || f.type === 'text/csv') {
+          const txt = await f.text();
+          await runBeamCompare({ csv_text: txt, sample_mode: false });
+        } else {
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('Failed to read image file'));
+            reader.readAsDataURL(f);
+          });
+          await runBeamCompare({ image_base64: dataUrl, sample_mode: false });
+        }
+      } catch (err) {
+        setStatus(`UPLOAD FAILED: ${err.message}`);
+      }
+      dom.fileBcInput.value = '';
+    });
+  }
+  if (dom.btnBcAxisX && dom.btnBcAxisY) {
+    dom.btnBcAxisX.addEventListener('click', () => {
+      STATE.bcAxis = 'x';
+      dom.btnBcAxisX.classList.add('active');
+      dom.btnBcAxisY.classList.remove('active');
+      renderBeamComparePanels();
+    });
+    dom.btnBcAxisY.addEventListener('click', () => {
+      STATE.bcAxis = 'y';
+      dom.btnBcAxisY.classList.add('active');
+      dom.btnBcAxisX.classList.remove('active');
+      renderBeamComparePanels();
+    });
+  }
 
   dom.btnToggleDock.addEventListener('click', () => {
     STATE.dockCollapsed = !STATE.dockCollapsed;
@@ -2689,6 +3145,8 @@ function init() {
   window.addEventListener('resize', () => {
     renderAll();
     renderProfileChart();
+    if (STATE.dockTab === 'tolerance') renderTolerancePanels();
+    if (STATE.dockTab === 'beamcmp') renderBeamComparePanels();
   });
 
   renderInspector();
