@@ -17,9 +17,10 @@ collisions.
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Dict, List
 
-from physics_engine import compute_auto_aim_angle
+from physics_engine import compute_auto_aim_angle, material_dispersion_props
 
 
 def _preset_4f_spatial_filter() -> Dict[str, Any]:
@@ -670,6 +671,307 @@ def _preset_adaptive_optics_bench() -> Dict[str, Any]:
     }
 
 
+def _preset_grating_compressor() -> Dict[str, Any]:
+    """Preset 5: Treacy Grating-Pair Ultrafast Compressor & Dispersion Audit Bench (800 nm)."""
+    # G1 at (600, 150), angle_deg=135, 1200 l/mm, m=+1 -> diffracts at 149.649 deg
+    # G2 at slant L=260 mm along 149.649 deg -> (375.6, 281.4), angle_deg=-45, m=+1 -> exits at 0.000 deg!
+    dir_12_rad = math.radians(149.649)
+    l_slant = 260.0
+    g2_x = round(600.0 + l_slant * math.cos(dir_12_rad), 2)
+    g2_y = round(150.0 + l_slant * math.sin(dir_12_rad), 2)
+
+    return {
+        "id": "grating_compressor_dispersion_800nm",
+        "name": "Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs)",
+        "description": (
+            "Ultrafast chirped-pulse compression bench: positively chirped 800-nm pulse passes "
+            "through a 15-mm Fused Silica dispersion window, then enters a parallel 1200 l/mm "
+            "Treacy diffraction-grating pair delivering negative GDD before focusing onto a diagnostic target."
+        ),
+        "table": {"width_mm": 1250.0, "height_mm": 500.0, "grid_mm": 25.0},
+        "elements": [
+            {
+                "id": "src_cpa",
+                "type": "laser_source",
+                "label": "Chirped 800-nm Ultrafast Source",
+                "x": 100.0,
+                "y": 150.0,
+                "angle_deg": 0.0,
+                "diameter_mm": 40.0,
+                "clear_aperture_mm": 25.0,
+                "thickness_mm": 60.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 99.0,
+                "params": {
+                    "wavelength_nm": 800.0,
+                    "energy_mj": 0.5,
+                    "pulse_fs": 30.0,
+                    "w0_mm": 4.0,
+                    "z0_mm": 0.0,
+                    "m2": 1.05,
+                    "rep_hz": 1000.0,
+                    "initial_gdd_fs2": 678000.0,
+                    "part_hint": "Positively Chirped 800-nm CPA Output (30 fs TL, +678,000 fs^2)",
+                },
+            },
+            {
+                "id": "win_fs",
+                "type": "filter",
+                "label": "Fused Silica Window (15 mm)",
+                "x": 275.0,
+                "y": 150.0,
+                "angle_deg": 0.0,
+                "diameter_mm": 50.8,
+                "clear_aperture_mm": 45.0,
+                "thickness_mm": 15.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 2.0,
+                "params": {
+                    "material": "fused_silica",
+                    "transmission_pct": 99.2,
+                    "part_hint": "15-mm Thick UVFS Dispersion / Vacuum Window",
+                },
+            },
+            {
+                "id": "g1_comp",
+                "type": "grating",
+                "label": "G1 Compressor Grating (1200 l/mm)",
+                "x": 600.0,
+                "y": 150.0,
+                "angle_deg": 135.0,
+                "diameter_mm": 76.2,
+                "clear_aperture_mm": 68.0,
+                "thickness_mm": 12.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 0.6,
+                "params": {
+                    "groove_density_lpmm": 1200.0,
+                    "order": 1,
+                    "reflectivity_pct": 92.0,
+                    "part_hint": "1200 l/mm Gold/Dielectric Reflective Compressor Grating",
+                },
+            },
+            {
+                "id": "g2_comp",
+                "type": "grating",
+                "label": "G2 Parallel Grating (1200 l/mm)",
+                "x": g2_x,
+                "y": g2_y,
+                "angle_deg": -45.0,
+                "diameter_mm": 76.2,
+                "clear_aperture_mm": 68.0,
+                "thickness_mm": 12.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 0.6,
+                "params": {
+                    "groove_density_lpmm": 1200.0,
+                    "order": 1,
+                    "reflectivity_pct": 92.0,
+                    "part_hint": "1200 l/mm Parallel Matched Compressor Grating",
+                },
+            },
+            {
+                "id": "l_comp_foc",
+                "type": "lens",
+                "label": "Focusing Lens (f=300 mm)",
+                "x": 750.0,
+                "y": g2_y,
+                "angle_deg": 0.0,
+                "diameter_mm": 50.8,
+                "clear_aperture_mm": 45.0,
+                "thickness_mm": 6.0,
+                "focal_length_mm": 300.0,
+                "lidt_j_cm2": 2.0,
+                "params": {
+                    "material": "caf2",
+                    "transmission_pct": 99.0,
+                    "defocus_rad": 0.15,
+                    "astig_rad": 0.20,
+                    "coma_rad": -0.10,
+                    "spherical_rad": 0.15,
+                    "part_hint": "50.8-mm Low-Dispersion CaF2 Focusing Lens (f = 300 mm)",
+                },
+            },
+            {
+                "id": "cam_comp",
+                "type": "target",
+                "label": "Compressed Focus Target",
+                "x": 1050.0,
+                "y": g2_y,
+                "angle_deg": 180.0,
+                "diameter_mm": 36.0,
+                "clear_aperture_mm": 24.0,
+                "thickness_mm": 22.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 5.0,
+                "params": {
+                    "role": "main_focus",
+                    "part_hint": "Compressed Ultrafast Interaction Focus / Autocorrelator Target",
+                },
+            },
+        ],
+    }
+
+
+def _preset_hole_mirror_etalon_prism() -> Dict[str, Any]:
+    """Preset 6: Annular Hole-Mirror, Narrowband Etalon & Dispersive Prism Bench (800 nm)."""
+    ang_hm = compute_auto_aim_angle(0.0, 325.0, 175.0, 325.0, 375.0)
+    ang_m2 = compute_auto_aim_angle(90.0, 325.0, 375.0, 525.0, 375.0)
+    n_fs = material_dispersion_props("fused_silica", 800.0)["n"]
+    delta_rad = 2.0 * math.asin(n_fs * math.sin(math.radians(30.0))) - math.radians(60.0)
+    out_dir_rad = -delta_rad  # deflect_sign = -1 deflects upward (-y)
+    cam_dist = 275.0
+    cam_spec_x = round(750.0 + cam_dist * math.cos(out_dir_rad), 2)
+    cam_spec_y = round(375.0 + cam_dist * math.sin(out_dir_rad), 2)
+    cam_spec_ang = round(math.degrees(out_dir_rad) + 180.0, 2)
+
+    return {
+        "id": "annular_hole_mirror_etalon_800nm",
+        "name": "Annular Hole-Mirror, Prism & Etalon Diagnostic Bench (800 nm)",
+        "description": (
+            "Demonstrates an annular central-hole beam splitter mirror sending the central core "
+            "to an on-axis monitor while steering the outer annulus through a 75-um Fabry-Perot "
+            "solid etalon and 60-deg Fused Silica dispersing prism onto a spectral camera."
+        ),
+        "table": {"width_mm": 1200.0, "height_mm": 525.0, "grid_mm": 25.0},
+        "elements": [
+            {
+                "id": "src_ann",
+                "type": "laser_source",
+                "label": "800-nm Broadband Source (Ø16 mm)",
+                "x": 100.0,
+                "y": 175.0,
+                "angle_deg": 0.0,
+                "diameter_mm": 40.0,
+                "clear_aperture_mm": 25.0,
+                "thickness_mm": 60.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 99.0,
+                "params": {
+                    "wavelength_nm": 800.0,
+                    "energy_mj": 0.2,
+                    "pulse_fs": 100.0,
+                    "w0_mm": 8.0,
+                    "z0_mm": 0.0,
+                    "m2": 1.05,
+                    "rep_hz": 1000.0,
+                    "part_hint": "Collimated 800-nm Broadband Laser (2w = 16 mm)",
+                },
+            },
+            {
+                "id": "hm_split",
+                "type": "hole_mirror",
+                "label": "Annular Hole Mirror (Ø10 mm hole)",
+                "x": 325.0,
+                "y": 175.0,
+                "angle_deg": round(ang_hm, 3),
+                "diameter_mm": 50.8,
+                "clear_aperture_mm": 45.0,
+                "thickness_mm": 9.5,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "hole_dia_mm": 10.0,
+                    "reflectivity_pct": 99.5,
+                    "part_hint": "50.8-mm HR Mirror with Central 10-mm Through-Hole",
+                },
+            },
+            {
+                "id": "cam_core",
+                "type": "camera",
+                "label": "Central Core Monitor CMOS",
+                "x": 625.0,
+                "y": 175.0,
+                "angle_deg": 180.0,
+                "diameter_mm": 36.0,
+                "clear_aperture_mm": 24.0,
+                "thickness_mm": 22.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 0.5,
+                "params": {
+                    "role": "beam_profiler",
+                    "part_hint": "On-Axis Core Transmission Diagnostic Camera",
+                },
+            },
+            {
+                "id": "m2_ann",
+                "type": "flat_mirror",
+                "label": "M2 Fold Mirror",
+                "x": 325.0,
+                "y": 375.0,
+                "angle_deg": round(ang_m2, 3),
+                "diameter_mm": 50.8,
+                "clear_aperture_mm": 45.0,
+                "thickness_mm": 9.5,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "reflectivity_pct": 99.8,
+                    "part_hint": "50.8-mm Broadband HR Turning Mirror",
+                },
+            },
+            {
+                "id": "et_fp",
+                "type": "etalon",
+                "label": "Solid Fabry-Perot Etalon (75 um)",
+                "x": 525.0,
+                "y": 375.0,
+                "angle_deg": 0.0,
+                "diameter_mm": 38.1,
+                "clear_aperture_mm": 32.0,
+                "thickness_mm": 4.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "thickness_um": 75.0,
+                    "n_eff": 1.46,
+                    "reflectivity_pct": 92.0,
+                    "transmission_pct": 85.0,
+                    "material": "fused_silica",
+                    "part_hint": "75-um Solid Fused-Silica Fabry-Perot Etalon (F ~ 38)",
+                },
+            },
+            {
+                "id": "pr_disp",
+                "type": "prism",
+                "label": "60-deg UVFS Dispersing Prism",
+                "x": 750.0,
+                "y": 375.0,
+                "angle_deg": 0.0,
+                "diameter_mm": 40.0,
+                "clear_aperture_mm": 34.0,
+                "thickness_mm": 20.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 2.0,
+                "params": {
+                    "apex_deg": 60.0,
+                    "material": "fused_silica",
+                    "deflect_sign": -1,
+                    "transmission_pct": 98.0,
+                    "part_hint": "Equilateral 60-deg Fused-Silica Dispersing Prism",
+                },
+            },
+            {
+                "id": "cam_spec",
+                "type": "camera",
+                "label": "Dispersed Spectrum CMOS",
+                "x": cam_spec_x,
+                "y": cam_spec_y,
+                "angle_deg": cam_spec_ang,
+                "diameter_mm": 36.0,
+                "clear_aperture_mm": 24.0,
+                "thickness_mm": 22.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 0.5,
+                "params": {
+                    "role": "beam_profiler",
+                    "part_hint": "Spectral / Angular Dispersion Diagnostic Camera",
+                },
+            },
+        ],
+    }
+
+
 def list_presets() -> List[Dict[str, Any]]:
     """Return all standard textbook optical bench presets."""
     return [
@@ -677,6 +979,8 @@ def list_presets() -> List[Dict[str, Any]]:
         copy.deepcopy(_preset_oap_ultrafast_beamline()),
         copy.deepcopy(_preset_mach_zehnder()),
         copy.deepcopy(_preset_adaptive_optics_bench()),
+        copy.deepcopy(_preset_grating_compressor()),
+        copy.deepcopy(_preset_hole_mirror_etalon_prism()),
     ]
 
 

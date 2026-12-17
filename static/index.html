@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>OptiBench CAD v1.3 // Open-Source Optical Table CAD &amp; AI Copilot</title>
+  <title>OptiBench CAD v1.4 // Open-Source Optical Table CAD &amp; AI Copilot</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -75,13 +75,17 @@
           <button class="pal-btn focus-item" data-add="focusing_mirror" title="Add Concave Spherical Mirror"><span class="pal-code">CM</span><span>Concave M</span></button>
           <button class="pal-btn focus-item" data-add="oap" title="Add Off-Axis Parabolic Mirror"><span class="pal-code">OAP</span><span>OAP Mirror</span></button>
           <button class="pal-btn" data-add="deformable_mirror" title="Add Deformable Mirror"><span class="pal-code">DM</span><span>Deform. M</span></button>
+          <button class="pal-btn" data-add="grating" title="Add Reflective Diffraction Grating"><span class="pal-code">GRT</span><span>Grating</span></button>
+          <button class="pal-btn" data-add="hole_mirror" title="Add Annular Central-Hole Mirror"><span class="pal-code">HM</span><span>Hole Mirror</span></button>
         </div>
 
-        <div class="pal-cat">TRANSMISSIVE</div>
+        <div class="pal-cat">TRANSMISSIVE &amp; SPECTRAL</div>
         <div class="pal-grid">
           <button class="pal-btn focus-item" data-add="lens" title="Add Thin Lens / Objective"><span class="pal-code">LENS</span><span>Lens</span></button>
           <button class="pal-btn" data-add="beamsplitter" title="Add Beamsplitter"><span class="pal-code">BS</span><span>Splitter</span></button>
-          <button class="pal-btn" data-add="filter" title="Add Spectral Filter / Window"><span class="pal-code">FLT</span><span>Filter/Win</span></button>
+          <button class="pal-btn" data-add="prism" title="Add Dispersing Prism (Sellmeier)"><span class="pal-code">PRM</span><span>Prism</span></button>
+          <button class="pal-btn" data-add="filter" title="Add Spectral Filter / Dispersion Window"><span class="pal-code">FLT</span><span>Filter/Win</span></button>
+          <button class="pal-btn" data-add="etalon" title="Add Fabry-Perot Etalon"><span class="pal-code">ETL</span><span>Etalon</span></button>
           <button class="pal-btn" data-add="aperture" title="Add Iris / Spatial Filter"><span class="pal-code">IRIS</span><span>Iris / Stop</span></button>
         </div>
 
@@ -234,9 +238,10 @@
             <div class="copilot-chips">
               <button class="cp-chip" data-cmd="set wavelength 532 nm">λ = 532 nm</button>
               <button class="cp-chip" data-cmd="add lens at 850,400 f=250">+ Lens f=250</button>
-              <button class="cp-chip" data-cmd="load preset oap">Preset: OAP</button>
+              <button class="cp-chip" data-cmd="load preset grating">Preset: Grating</button>
+              <button class="cp-chip" data-cmd="load preset etalon">Preset: Etalon</button>
               <button class="cp-chip" data-cmd="snap efl">Snap Std EFL</button>
-              <button class="cp-chip" data-cmd="check safety">Audit Safety</button>
+              <button class="cp-chip" data-cmd="check dispersion">Audit GDD/B-int</button>
               <button class="cp-chip" data-cmd="fix safety">Auto-Fix Safety</button>
               <button class="cp-chip" data-cmd="help">Help</button>
             </div>

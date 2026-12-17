@@ -40,6 +40,8 @@ REFLECTIVE_TYPES = frozenset({
     "focusing_mirror",
     "oap",
     "deformable_mirror",
+    "grating",
+    "hole_mirror",
 })
 
 THEMES: Dict[str, Dict[str, str]] = {
@@ -881,7 +883,21 @@ def export_publication_svg(
                     f'stroke="{pal["text"]}" stroke-width="3.2"/>'
                 )
 
-        else:  # filter or generic element
+        elif etype == "prism":
+            h_p = max(14.0, 0.85 * diam)
+            half_b = 0.5 * diam
+            tri = [
+                (cx - 0.5 * h_p * nx - half_b * tx, cy - 0.5 * h_p * ny - half_b * ty),
+                (cx + 0.5 * h_p * nx, cy + 0.5 * h_p * ny),
+                (cx - 0.5 * h_p * nx + half_b * tx, cy - 0.5 * h_p * ny + half_b * ty),
+            ]
+            cs = " ".join(f"{ox + p[0]:.2f},{oy + p[1]:.2f}" for p in tri)
+            out.append(
+                f'<polygon points="{cs}" fill="{pal["glass_fill"]}" fill-opacity="0.72" '
+                f'stroke="{pal["glass_edge"]}" stroke-width="1.6"/>'
+            )
+
+        else:  # filter, etalon, or generic element
             fw = max(4.0, 0.5 * thick)
             corners = [
                 (cx - 0.5 * diam * tx + fw * nx, cy - 0.5 * diam * ty + fw * ny),
@@ -1321,6 +1337,19 @@ def export_publication_png(
             for s0, s1 in [(-0.5 * diam, -0.5 * ca), (0.5 * ca, 0.5 * diam)]:
                 ax.plot([cx + s0 * tx, cx + s1 * tx], [cy + s0 * ty, cy + s1 * ty],
                         color=pal["text"], lw=2.8, zorder=5.6)
+
+        elif etype == "prism":
+            h_p = max(14.0, 0.85 * diam)
+            half_b = 0.5 * diam
+            tri = [
+                (cx - 0.5 * h_p * nx - half_b * tx, cy - 0.5 * h_p * ny - half_b * ty),
+                (cx + 0.5 * h_p * nx, cy + 0.5 * h_p * ny),
+                (cx - 0.5 * h_p * nx + half_b * tx, cy - 0.5 * h_p * ny + half_b * ty),
+            ]
+            ax.add_patch(mpatches.Polygon(
+                tri, closed=True, facecolor=pal["glass_fill"], alpha=0.72,
+                edgecolor=pal["glass_edge"], lw=1.4, zorder=5.4
+            ))
 
         else:
             fw = max(4.0, 0.5 * thick)

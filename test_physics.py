@@ -178,7 +178,7 @@ class TestOptiBenchPhysics(unittest.TestCase):
 
     def test_all_four_presets_clean_trace(self) -> None:
         all_p = presets.list_presets()
-        self.assertEqual(len(all_p), 4)
+        self.assertEqual(len(all_p), 6)
         for p in all_p:
             res = pe.trace_scene(p)
             self.assertGreater(len(res["segments"]), 2, msg=f"Preset {p['id']} had too few segments")
@@ -311,6 +311,43 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertAlmostEqual(b_hit["clearance_mm"], 1.8, delta=0.25)
         self.assertEqual(res["summary"]["nonstandard_efl_count"], 1)
         self.assertEqual(ma["nonstandard_efl"][0]["nearest_mm"], 175.0)
+
+    def test_sellmeier_gdd_treacy_grating_prism_etalon_hole_mirror(self) -> None:
+        # 1. Textbook Sellmeier validation at 800 nm (UVFS Malitson 1965: n=1.45332, GVD=+36.16 fs^2/mm)
+        fs = pe.material_dispersion_props("fused_silica", 800.0)
+        self.assertAlmostEqual(fs["n"], 1.45332, delta=0.0005)
+        self.assertAlmostEqual(fs["gvd_fs2_mm"], 36.16, delta=0.5)
+        self.assertGreater(fs["tod_fs3_mm"], 20.0)
+
+        # 2. Preset 5: Grating Compressor delivers negative Treacy GDD and reaches exit camera cleanly
+        p_grt = presets.list_presets()[4]
+        tr_grt = pe.trace_scene(p_grt)
+        self.assertEqual(tr_grt["summary"]["blocked_count"], 0)
+        self.assertTrue(any(h["element_id"] == "cam_comp" for h in tr_grt["hits"]))
+        g2_hit = next(h for h in tr_grt["hits"] if h["element_id"] == "g2_comp")
+        self.assertLess(abs(g2_hit["gdd_fs2"]), 5000.0)  # Treacy pair compresses +678k fs^2 chirp near zero!
+
+        # 3. Preset 6: Annular Hole Mirror splits core + annulus, Etalon computes FSR/finesse, Prism hits cam_spec
+        p_hm = presets.list_presets()[5]
+        tr_hm = pe.trace_scene(p_hm)
+        hit_ids = {h["element_id"] for h in tr_hm["hits"]}
+        self.assertIn("cam_core", hit_ids)
+        self.assertIn("cam_spec", hit_ids)
+        et_hit = next(h for h in tr_hm["hits"] if h["element_id"] == "et_fp")
+        self.assertIsNotNone(et_hit["filter_audit"])
+        self.assertGreater(et_hit["filter_audit"]["finesse"], 30.0)
+        self.assertAlmostEqual(et_hit["filter_audit"]["fsr_nm"], (800.0 ** 2) / (2 * 1.46 * 75000.0), delta=0.05)
+
+        # 4. Tilted narrowband etalon (10 deg) triggers tilt blueshift WARN
+        p_tilt = presets.list_presets()[5]
+        for el in p_tilt["elements"]:
+            if el["id"] == "et_fp":
+                el["angle_deg"] = 10.0
+        tr_tilt = pe.trace_scene(p_tilt)
+        et_t = next(h for h in tr_tilt["hits"] if h["element_id"] == "et_fp")
+        self.assertTrue(et_t["filter_audit"]["warn_tilt"])
+        self.assertLess(et_t["filter_audit"]["blueshift_nm"], -1.0)
+        self.assertEqual(et_t["status"], "WARN")
 
 
 if __name__ == "__main__":

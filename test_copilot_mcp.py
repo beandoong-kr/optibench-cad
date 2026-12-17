@@ -109,7 +109,7 @@ class TestCopilotAndMCP(unittest.TestCase):
         self.assertIn("trace_and_audit", tool_names)
 
         presets_out = json.loads(by_id[3]["result"]["content"][0]["text"])
-        self.assertEqual(len(presets_out["presets"]), 4)
+        self.assertEqual(len(presets_out["presets"]), 6)
 
         cmd_out = json.loads(by_id[4]["result"]["content"][0]["text"])
         self.assertTrue(cmd_out["ok"])
@@ -210,6 +210,47 @@ class TestCopilotAndMCP(unittest.TestCase):
         self.assertIn("175 mm", l2["label"])
         cam_hit = next(h for h in r_snap["trace"]["hits"] if h["element_id"] == "cam_exit")
         self.assertAlmostEqual(cam_hit["beam_dia_mm"], 2.9 * (175.0 / 50.0), delta=0.15)
+
+    def test_copilot_stress_test_bug_hunt_regressions(self) -> None:
+        # 1. Built-in CW power & table resize commands
+        r_cw = ce.run_copilot("set cw power 5 mW", self.scene, mode="local")
+        self.assertEqual(len(r_cw["actions"]), 1)
+        src = next(e for e in r_cw["scene"]["elements"] if e["type"] == "laser_source")
+        self.assertAlmostEqual(src["params"]["power_mw"], 5.0)
+        self.assertTrue(src["params"]["cw"])
+
+        r_tbl = ce.run_copilot("set table 800x400", r_cw["scene"], mode="local")
+        self.assertAlmostEqual(r_tbl["scene"]["table"]["width_mm"], 800.0)
+        self.assertAlmostEqual(r_tbl["scene"]["table"]["height_mm"], 400.0)
+
+        # 2. check dispersion prints solver-verified telemetry numbers
+        p5 = presets.list_presets()[4]
+        r_disp = ce.run_copilot("check dispersion", p5, mode="local")
+        self.assertIn("GDD=", r_disp["explanation"])
+        self.assertIn("Max B=", r_disp["telemetry_line"])
+
+        # 3. Clear-aperture clipping DANGER must NEVER be mislabeled as LIDT exceeded
+        r_clip = ce.run_copilot("add grating at 700,400", self.scene, mode="local")
+        for iss in r_clip["verification"]["issues"]:
+            if "0.0% of LIDT" in iss:
+                self.fail(f"Mislabeled clipping danger as LIDT: {iss}")
+        self.assertTrue(any("Clear-aperture clipping" in iss for iss in r_clip["verification"]["issues"]))
+
+        # 4. fix_safety separates physically colliding optics automatically
+        sc_coll, _ = ce.apply_actions(self.scene, [{"op": "add_element", "id": "flt_c", "type": "filter", "x": 478.0, "y": 400.0}])
+        self.assertGreaterEqual(ce.verify_scene_physics(sc_coll)["mount_collision_count"], 1)
+        r_fix = ce.run_copilot("fix safety", sc_coll, mode="local")
+        self.assertEqual(r_fix["verification"]["mount_collision_count"], 0)
+
+        # 5. Preset 6 (no lenses) offers contextual options; tilted etalon offers 1-click reset to 0 deg
+        p6 = presets.list_presets()[5]
+        r_p6 = ce.run_copilot("load preset etalon", self.scene, mode="local")
+        self.assertGreaterEqual(len(r_p6["options"]), 2)
+        r_tilt = ce.run_copilot("rotate et_fp to 10", p6, mode="local")
+        self.assertTrue(
+            any(any(a.get("op") == "update_element" and a.get("target") == "et_fp" and a.get("angle_deg") == 0.0 for a in (o.get("actions") or [])) for o in r_tilt["options"]),
+            f"Expected 1-click etalon tilt reset option, got: {r_tilt['options']}",
+        )
 
 
 if __name__ == "__main__":

@@ -9,19 +9,36 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 
 ## Preview
 
+### Publication Exports (Dark & White Paper Themes)
+
 | Dark Engineering Theme (4f Spatial Filter & 2× Relay) | Publication White Theme (90° OAP Ultrafast Focusing) |
 |---|---|
 | ![4f Spatial Filter & 2x Relay Telescope (Dark Theme)](docs/preview_4f_dark.png) | ![90-deg OAP Ultrafast Focusing Beamline (Paper Theme)](docs/preview_oap_paper.png) |
+
+### Interactive CAD UI, Ultrafast Dispersion & Physics-Verified AI Copilot (v1.3–v1.4)
+
+| High-Contrast 1:1 Beam Envelope & Standard EFL Snap | 3× Vis Toggle & Collimation-Preserving AI Copilot Snap |
+|---|---|
+| ![High-Contrast 1:1 Beam Envelope and Standard EFL Snap](docs/ui_v13_envelope_efl.png) | ![3x Visual Exaggeration and Copilot Snap Log](docs/ui_v13_3x_copilot.png) |
+
+| 2D OBB Mount Collision & Beam-Edge Clearance (`CLR`) | Treacy Grating Compressor, Anamorphic Beam & GDD/B-Integral |
+|---|---|
+| ![Mechanical Mount Collision and Beam-Edge Clearance Overlay](docs/ui_v13_clearance.png) | ![Treacy Grating Pair Compressor and GDD/B-Integral Panel](docs/ui_v14_grating_gdd.png) |
+
+| Annular Hole Mirror, 8°-Tilted Fabry-Pérot Etalon, Prism & 1-Click Copilot Fix |
+|---|
+| ![Annular Hole Mirror, Tilted Etalon, Dispersing Prism and Copilot Audit](docs/ui_v14_etalon_prism.png) |
 
 ---
 
 ## Key Features
 
-- **Physically Rigorous Ray & Gaussian Beam Kernel (`physics_engine.py`)**
-  - Exact vector law of reflection $\mathbf{k}_{\text{out}} = \mathbf{k}_{\text{in}} - 2(\mathbf{k}_{\text{in}} \cdot \hat{\mathbf{n}})\hat{\mathbf{n}}$ on front high-reflectivity coatings.
-  - Opaque rear-substrate blocking (`status='BLOCKED'`, 0% back-side transmission) on all reflective optics (`flat_mirror`, `focusing_mirror`, `oap`, `deformable_mirror`).
-  - $M^2$-embedded complex Gaussian $q$-parameter ABCD propagation across free space, lenses, beamsplitters, off-axis spherical mirrors ($f_t = f\cos\theta$, $f_s = f/\cos\theta$), and off-axis parabolic mirrors (OAP).
-  - Real-time clear-aperture clipping, surface fluence ($\mathrm{J/cm^2}$), LIDT percentage, peak focal intensity ($\mathrm{W/cm^2}$), and normalized vector potential $a_0$ auditing.
+- **Physically Rigorous Ray, Gaussian Beam & Ultrafast Dispersion Kernel (`physics_engine.py`)**
+  - Exact vector law of reflection $\mathbf{k}_{\text{out}} = \mathbf{k}_{\text{in}} - 2(\mathbf{k}_{\text{in}} \cdot \hat{\mathbf{n}})\hat{\mathbf{n}}$ on front high-reflectivity coatings, plus opaque rear-substrate blocking (`status='BLOCKED'`, 0% back-side transmission) on all reflective optics (`flat_mirror`, `focusing_mirror`, `oap`, `deformable_mirror`, `grating`, `hole_mirror`).
+  - $M^2$-embedded complex Gaussian $q$-parameter ABCD propagation across free space, lenses, beamsplitters, off-axis spherical mirrors ($f_t = f\cos\theta$, $f_s = f/\cos\theta$), off-axis parabolic mirrors (OAP), anamorphic diffraction gratings ($M_t = \cos\beta/\cos\alpha$), Sellmeier dispersing prisms, and central-hole annular mirrors.
+  - **Ultrafast Sellmeier Material Dispersion (GDD/TOD), Pulse Broadening & Nonlinear B-Integral**: Real-time tracking across `Fused Silica`, `N-BK7`, `CaF₂`, `Sapphire`, `Air`, and `Vacuum` (automatically 0 inside vacuum chambers), exact Treacy parallel grating-pair negative GDD compression, and `B ≥ 1 rad` self-focusing warnings.
+  - **Narrowband Interference Filter & Fabry-Pérot Etalon Audit**: Angle-tilt resonance blueshift $\lambda(\theta)$, converging-beam ($f/\#$) cone broadening, effective passband $\mathrm{FWHM}_{\text{eff}}$, FSR/finesse, and peak transmission degradation alerts.
+  - Real-time clear-aperture clipping, surface fluence ($\mathrm{J/cm^2}$), LIDT percentage, peak focal intensity ($\mathrm{W/cm^2}$), normalized vector potential $a_0$, and 2D OBB mechanical mount-collision / passing beam-edge clearance auditing.
 - **Live 2D-FFT Focal-Plane PSF & Strehl Analyzer**
   - Side-by-side 128×128 2D-FFT comparison of diffraction-limited Airy PSF vs. Zernike-aberrated focal PSF (Defocus, Astigmatism, Coma, Spherical) with Strehl ratio, RMS wavefront error, Airy radius ($1.22\lambda f/D$), and encircled energy radii ($EE_{50}$, $EE_{80}$).
 - **Precision Engineering Web UI (`static/`)**
@@ -37,11 +54,13 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
   - **300-DPI PNG** (publication-ready Matplotlib figure)
   - **AutoCAD R12 DXF** (real-mm coordinates with layered geometry: `TABLE`, `GRID`, `OPTICS_BODY`, `OPTICS_COATING`, `MAIN_BEAM`, `SPLIT_BEAMS`, `CHAMBER`, `LABELS`)
   - **BOM CSV** (UTF-8-SIG spreadsheet-ready bill of materials with M6 hole coordinates, beam diameter, fluence, LIDT %, and safety status)
-- **Four Built-in Textbook Optical Bench Presets (`presets.py`)**
+- **Six Built-in Textbook Optical Bench Presets (`presets.py`)**
   1. 4f Spatial Filter & 2× Relay Telescope (800 nm)
   2. 90° OAP Ultrafast Focusing Beamline (800 nm, 100 mJ, 30 fs)
   3. Mach-Zehnder Interferometer (632.8 nm He-Ne)
   4. Adaptive Optics Closed-Loop Focusing Bench (635 nm)
+  5. Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs, 1200 l/mm Treacy Pair)
+  6. Annular Hole-Mirror, Prism & Etalon Diagnostic Bench (800 nm)
 
 ---
 

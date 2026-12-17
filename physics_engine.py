@@ -37,6 +37,8 @@ REFLECTIVE_TYPES = {
     "focusing_mirror",
     "oap",
     "deformable_mirror",
+    "grating",
+    "hole_mirror",
 }
 
 SENSOR_STOP_TYPES = {
@@ -56,12 +58,196 @@ PART_HINTS = {
     "lens": "Singlet / Infinity-Corrected Objective",
     "beamsplitter": "Plate / Pellicle Beamsplitter",
     "deformable_mirror": "Continuous-Facesheet Piezo / Bimorph DM",
+    "grating": "Reflective Ruled / Holographic Diffraction Grating",
+    "prism": "Equilateral / Brewster Dispersive Prism",
+    "hole_mirror": "Annular / Central-Hole Beam-Combining Mirror",
+    "etalon": "Solid / Air-Spaced Fabry-Perot Etalon",
     "camera": "12/16-Bit Scientific CMOS / Wavefront Sensor",
     "target": "Interaction Target / High-Power Beam Dump",
     "aperture": "Precision Iris / Hard Aperture Stop",
     "filter": "Narrowband Interference Filter / Optical Isolator",
     "chamber": "Aluminum High-Vacuum Target Chamber",
 }
+
+# Standard textbook Sellmeier dispersion coefficients (wavelength in um) & n2 (cm^2/W)
+OPTICAL_MATERIALS: Dict[str, Dict[str, Any]] = {
+    "fused_silica": {
+        "name": "Fused Silica (UVFS)",
+        "B": (0.6961663, 0.4079426, 0.8974794),
+        "C": (0.0684043 ** 2, 0.1162414 ** 2, 9.896161 ** 2),
+        "n2_cm2_w": 2.7e-16,
+    },
+    "bk7": {
+        "name": "Borosilicate Crown (N-BK7)",
+        "B": (1.03961212, 0.231792344, 1.01046945),
+        "C": (0.00600069867, 0.0200179144, 103.560653),
+        "n2_cm2_w": 3.2e-16,
+    },
+    "caf2": {
+        "name": "Calcium Fluoride (CaF2)",
+        "B": (0.5675888, 0.4710914, 3.8484723),
+        "C": (0.050263605 ** 2, 0.1003909 ** 2, 34.649040 ** 2),
+        "n2_cm2_w": 1.9e-16,
+    },
+    "sapphire": {
+        "name": "Sapphire (Al2O3, o-ray)",
+        "B": (1.4313493, 0.65054713, 5.3414021),
+        "C": (0.0726631 ** 2, 0.1193242 ** 2, 18.028251 ** 2),
+        "n2_cm2_w": 3.1e-16,
+    },
+    "air": {
+        "name": "Dry Air (1 atm, 20 C)",
+        "edlen": True,
+        "n2_cm2_w": 3.0e-19,
+    },
+    "vacuum": {
+        "name": "Vacuum",
+        "vacuum": True,
+        "n2_cm2_w": 0.0,
+    },
+}
+
+
+def _refractive_index_um(material: str, lam_um: float) -> float:
+    mat_key = str(material or "fused_silica").strip().lower().replace("-", "_").replace(" ", "_")
+    if mat_key in ("n_bk7", "nbk7"):
+        mat_key = "bk7"
+    elif mat_key in ("uvfs", "sio2", "silica"):
+        mat_key = "fused_silica"
+    spec = OPTICAL_MATERIALS.get(mat_key, OPTICAL_MATERIALS["fused_silica"])
+    if spec.get("vacuum"):
+        return 1.0
+    if spec.get("edlen"):
+        s2 = 1.0 / max(lam_um * lam_um, 1e-4)
+        return 1.0 + 1e-8 * (8342.54 + 2406147.0 / max(130.0 - s2, 1.0) + 15998.0 / max(38.9 - s2, 1.0))
+    l2 = lam_um * lam_um
+    b1, b2, b3 = spec["B"]
+    c1, c2, c3 = spec["C"]
+    def _term(b: float, c: float) -> float:
+        d = l2 - c
+        if abs(d) < 1e-9:
+            d = 1e-9 if d >= 0.0 else -1e-9
+        return (b * l2) / d
+    n2 = 1.0 + _term(b1, c1) + _term(b2, c2) + _term(b3, c3)
+    return math.sqrt(max(n2, 1.0))
+
+
+def material_dispersion_props(material: str, wavelength_nm: float) -> Dict[str, float]:
+    """
+    Compute exact Sellmeier refractive index n(lam), GVD (fs^2/mm),
+    TOD (fs^3/mm), and nonlinear Kerr index n2 (cm^2/W) at wavelength_nm.
+    """
+    mat_key = str(material or "fused_silica").strip().lower().replace("-", "_").replace(" ", "_")
+    if mat_key in ("n_bk7", "nbk7"):
+        mat_key = "bk7"
+    elif mat_key in ("uvfs", "sio2", "silica"):
+        mat_key = "fused_silica"
+    spec = OPTICAL_MATERIALS.get(mat_key, OPTICAL_MATERIALS["fused_silica"])
+    lam_um = max(float(wavelength_nm) * 1e-3, 0.18)
+    n0 = _refractive_index_um(mat_key, lam_um)
+    if spec.get("vacuum"):
+        return {"n": 1.0, "gvd_fs2_mm": 0.0, "tod_fs3_mm": 0.0, "n2_cm2_w": 0.0}
+
+    h = max(lam_um * 1e-3, 1e-4)
+    nm2 = _refractive_index_um(mat_key, lam_um - 2.0 * h)
+    nm1 = _refractive_index_um(mat_key, lam_um - h)
+    np1 = _refractive_index_um(mat_key, lam_um + h)
+    np2 = _refractive_index_um(mat_key, lam_um + 2.0 * h)
+    d2n = (np1 - 2.0 * n0 + nm1) / (h * h)
+    d3n = (np2 - 2.0 * np1 + 2.0 * nm1 - nm2) / (2.0 * h * h * h)
+
+    c_um_fs = 0.299792458
+    gvd = 1000.0 * (lam_um ** 3) / (2.0 * math.pi * c_um_fs * c_um_fs) * d2n
+    tod = -1000.0 * (lam_um ** 4) / (4.0 * (math.pi ** 2) * (c_um_fs ** 3)) * (3.0 * d2n + lam_um * d3n)
+    return {
+        "n": float(n0),
+        "gvd_fs2_mm": float(gvd),
+        "tod_fs3_mm": float(tod),
+        "n2_cm2_w": float(spec.get("n2_cm2_w", 0.0)),
+    }
+
+
+def stretched_pulse_fs(tau0_fs: float, net_gdd_fs2: float) -> float:
+    """Transform-limited Gaussian pulse stretching due to net GDD (CW pulses unchanged)."""
+    t0 = max(float(tau0_fs), 1e-3)
+    if t0 >= 1.0e6:
+        return t0
+    ratio = (4.0 * math.log(2.0) * float(net_gdd_fs2)) / (t0 * t0)
+    return t0 * math.sqrt(1.0 + ratio * ratio)
+
+
+def analyze_spectral_filter_hit(
+    etype: str,
+    params: Dict[str, Any],
+    wavelength_nm: float,
+    inc_deg: float,
+    q_t: complex,
+    w_mm: float,
+    m2: float,
+) -> Optional[Dict[str, Any]]:
+    """
+    Textbook converging-beam (f/#) & oblique-tilt analysis for narrowband
+    interference filters and Fabry-Perot etalons.
+    """
+    if etype == "etalon":
+        d_um = max(_f(params.get("thickness_um"), 75.0), 1.0)
+        n_eff = max(_f(params.get("n_eff"), 1.46), 1.0)
+        r_et = float(np.clip(_f(params.get("reflectivity_pct"), 92.0) / 100.0, 0.05, 0.999))
+        fsr_nm = (wavelength_nm ** 2) / (2.0 * n_eff * (d_um * 1000.0))
+        finesse = (math.pi * math.sqrt(r_et)) / max(1.0 - r_et, 1e-6)
+        fwhm_0 = fsr_nm / max(finesse, 1e-3)
+    elif etype == "filter" and params.get("fwhm_nm") is not None:
+        fwhm_0 = max(_f(params.get("fwhm_nm"), 1.0), 1e-4)
+        n_eff = max(_f(params.get("n_eff"), 1.8), 1.0)
+        fsr_nm = None
+        finesse = None
+    else:
+        return None
+
+    # Local marginal cone half-angle from complex Gaussian q-parameter
+    inv_r = abs((1.0 / q_t).real)
+    theta_curv = float(w_mm) * inv_r
+    w0_mm = waist_radius_from_q_mm(q_t, wavelength_nm, m2)
+    theta_div = (float(m2) * float(wavelength_nm) * 1e-6) / (math.pi * max(w0_mm, 1e-6))
+    theta_cone = max(theta_curv, theta_div)
+    f_num_loc = min(999.0, 1.0 / max(2.0 * theta_cone, 1e-6))
+
+    sin_i = math.sin(math.radians(float(inc_deg)))
+    lam_tilt = wavelength_nm * math.sqrt(max(1.0 - (sin_i / n_eff) ** 2, 1e-6))
+    blueshift_nm = lam_tilt - wavelength_nm
+    cone_spread_nm = wavelength_nm * (
+        (theta_cone ** 2) + abs(math.sin(2.0 * math.radians(float(inc_deg)))) * theta_cone
+    ) / (2.0 * n_eff * n_eff)
+    fwhm_eff_nm = math.hypot(fwhm_0, cone_spread_nm)
+    trans_factor = fwhm_0 / max(fwhm_eff_nm, 1e-9)
+
+    warn_tilt = abs(blueshift_nm) > 0.5 * fwhm_0
+    warn_cone = cone_spread_nm > 0.5 * fwhm_0
+    return {
+        "n_eff": round(n_eff, 3),
+        "fwhm_0_nm": round(fwhm_0, 4),
+        "fwhm_eff_nm": round(fwhm_eff_nm, 4),
+        "blueshift_nm": round(blueshift_nm, 4),
+        "cone_spread_nm": round(cone_spread_nm, 4),
+        "f_number_loc": round(f_num_loc, 1),
+        "trans_factor": round(trans_factor, 4),
+        "fsr_nm": round(fsr_nm, 4) if fsr_nm is not None else None,
+        "finesse": round(finesse, 2) if finesse is not None else None,
+        "warn_tilt": warn_tilt,
+        "warn_cone": warn_cone,
+    }
+
+
+def _point_in_any_chamber(x: float, y: float, elements: List[Dict[str, Any]]) -> bool:
+    for el in elements:
+        if el.get("type") != "chamber":
+            continue
+        p = el.get("params") or {}
+        hw = 0.5 * _f(p.get("width_mm"), 400.0)
+        hh = 0.5 * _f(p.get("height_mm"), 300.0)
+        if abs(x - _f(el.get("x"), 0.0)) <= hw and abs(y - _f(el.get("y"), 0.0)) <= hh:
+            return True
+    return False
 
 
 STANDARD_EFL_MM: Tuple[float, ...] = (
@@ -520,6 +706,12 @@ class BeamRay:
     max_distance_mm: Optional[float] = None
     last_element_id: Optional[str] = None
     source_label: str = "Laser"
+    tau0_fs: float = 0.0
+    gdd_fs2: float = 0.0
+    tod_fs3: float = 0.0
+    b_integral_rad: float = 0.0
+    prev_grating_d_nm: Optional[float] = None
+    prev_grating_order: Optional[int] = None
 
 
 def gaussian_radius_mm(q: complex, wavelength_nm: float, m2: float) -> float:
@@ -752,6 +944,10 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                     max_distance_mm=None,
                     last_element_id=str(el.get("id", "")),
                     source_label=str(el.get("label", "Laser")),
+                    tau0_fs=tau_fs,
+                    gdd_fs2=_f(params.get("initial_gdd_fs2"), 0.0),
+                    tod_fs3=_f(params.get("initial_tod_fs3"), 0.0),
+                    b_integral_rad=0.0,
                 )
             )
 
@@ -825,6 +1021,29 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             ray.energy_mj, ray.pulse_fs, wt_min, ws_min, ray.wavelength_nm
         )
 
+        # Free-space dispersion & B-integral (0 inside vacuum chamber; dry air otherwise)
+        mid_x = 0.5 * (float(ray_o[0]) + float(best_pt[0]))
+        mid_y = 0.5 * (float(ray_o[1]) + float(best_pt[1]))
+        in_vac = _point_in_any_chamber(mid_x, mid_y, elements)
+        seg_gdd = 0.0
+        seg_tod = 0.0
+        seg_b = 0.0
+        if not in_vac and seg_len > 1e-3:
+            air_p = material_dispersion_props("air", ray.wavelength_nm)
+            seg_gdd = air_p["gvd_fs2_mm"] * seg_len
+            seg_tod = air_p["tod_fs3_mm"] * seg_len
+            if ray.pulse_fs < 1.0e6:
+                w_avg = max(0.5 * (w1_t + w2_t), 1e-4)
+                i_avg, _ = compute_peak_intensity_and_a0(
+                    ray.energy_mj, ray.pulse_fs, w_avg, max(0.5 * (w1_s + w2_s), 1e-4), ray.wavelength_nm
+                )
+                seg_b = (2.0 * math.pi / max(ray.wavelength_nm * 1e-7, 1e-9)) * air_p["n2_cm2_w"] * i_avg * (seg_len * 0.1)
+
+        gdd_here = ray.gdd_fs2 + seg_gdd
+        tod_here = ray.tod_fs3 + seg_tod
+        b_here = ray.b_integral_rad + seg_b
+        tau_here = stretched_pulse_fs(ray.tau0_fs or ray.pulse_fs, gdd_here)
+
         end_label = str(best_el.get("label", "")) if best_el is not None else "Free Boundary"
         end_id = str(best_el.get("id", "")) if best_el is not None else ""
         segments.append({
@@ -853,6 +1072,10 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             "waist_w_mm": float(wt_min),
             "peak_intensity_w_cm2": float(i_peak),
             "a0": float(a0_seg),
+            "gdd_fs2": round(float(gdd_here), 2),
+            "tod_fs3": round(float(tod_here), 2),
+            "b_integral_rad": round(float(b_here), 4),
+            "pulse_fs": round(float(tau_here), 3),
         })
 
         if ray.branch == "main":
@@ -961,6 +1184,64 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 if status == "OK":
                     status = "WARN"
 
+        # Narrowband filter & Fabry-Perot etalon converging-beam (f/#) & tilt audit
+        filter_audit = analyze_spectral_filter_hit(
+            etype, params, ray.wavelength_nm, inc_deg, q2_t, w2_t, ray.m2
+        )
+        if filter_audit is not None:
+            if filter_audit["warn_tilt"]:
+                notes.append(
+                    f"Tilt blueshift {filter_audit['blueshift_nm']:+.3f} nm exceeds 0.5x passband "
+                    f"(FWHM {filter_audit['fwhm_0_nm']:.3f} nm, n_eff={filter_audit['n_eff']})."
+                )
+                if status == "OK":
+                    status = "WARN"
+            if filter_audit["warn_cone"]:
+                notes.append(
+                    f"Converging beam (f/{filter_audit['f_number_loc']:.1f}) cone spread "
+                    f"{filter_audit['cone_spread_nm']:.3f} nm broadens FWHM to {filter_audit['fwhm_eff_nm']:.3f} nm "
+                    f"(peak T x{filter_audit['trans_factor']:.2f})."
+                )
+                if status == "OK":
+                    status = "WARN"
+            if etype == "etalon" and filter_audit["fsr_nm"] is not None:
+                notes.append(
+                    f"Fabry-Perot etalon: FSR={filter_audit['fsr_nm']:.3f} nm, "
+                    f"F={filter_audit['finesse']:.1f}, FWHM_eff={filter_audit['fwhm_eff_nm']:.4f} nm."
+                )
+
+        # Substrate material dispersion (GDD/TOD) & nonlinear Kerr B-integral for transmissive optics
+        el_gdd = _f(params.get("gdd_fs2"), 0.0)
+        el_tod = _f(params.get("tod_fs3"), 0.0)
+        el_b = 0.0
+        if etype in ("lens", "beamsplitter", "filter", "etalon", "prism"):
+            mat_name = str(params.get("material") or "fused_silica")
+            path_mm = max(_f(best_el.get("thickness_mm"), 5.0), 0.0)
+            if etype == "etalon":
+                path_mm = max(_f(params.get("thickness_um"), 75.0) * 1e-3, 0.001)
+            mprops = material_dispersion_props(mat_name, ray.wavelength_nm)
+            if params.get("gdd_fs2") is None:
+                el_gdd = mprops["gvd_fs2_mm"] * path_mm
+            if params.get("tod_fs3") is None:
+                el_tod = mprops["tod_fs3_mm"] * path_mm
+            if tau_here < 1.0e6 and path_mm > 1e-4 and mprops["n2_cm2_w"] > 0.0:
+                i_loc, _ = compute_peak_intensity_and_a0(ray.energy_mj, tau_here, w2_t, w2_s, ray.wavelength_nm)
+                el_b = (2.0 * math.pi / max(ray.wavelength_nm * 1e-7, 1e-9)) * mprops["n2_cm2_w"] * i_loc * (path_mm * 0.1)
+
+        gdd_after = gdd_here + el_gdd
+        tod_after = tod_here + el_tod
+        b_after = b_here + el_b
+        tau0_eff = ray.tau0_fs or ray.pulse_fs
+        tau_after = stretched_pulse_fs(tau0_eff, gdd_after)
+
+        if b_after >= 1.0 and el_b > 0.05:
+            sev_tag = "High nonlinear B-integral" if b_after >= 3.0 else "Elevated B-integral"
+            notes.append(
+                f"{sev_tag}: cumulative B = {b_after:.2f} rad (delta +{el_b:.2f} rad in {params.get('material', 'fused_silica')}; self-focusing risk >= 1 rad)."
+            )
+            if status == "OK":
+                status = "WARN"
+
         hits.append({
             "element_id": el_id,
             "label": el_label,
@@ -975,6 +1256,10 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             "lidt_j_cm2": float(lidt_val),
             "lidt_pct": round(lidt_pct, 2),
             "opl_mm": round(new_opl, 3),
+            "gdd_fs2": round(float(gdd_after), 2),
+            "b_integral_rad": round(float(b_after), 4),
+            "pulse_fs": round(float(tau_after), 3),
+            "filter_audit": filter_audit,
             "status": status,
             "notes": notes,
         })
@@ -984,6 +1269,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
 
         # --- Spawn Outgoing Rays by Element Physics ---
         hx, hy = float(best_pt[0]), float(best_pt[1])
+        t_hat = np.array([-n_hat[1], n_hat[0]], dtype=np.float64)
 
         if etype in ("flat_mirror", "deformable_mirror"):
             k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
@@ -998,9 +1284,138 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             queue.append(BeamRay(
                 x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
                 wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl,
-                pulse_fs=ray.pulse_fs, m2=ray.m2, branch=ray.branch,
+                pulse_fs=tau_after, m2=ray.m2, branch=ray.branch,
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
+                tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+            ))
+
+        elif etype == "hole_mirror":
+            k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
+            out_deg = normalize_angle_deg(vec2deg(k_out))
+            refl = float(params.get("reflectivity_pct", 99.5)) / 100.0
+            hole_d = float(np.clip(_f(params.get("hole_dia_mm"), 12.0), 0.5, dia_mm * 0.9))
+            r_h = 0.5 * hole_d * cos_proj
+            f_core = 1.0 - math.exp(-2.0 * ((r_h / max(w2_t, 1e-6)) ** 2))
+            f_ann = max(0.0, 1.0 - f_core)
+            hits[-1]["notes"].append(
+                f"Annular reflection {100.0 * f_ann:.1f}% | Central hole (dia {hole_d:g} mm) transmission {100.0 * f_core:.1f}%."
+            )
+            # Reflected annular beam (primary branch)
+            if f_ann * refl > 1e-4:
+                queue.append(BeamRay(
+                    x=hx, y=hy, dir_deg=out_deg, q_t=q2_t, q_s=q2_s,
+                    wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl * f_ann,
+                    pulse_fs=tau_after, m2=ray.m2, branch=ray.branch,
+                    label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
+                    last_element_id=el_id, source_label=el_label,
+                    tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                ))
+            # Transmitted central core branch through hole
+            if f_core > 1e-4:
+                w_core = min(w2_t, max(r_h, 0.25))
+                lam_eff_mm = ray.m2 * ray.wavelength_nm * 1e-6
+                inv_r = (1.0 / q2_t).real
+                inv_im = -lam_eff_mm / (math.pi * max(w_core ** 2, 1e-8))
+                q_core = 1.0 / complex(inv_r, inv_im)
+                queue.append(BeamRay(
+                    x=hx, y=hy, dir_deg=ray.dir_deg, q_t=q_core, q_s=q_core,
+                    wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * f_core,
+                    pulse_fs=tau_after, m2=ray.m2, branch="split" if ray.branch == "main" else ray.branch,
+                    label=f"{el_label} Core", opl_mm=new_opl, depth=ray.depth + 1,
+                    last_element_id=el_id, source_label=el_label,
+                    tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
+                ))
+
+        elif etype == "grating":
+            n_lpmm = max(_f(params.get("groove_density_lpmm"), 1200.0), 10.0)
+            d_nm = 1.0e6 / n_lpmm
+            order_m = int(round(_f(params.get("order"), -1)))
+            refl = float(params.get("reflectivity_pct", 90.0)) / 100.0
+            k_back = -ray_d
+            sin_a = float(np.dot(k_back, t_hat))
+            cos_a = max(float(np.dot(k_back, n_hat)), 1e-6)
+            sin_b = (order_m * ray.wavelength_nm / d_nm) - sin_a
+            if abs(sin_b) >= 0.999:
+                hits[-1]["status"] = "BLOCKED"
+                hits[-1]["notes"].append(
+                    f"Diffraction order m={order_m} is evanescent at {n_lpmm:g} l/mm (|sin beta|={abs(sin_b):.3f} >= 1)."
+                )
+                continue
+            cos_b = math.sqrt(max(1.0 - sin_b * sin_b, 1e-9))
+            k_out = cos_b * n_hat + sin_b * t_hat
+            out_deg = normalize_angle_deg(vec2deg(k_out))
+            mag_t = cos_b / cos_a
+            qt_out = (mag_t * mag_t) * q2_t
+            qs_out = q2_s
+
+            # Treacy grating-pair negative GDD when arriving from a matched parallel grating
+            gdd_grating = gdd_after
+            tod_grating = tod_after
+            treacy_note = ""
+            if (
+                ray.prev_grating_d_nm is not None
+                and abs(ray.prev_grating_d_nm - d_nm) / d_nm < 0.02
+                and order_m != 0
+                and seg_len > 1.0
+            ):
+                lam_um = ray.wavelength_nm * 1e-3
+                d_um = d_nm * 1e-3
+                l_um = seg_len * 1000.0
+                c_um_fs = 0.299792458
+                gdd_pair = -(
+                    (order_m ** 2) * (lam_um ** 3) * l_um
+                ) / (2.0 * math.pi * (c_um_fs ** 2) * (d_um ** 2) * max(cos_b ** 2, 1e-4))
+                tod_pair = -gdd_pair * (3.0 * lam_um / (2.0 * math.pi * c_um_fs)) * (
+                    1.0 + (lam_um / d_um) * (sin_b / max(cos_b ** 2, 1e-4))
+                )
+                gdd_grating += gdd_pair
+                tod_grating += tod_pair
+                treacy_note = f" | Treacy pair GDD {gdd_pair:+.0f} fs² (L={seg_len:.1f} mm)"
+            tau_grating = stretched_pulse_fs(tau0_eff, gdd_grating)
+            hits[-1]["gdd_fs2"] = round(float(gdd_grating), 2)
+            hits[-1]["pulse_fs"] = round(float(tau_grating), 3)
+            hits[-1]["notes"].append(
+                f"Grating {n_lpmm:g} l/mm (m={order_m}): alpha={math.degrees(math.asin(np.clip(sin_a,-1,1))):.1f}°, "
+                f"beta={math.degrees(math.asin(sin_b)):.1f}°, anamorphic M={mag_t:.2f}x{treacy_note}."
+            )
+            queue.append(BeamRay(
+                x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
+                wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl,
+                pulse_fs=tau_grating, m2=ray.m2, branch=ray.branch,
+                label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
+                last_element_id=el_id, source_label=el_label,
+                tau0_fs=tau0_eff, gdd_fs2=gdd_grating, tod_fs3=tod_grating, b_integral_rad=b_after,
+                prev_grating_d_nm=None if ray.prev_grating_d_nm is not None else d_nm,
+                prev_grating_order=None if ray.prev_grating_d_nm is not None else order_m,
+            ))
+
+        elif etype == "prism":
+            apex_deg = float(np.clip(_f(params.get("apex_deg"), 60.0), 5.0, 120.0))
+            apex_rad = math.radians(apex_deg)
+            mat_name = str(params.get("material") or "fused_silica")
+            deflect_sign = 1.0 if _f(params.get("deflect_sign"), 1.0) >= 0 else -1.0
+            tr = float(params.get("transmission_pct", 98.0)) / 100.0
+            mprops = material_dispersion_props(mat_name, ray.wavelength_nm)
+            n_idx = mprops["n"]
+            sin_half = n_idx * math.sin(0.5 * apex_rad)
+            if sin_half >= 0.999:
+                hits[-1]["status"] = "BLOCKED"
+                hits[-1]["notes"].append(f"Total internal reflection inside {apex_deg:g}° {mat_name} prism (n={n_idx:.4f}).")
+                continue
+            delta_min = 2.0 * math.asin(sin_half) - apex_rad
+            defl_deg = deflect_sign * math.degrees(delta_min)
+            out_deg = normalize_angle_deg(ray.dir_deg + defl_deg)
+            hits[-1]["notes"].append(
+                f"Prism ({mat_name}, A={apex_deg:g}°, n={n_idx:.4f}): min-dev deflection {defl_deg:+.2f}°, ΔGDD {el_gdd:+.1f} fs²."
+            )
+            queue.append(BeamRay(
+                x=hx, y=hy, dir_deg=out_deg, q_t=q2_t, q_s=q2_s,
+                wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * tr,
+                pulse_fs=tau_after, m2=ray.m2, branch=ray.branch,
+                label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
+                last_element_id=el_id, source_label=el_label,
+                tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
             ))
 
         elif etype == "focusing_mirror":
@@ -1019,9 +1434,10 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             queue.append(BeamRay(
                 x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
                 wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl,
-                pulse_fs=ray.pulse_fs, m2=ray.m2, branch=ray.branch,
+                pulse_fs=tau_after, m2=ray.m2, branch=ray.branch,
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
+                tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
             ))
 
         elif etype == "oap":
@@ -1035,9 +1451,10 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             queue.append(BeamRay(
                 x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
                 wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl,
-                pulse_fs=ray.pulse_fs, m2=ray.m2, branch=ray.branch,
+                pulse_fs=tau_after, m2=ray.m2, branch=ray.branch,
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
+                tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
             ))
 
         elif etype == "lens":
@@ -1048,9 +1465,10 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
             queue.append(BeamRay(
                 x=hx, y=hy, dir_deg=ray.dir_deg, q_t=qt_out, q_s=qs_out,
                 wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * tr,
-                pulse_fs=ray.pulse_fs, m2=ray.m2, branch=ray.branch,
+                pulse_fs=tau_after, m2=ray.m2, branch=ray.branch,
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
+                tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
             ))
 
         elif etype == "beamsplitter":
@@ -1075,32 +1493,37 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                     x=hx, y=hy, dir_deg=ray.dir_deg, q_t=q2_t, q_s=q2_s,
                     wavelength_nm=ray.wavelength_nm,
                     energy_mj=ray.energy_mj * (t_pct / 100.0),
-                    pulse_fs=ray.pulse_fs, m2=ray.m2, branch=t_branch,
+                    pulse_fs=tau_after, m2=ray.m2, branch=t_branch,
                     label=ray.label if t_branch == "main" else f"{el_label} Transmitted",
                     opl_mm=new_opl, depth=ray.depth + 1,
                     last_element_id=el_id, source_label=el_label,
+                    tau0_fs=tau0_eff, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
                 ))
             if r_pct > 0.01:
                 queue.append(BeamRay(
                     x=hx, y=hy, dir_deg=refl_deg, q_t=q2_t, q_s=q2_s,
                     wavelength_nm=ray.wavelength_nm,
                     energy_mj=ray.energy_mj * (r_pct / 100.0),
-                    pulse_fs=ray.pulse_fs, m2=ray.m2, branch=r_branch,
+                    pulse_fs=tau_here, m2=ray.m2, branch=r_branch,
                     label=ray.label if r_branch == "main" else f"{el_label} Split",
                     opl_mm=new_opl, depth=ray.depth + 1,
                     last_element_id=el_id, source_label=el_label,
+                    tau0_fs=tau0_eff, gdd_fs2=gdd_here, tod_fs3=tod_here, b_integral_rad=b_here,
                 ))
 
-        elif etype in ("filter", "aperture"):
-            tr = float(params.get("transmission_pct", 95.0 if etype == "filter" else 100.0)) / 100.0
-            out_pulse_fs = ray.pulse_fs
-            # Narrowband spectral bandpass filtering of broadband ultrafast pulses
-            if etype == "filter" and params.get("fwhm_nm") is not None:
-                fwhm_flt_nm = max(float(params.get("fwhm_nm")), 1e-4)
-                bw_pulse_nm = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * max(ray.pulse_fs, 0.1))
-                if fwhm_flt_nm < bw_pulse_nm:
-                    tr *= fwhm_flt_nm / bw_pulse_nm
-                    out_pulse_fs = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * fwhm_flt_nm)
+        elif etype in ("filter", "etalon", "aperture"):
+            tr = float(params.get("transmission_pct", 95.0 if etype in ("filter", "etalon") else 100.0)) / 100.0
+            out_pulse_fs = tau_after
+            out_tau0_fs = tau0_eff
+            # Narrowband spectral bandpass / etalon filtering of broadband ultrafast pulses
+            if filter_audit is not None:
+                fwhm_eff = max(float(filter_audit["fwhm_eff_nm"]), 1e-4)
+                tr *= float(filter_audit["trans_factor"])
+                bw_pulse_nm = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * max(tau0_eff, 0.1))
+                if fwhm_eff < bw_pulse_nm:
+                    tr *= fwhm_eff / bw_pulse_nm
+                    out_tau0_fs = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * fwhm_eff)
+                    out_pulse_fs = stretched_pulse_fs(out_tau0_fs, gdd_after)
             qt_out, qs_out = q2_t, q2_s
             # Hard aperture clips Gaussian mode radius if 2w > CA
             if etype == "aperture" and (2.0 * w2_t) > ca_mm:
@@ -1117,6 +1540,7 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                 pulse_fs=out_pulse_fs, m2=ray.m2, branch=ray.branch,
                 label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
                 last_element_id=el_id, source_label=el_label,
+                tau0_fs=out_tau0_fs, gdd_fs2=gdd_after, tod_fs3=tod_after, b_integral_rad=b_after,
             ))
 
     # --- Build 240-Point Continuous Axial Profile w(z) & Fluence(z) Along Main Beam ---
@@ -1235,11 +1659,27 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
     beam_clr_cnt = len(mech_audit["beam_clearances"])
     nonstd_efl_cnt = len(mech_audit["nonstandard_efl"])
 
+    main_segs = [s for s in segments if s["branch"] == "main"]
+    last_main = main_segs[-1] if main_segs else (eval_segs[-1] if eval_segs else None)
+    src_el = next((e for e in elements if e.get("type") == "laser_source"), None)
+    init_pulse_fs = _f((src_el.get("params") or {}).get("pulse_fs"), 1.0e9) if src_el else 0.0
+    total_gdd_fs2 = float(last_main.get("gdd_fs2", 0.0)) if last_main else 0.0
+    total_tod_fs3 = float(last_main.get("tod_fs3", 0.0)) if last_main else 0.0
+    output_pulse_fs = float(last_main.get("pulse_fs", init_pulse_fs)) if last_main else init_pulse_fs
+    max_b_rad = max((float(s.get("b_integral_rad", 0.0)) for s in eval_segs), default=0.0)
+    if hits:
+        max_b_rad = max(max_b_rad, max(float(h.get("b_integral_rad", 0.0)) for h in hits))
+
     summary = {
         "total_opl_mm": round(total_main_opl, 3),
         "min_waist_um": round(float(min_waist_um), 4),
         "max_intensity_w_cm2": float(max_int),
         "max_a0": round(float(max_a0), 5),
+        "total_gdd_fs2": round(total_gdd_fs2, 2),
+        "total_tod_fs3": round(total_tod_fs3, 2),
+        "initial_pulse_fs": round(init_pulse_fs, 3),
+        "output_pulse_fs": round(output_pulse_fs, 3),
+        "max_b_integral_rad": round(max_b_rad, 4),
         "warnings_count": int(warn_cnt),
         "dangers_count": int(danger_cnt),
         "blocked_count": int(blocked_cnt),

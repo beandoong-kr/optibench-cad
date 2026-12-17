@@ -10,7 +10,7 @@
 'use strict';
 
 const REFLECTOR_TYPES = new Set([
-  'flat_mirror', 'focusing_mirror', 'oap', 'deformable_mirror'
+  'flat_mirror', 'focusing_mirror', 'oap', 'deformable_mirror', 'grating', 'hole_mirror'
 ]);
 
 const FOCUS_OPTIC_TYPES = new Set(['lens', 'focusing_mirror', 'oap']);
@@ -50,9 +50,13 @@ const TYPE_META = {
   focusing_mirror:   { code: 'CM',   name: 'Concave Mirror',    dia: 50.8,  ca: 45.0, thick: 10.0, f: 500.0, lidt: 1.0  },
   oap:               { code: 'OAP',  name: 'OAP Mirror',        dia: 76.2,  ca: 70.0, thick: 16.0, f: 250.0, lidt: 1.0  },
   deformable_mirror: { code: 'DM',   name: 'Deformable Mirror', dia: 50.0,  ca: 44.0, thick: 14.0, f: null,  lidt: 0.8  },
+  grating:           { code: 'GRT',  name: 'Diffraction Grating',dia: 76.2, ca: 68.0, thick: 12.0, f: null,  lidt: 0.6  },
+  hole_mirror:       { code: 'HM',   name: 'Hole Mirror',       dia: 50.8,  ca: 45.0, thick: 9.5,  f: null,  lidt: 1.0  },
   lens:              { code: 'LENS', name: 'Lens / Objective',  dia: 50.8,  ca: 45.0, thick: 8.0,  f: 200.0, lidt: 1.5  },
+  prism:             { code: 'PRM',  name: 'Dispersing Prism',  dia: 40.0,  ca: 34.0, thick: 20.0, f: null,  lidt: 2.0  },
   beamsplitter:      { code: 'BS',   name: 'Beamsplitter',      dia: 50.8,  ca: 45.0, thick: 6.0,  f: null,  lidt: 0.8  },
   filter:            { code: 'FLT',  name: 'Filter / Window',   dia: 50.8,  ca: 45.0, thick: 5.0,  f: null,  lidt: 0.6  },
+  etalon:            { code: 'ETL',  name: 'Fabry-Perot Etalon',dia: 38.1,  ca: 32.0, thick: 4.0,  f: null,  lidt: 1.0  },
   aperture:          { code: 'IRIS', name: 'Iris / Stop',       dia: 50.8,  ca: 25.0, thick: 4.0,  f: null,  lidt: 5.0  },
   camera:            { code: 'CAM',  name: 'Camera / Sensor',   dia: 36.0,  ca: 24.0, thick: 22.0, f: null,  lidt: 0.1  },
   target:            { code: 'TGT',  name: 'Target / Dump',     dia: 40.0,  ca: 35.0, thick: 16.0, f: null,  lidt: 5.0  },
@@ -249,6 +253,18 @@ function defaultParamsForType(type) {
   }
   if (type === 'oap') {
     return { efl_mm: 250.0, oaa_deg: 90.0, deflect_sign: 1, defocus_rad: 0.2, astig_rad: 0.4, coma_rad: -0.3, spherical_rad: 0.15 };
+  }
+  if (type === 'grating') {
+    return { groove_density_lpmm: 1200.0, order: 1, reflectivity_pct: 92.0 };
+  }
+  if (type === 'hole_mirror') {
+    return { hole_dia_mm: 10.0, reflectivity_pct: 99.5 };
+  }
+  if (type === 'prism') {
+    return { apex_deg: 60.0, material: 'fused_silica', deflect_sign: -1, transmission_pct: 98.0 };
+  }
+  if (type === 'etalon') {
+    return { thickness_um: 75.0, n_eff: 1.46, reflectivity_pct: 92.0, transmission_pct: 85.0, material: 'fused_silica' };
   }
   if (type === 'beamsplitter') {
     return { R_pct: 50.0, T_pct: 50.0 };
@@ -696,6 +712,9 @@ async function runCopilotCommand(customPrompt = null, directActions = null) {
       `[${(data.mode || mode).toUpperCase()} | ${passTag}${data.repair_rounds ? ` · repaired x${data.repair_rounds}` : ''}] > ${prompt}`,
       data.explanation || '',
     ];
+    if (data.telemetry_line && !(data.explanation || '').includes(data.telemetry_line)) {
+      lines.push(`  [${data.telemetry_line}]`);
+    }
     if (data.action_log && data.action_log.length) {
       lines.push(...data.action_log.map(x => `  • ${x}`));
     }
@@ -878,6 +897,10 @@ function renderInspector() {
     } else if (type === 'role') {
       const roles = ['main_focus', 'beam_profiler', 'interferometer', 'shwfs', 'beam_dump'];
       paramRows.push(`<label class="insp-lbl">${label}</label><select class="insp-sel" data-pkey="${key}">${roles.map(r => `<option value="${r}" ${val === r ? 'selected' : ''}>${r}</option>`).join('')}</select>`);
+    } else if (type === 'material') {
+      const mats = ['fused_silica', 'bk7', 'caf2', 'sapphire', 'air', 'vacuum'];
+      const curM = val || 'fused_silica';
+      paramRows.push(`<label class="insp-lbl">${label}</label><select class="insp-sel" data-pkey="${key}">${mats.map(m => `<option value="${m}" ${curM === m ? 'selected' : ''}>${m}</option>`).join('')}</select>`);
     } else {
       paramRows.push(`<label class="insp-lbl">${label}</label><input class="insp-inp" data-pkey="${key}" type="number" step="${step}" value="${escHtml(val)}" />`);
     }
@@ -887,12 +910,33 @@ function renderInspector() {
     addP('wavelength_nm', 'λ (nm)', 'number', '1');
     addP('energy_mj', 'Energy (mJ)', 'number', '0.1');
     addP('pulse_fs', 'Pulse τ (fs)', 'number', '1');
+    addP('initial_gdd_fs2', 'Init GDD (fs²)', 'number', '50');
     addP('w0_mm', 'Waist w0 (mm)', 'number', '0.1');
     addP('z0_mm', 'Waist z0 (mm)', 'number', '1');
     addP('m2', 'M² Factor', 'number', '0.05');
     addP('rep_hz', 'Rep Rate (Hz)', 'number', '1');
+  } else if (el.type === 'grating') {
+    addP('groove_density_lpmm', 'Grooves (l/mm)', 'number', '100');
+    addP('order', 'Order m', 'number', '1');
+    addP('reflectivity_pct', 'Efficiency (%)', 'number', '1');
+  } else if (el.type === 'hole_mirror') {
+    addP('hole_dia_mm', 'Hole Ø (mm)', 'number', '1');
+    addP('reflectivity_pct', 'Reflect (%)', 'number', '0.5');
+  } else if (el.type === 'prism') {
+    addP('apex_deg', 'Apex A (°)', 'number', '1');
+    addP('material', 'Material', 'material');
+    addP('deflect_sign', 'Sign (+1/-1)', 'number', '2');
+    addP('transmission_pct', 'Trans. (%)', 'number', '0.5');
+  } else if (el.type === 'etalon') {
+    addP('thickness_um', 'Thick d (µm)', 'number', '5');
+    addP('n_eff', 'Index n_eff', 'number', '0.02');
+    addP('reflectivity_pct', 'Mirror R (%)', 'number', '1');
+    addP('transmission_pct', 'Peak T (%)', 'number', '1');
+    addP('material', 'Substrate', 'material');
   } else if (el.type === 'filter') {
+    addP('material', 'Substrate', 'material');
     addP('fwhm_nm', 'FWHM (nm)', 'number', '0.1');
+    addP('n_eff', 'Index n_eff', 'number', '0.05');
     addP('transmission_pct', 'Trans. (%)', 'number', '1');
     addP('is_isolator', 'Faraday Isolator', 'bool');
   } else if (el.type === 'oap') {
@@ -904,9 +948,11 @@ function renderInspector() {
     addP('coma_rad', 'Coma (rad)', 'number', '0.05');
     addP('spherical_rad', 'Spherical (rad)', 'number', '0.05');
   } else if (el.type === 'beamsplitter') {
+    addP('material', 'Substrate', 'material');
     addP('R_pct', 'Reflect R (%)', 'number', '1');
     addP('T_pct', 'Transmit T (%)', 'number', '1');
   } else if (el.type === 'lens') {
+    addP('material', 'Material', 'material');
     addP('na', 'NA', 'number', '0.01');
     addP('is_objective', 'Objective', 'bool');
     addP('transmission_pct', 'Trans. (%)', 'number', '0.5');
@@ -1083,6 +1129,8 @@ function renderInspectorDiagnosticsOnly() {
       <span class="diag-k">Peak Fluence</span><span class="diag-v">${fmtSci(hit.peak_fluence_j_cm2, 3)} J/cm²</span>
       <span class="diag-k">LIDT Ratio</span><span class="diag-v ${escHtml(hit.status)}">${fmtNum(hit.lidt_pct, 1)}%</span>
       <span class="diag-k">OPL</span><span class="diag-v">${fmtNum(hit.opl_mm, 1)} mm</span>
+      <span class="diag-k">Cum. GDD</span><span class="diag-v">${hit.gdd_fs2 !== undefined ? fmtNum(hit.gdd_fs2, 1) + ' fs²' : '-'}</span>
+      <span class="diag-k">B-Integral</span><span class="diag-v ${hit.b_integral_rad >= 1.0 ? 'WARN' : ''}">${hit.b_integral_rad !== undefined ? fmtNum(hit.b_integral_rad, 3) + ' rad' : '-'}</span>
     </div>
     ${notes ? `<div class="diag-notes">${notes}</div>` : ''}`;
 }
@@ -1142,16 +1190,18 @@ function renderProfileChart() {
   const summary = (STATE.trace && STATE.trace.summary) || {};
 
   // Right stats panel
+  const isPulsed = summary.initial_pulse_fs && summary.initial_pulse_fs < 1e6;
+  const tauStr = isPulsed ? `${fmtNum(summary.initial_pulse_fs, 1)}→${fmtNum(summary.output_pulse_fs, 1)} fs` : 'CW';
   dom.profileStats.innerHTML = `
     <div style="font-size:10px;color:var(--accent);font-weight:700;letter-spacing:0.6px;margin-bottom:2px">MAIN BEAM SUMMARY</div>
     <div class="pstat-row"><span>Total OPL</span><span>${fmtNum(summary.total_opl_mm, 1)} mm</span></div>
     <div class="pstat-row"><span>Min Waist w0</span><span>${summary.min_waist_um ? fmtNum(summary.min_waist_um, 2) + ' µm' : '-'}</span></div>
     <div class="pstat-row"><span>Peak Intensity</span><span>${summary.max_intensity_w_cm2 ? fmtSci(summary.max_intensity_w_cm2, 2) : '-'} W/cm²</span></div>
-    <div class="pstat-row"><span>Relativistic a0</span><span>${summary.max_a0 ? fmtSci(summary.max_a0, 3) : '-'}</span></div>
-    <div class="pstat-row"><span>Warnings / Dangers</span><span>${summary.warnings_count || 0} / ${summary.dangers_count || 0}</span></div>
-    <div style="margin-top:4px;font-size:10px;color:var(--muted)">
-      <span style="color:#38a6ff">━</span> Beam Radius w(z) [mm]<br>
-      <span style="color:#f0a500">╌</span> Peak Fluence F(z) [J/cm²]
+    <div class="pstat-row"><span>Net GDD / τ</span><span>${fmtNum(summary.total_gdd_fs2, 0)} fs² · ${tauStr}</span></div>
+    <div class="pstat-row"><span>Max B-Integral</span><span style="color:${(summary.max_b_integral_rad || 0) >= 1.0 ? 'var(--warn)' : 'var(--text-bright)'}">${fmtNum(summary.max_b_integral_rad, 3)} rad</span></div>
+    <div class="pstat-row"><span>Warn / Danger</span><span>${summary.warnings_count || 0} / ${summary.dangers_count || 0}</span></div>
+    <div style="margin-top:3px;font-size:10px;color:var(--muted)">
+      <span style="color:#38a6ff">━</span> Beam Radius w(z) [mm] · <span style="color:#f0a500">╌</span> F(z)
     </div>`;
 
   if (pts.length < 2) {
@@ -1675,31 +1725,61 @@ function drawElement(ctx, el, paper) {
   // Surface lies along local y in [-halfD, +halfD].
 
   if (REFLECTOR_TYPES.has(el.type)) {
+    const holeHalf = el.type === 'hole_mirror'
+      ? Math.min(halfD * 0.85, (Number(p.hole_dia_mm) || 10.0) * 0.5)
+      : 0;
+
     // Opaque hatched substrate STRICTLY on rear side (-thick <= x <= 0)
     ctx.fillStyle = paper ? STATE.hatchPaper : STATE.hatchDark;
-    ctx.fillRect(-thick, -halfD, thick, dia);
     ctx.strokeStyle = isSel ? '#38a6ff' : (paper ? '#334155' : '#6a7f99');
     ctx.lineWidth = (isSel ? 1.8 : 1.1) / STATE.zoom;
-    ctx.strokeRect(-thick, -halfD, thick, dia);
+    if (holeHalf > 0.5) {
+      // Split upper & lower annular mirror blocks leaving clear central hole
+      ctx.fillRect(-thick, -halfD, thick, halfD - holeHalf);
+      ctx.strokeRect(-thick, -halfD, thick, halfD - holeHalf);
+      ctx.fillRect(-thick, holeHalf, thick, halfD - holeHalf);
+      ctx.strokeRect(-thick, holeHalf, thick, halfD - holeHalf);
+    } else {
+      ctx.fillRect(-thick, -halfD, thick, dia);
+      ctx.strokeRect(-thick, -halfD, thick, dia);
+    }
 
-    // Front High-Reflectivity coating strictly at x = 0 (facing +x)
+    // Front High-Reflectivity / Grating coating strictly at x = 0 (facing +x)
     const coatCol = el.type === 'deformable_mirror'
       ? (paper ? '#7c3aed' : '#b78bfa')
-      : (paper ? '#0284c7' : '#58d5ff');
+      : (el.type === 'grating' ? (paper ? '#b45309' : '#f59e0b') : (paper ? '#0284c7' : '#58d5ff'));
 
     ctx.strokeStyle = coatCol;
     ctx.lineWidth = 2.8 / STATE.zoom;
     ctx.beginPath();
     if (el.type === 'focusing_mirror' || el.type === 'oap') {
-      // Subtle concave visual cue on front reflective face
       const sag = Math.min(thick * 0.45, 3.2);
       ctx.moveTo(0, -halfD);
       ctx.quadraticCurveTo(-sag, 0, 0, halfD);
+    } else if (holeHalf > 0.5) {
+      ctx.moveTo(0, -halfD);
+      ctx.lineTo(0, -holeHalf);
+      ctx.moveTo(0, holeHalf);
+      ctx.lineTo(0, halfD);
     } else {
       ctx.moveTo(0, -halfD);
       ctx.lineTo(0, halfD);
     }
     ctx.stroke();
+
+    // Diffraction grating sawtooth groove ticks along front face
+    if (el.type === 'grating') {
+      ctx.strokeStyle = coatCol;
+      ctx.lineWidth = 1.2 / STATE.zoom;
+      const nTicks = 9;
+      for (let i = 0; i <= nTicks; i++) {
+        const ty = -halfD + (i / nTicks) * dia;
+        ctx.beginPath();
+        ctx.moveTo(0, ty);
+        ctx.lineTo(3.2, ty - 2.2);
+        ctx.stroke();
+      }
+    }
 
     // DM actuator pins on rear side
     if (el.type === 'deformable_mirror') {
@@ -1776,6 +1856,28 @@ function drawElement(ctx, el, paper) {
       ctx.fill();
       ctx.stroke();
     }
+  } else if (el.type === 'prism') {
+    const hp = Math.max(16, dia * 0.85);
+    ctx.fillStyle = paper ? 'rgba(14,165,233,0.18)' : 'rgba(56,189,248,0.22)';
+    ctx.strokeStyle = isSel ? '#38a6ff' : (paper ? '#0284c7' : '#7dd3fc');
+    ctx.lineWidth = (isSel ? 1.8 : 1.2) / STATE.zoom;
+    ctx.beginPath();
+    ctx.moveTo(-hp * 0.5, -halfD);
+    ctx.lineTo(hp * 0.5, 0);
+    ctx.lineTo(-hp * 0.5, halfD);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  } else if (el.type === 'etalon') {
+    const ew = Math.max(5, thick);
+    ctx.fillStyle = paper ? 'rgba(13,148,136,0.14)' : 'rgba(45,212,191,0.16)';
+    ctx.fillRect(-ew * 0.5, -halfD, ew, dia);
+    ctx.strokeStyle = isSel ? '#38a6ff' : (paper ? '#0d9488' : '#2dd4bf');
+    ctx.lineWidth = 2.0 / STATE.zoom;
+    ctx.beginPath();
+    ctx.moveTo(-ew * 0.5, -halfD); ctx.lineTo(-ew * 0.5, halfD);
+    ctx.moveTo(ew * 0.5, -halfD); ctx.lineTo(ew * 0.5, halfD);
+    ctx.stroke();
   } else if (el.type === 'filter') {
     ctx.fillStyle = paper ? 'rgba(168,85,247,0.18)' : 'rgba(168,85,247,0.24)';
     ctx.strokeStyle = isSel ? '#38a6ff' : '#a855f7';

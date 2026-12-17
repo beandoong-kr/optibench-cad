@@ -36,9 +36,13 @@ DEFAULT_SPEC: Dict[str, Dict[str, Any]] = {
     "focusing_mirror":   {"dia": 50.8,  "ca": 45.0,  "thick": 10.0, "f": 500.0, "lidt": 1.0},
     "oap":               {"dia": 76.2,  "ca": 70.0,  "thick": 16.0, "f": 250.0, "lidt": 1.0},
     "deformable_mirror": {"dia": 50.0,  "ca": 44.0,  "thick": 14.0, "f": None,  "lidt": 0.8},
+    "grating":           {"dia": 76.2,  "ca": 68.0,  "thick": 12.0, "f": None,  "lidt": 0.6},
+    "hole_mirror":       {"dia": 50.8,  "ca": 45.0,  "thick": 9.5,  "f": None,  "lidt": 1.0},
     "lens":              {"dia": 50.8,  "ca": 45.0,  "thick": 8.0,  "f": 200.0, "lidt": 1.5},
+    "prism":             {"dia": 40.0,  "ca": 34.0,  "thick": 20.0, "f": None,  "lidt": 2.0},
     "beamsplitter":      {"dia": 50.8,  "ca": 45.0,  "thick": 6.0,  "f": None,  "lidt": 0.8},
     "filter":            {"dia": 50.8,  "ca": 45.0,  "thick": 5.0,  "f": None,  "lidt": 0.6},
+    "etalon":            {"dia": 38.1,  "ca": 32.0,  "thick": 4.0,  "f": None,  "lidt": 1.0},
     "aperture":          {"dia": 50.8,  "ca": 25.0,  "thick": 4.0,  "f": None,  "lidt": 5.0},
     "camera":            {"dia": 36.0,  "ca": 24.0,  "thick": 22.0, "f": None,  "lidt": 0.1},
     "target":            {"dia": 40.0,  "ca": 35.0,  "thick": 16.0, "f": None,  "lidt": 999.0},
@@ -61,6 +65,13 @@ TYPE_ALIASES: Dict[str, str] = {
     "dm": "deformable_mirror",
     "deformable mirror": "deformable_mirror",
     "deformable_mirror": "deformable_mirror",
+    "grating": "grating",
+    "diffraction grating": "grating",
+    "hole mirror": "hole_mirror",
+    "hole_mirror": "hole_mirror",
+    "annular mirror": "hole_mirror",
+    "prism": "prism",
+    "dispersing prism": "prism",
     "lens": "lens",
     "objective": "lens",
     "bs": "beamsplitter",
@@ -69,6 +80,9 @@ TYPE_ALIASES: Dict[str, str] = {
     "splitter": "beamsplitter",
     "filter": "filter",
     "window": "filter",
+    "etalon": "etalon",
+    "fabry-perot": "etalon",
+    "fabry perot": "etalon",
     "iris": "aperture",
     "pinhole": "aperture",
     "aperture": "aperture",
@@ -186,10 +200,21 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
             issues.append(f"BLOCKED rear-side hit on '{lbl}' ({h.get('element_id')}) — rotate normal by 180 deg.")
         elif st == "DANGER" and et != "target":
             optical_dangers += 1
-            issues.append(
-                f"DANGER LIDT exceeded on '{lbl}' ({h.get('element_id')}): "
-                f"{h.get('peak_fluence_j_cm2', 0):.3g} J/cm^2 ({h.get('lidt_pct', 0):.1f}% of LIDT)."
-            )
+            lidt_pct = _f(h.get("lidt_pct"), 0.0)
+            ca_pct = _f(h.get("ca_fill_pct"), 0.0)
+            if lidt_pct >= 100.0:
+                issues.append(
+                    f"DANGER LIDT exceeded on '{lbl}' ({h.get('element_id')}): "
+                    f"{h.get('peak_fluence_j_cm2', 0):.3g} J/cm^2 ({lidt_pct:.1f}% of LIDT)."
+                )
+            elif ca_pct >= 125.0:
+                issues.append(
+                    f"DANGER Clear-aperture clipping on '{lbl}' ({h.get('element_id')}): "
+                    f"projected footprint fills {ca_pct:.1f}% of clear aperture."
+                )
+            else:
+                notes = "; ".join(h.get("notes") or []) or "Optical danger threshold exceeded."
+                issues.append(f"DANGER on '{lbl}' ({h.get('element_id')}): {notes}")
         elif st == "WARN":
             notes = "; ".join(h.get("notes") or [])
             issues.append(f"WARN on '{lbl}' ({h.get('element_id')}): {notes}")
@@ -225,7 +250,7 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
             if et in ("camera", "target"):
                 unhit_detectors.append(eid)
                 issues.append(f"MISSED detector '{lbl}' ({eid}) received 0 rays — check upstream mirror angles with auto_aim.")
-            elif et in ("lens", "aperture", "beamsplitter", "oap", "focusing_mirror", "flat_mirror", "deformable_mirror"):
+            elif et in ("lens", "aperture", "beamsplitter", "oap", "focusing_mirror", "flat_mirror", "deformable_mirror", "grating", "prism", "hole_mirror", "etalon", "filter"):
                 unhit_optics.append(eid)
                 issues.append(f"MISSED optic '{lbl}' ({eid}) received 0 rays.")
 
@@ -289,9 +314,28 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
         "min_waist_um": summary.get("min_waist_um", 0.0),
         "max_intensity_w_cm2": summary.get("max_intensity_w_cm2", 0.0),
         "max_a0": summary.get("max_a0", 0.0),
+        "total_gdd_fs2": summary.get("total_gdd_fs2", 0.0),
+        "output_pulse_fs": summary.get("output_pulse_fs", 0.0),
+        "max_b_integral_rad": summary.get("max_b_integral_rad", 0.0),
         "issues": issues,
         "trace": trace,
     }
+
+
+def _format_telemetry_line(ver: Dict[str, Any]) -> str:
+    """Format a concise solver-verified telemetry line for audit & post-action transparency."""
+    tr_sum = (ver.get("trace") or {}).get("summary") or {}
+    opl = _f(tr_sum.get("total_opl_mm"), 0.0)
+    min_d_um = 2.0 * _f(tr_sum.get("min_waist_um"), 0.0)
+    gdd = _f(tr_sum.get("total_gdd_fs2"), 0.0)
+    t_in = _f(tr_sum.get("initial_pulse_fs"), 0.0)
+    t_out = _f(tr_sum.get("output_pulse_fs"), 0.0)
+    b_max = _f(tr_sum.get("max_b_integral_rad"), 0.0)
+    tau_part = f"{t_in:.1f}->{t_out:.1f} fs" if (0 < t_in < 1e6) else "CW"
+    return (
+        f"Verified: OPL={opl:.1f} mm | Min 2w0={min_d_um:.1f} um | "
+        f"GDD={gdd:+.1f} fs^2 | Pulse={tau_part} | Max B={b_max:.3f} rad"
+    )
 
 
 def _build_contextual_options(scene: Dict[str, Any], ver: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -329,9 +373,38 @@ def _build_contextual_options(scene: Dict[str, Any], ver: Dict[str, Any]) -> Lis
                 "prompt": f"Explain why '{next_t}' is missed after '{target_mirror}' and give me 2-3 clickable design options before making further changes.",
             })
 
-    if ver.get("blocked_count", 0) > 0 or ver.get("optical_danger_count", 0) > 0 or ver.get("warnings_count", 0) > 0:
+    # 2. Spectral filter / etalon tilt or converging-cone warnings -> targeted optical actions
+    for h in hits:
+        fa = h.get("filter_audit")
+        if not isinstance(fa, dict):
+            continue
+        eid = str(h.get("element_id") or "")
+        if fa.get("warn_tilt") and eid:
+            opts.append({
+                "label": f"Reset '{eid}' tilt to 0 deg (remove {fa['blueshift_nm']:+.2f} nm blueshift)",
+                "actions": [{"op": "update_element", "target": eid, "angle_deg": 0.0}],
+            })
+            break
+        if fa.get("warn_cone") and eid:
+            opts.append({
+                "label": f"Move '{eid}' to collimated section (avoid f/{fa['f_number_loc']:.0f} cone broadening)",
+                "prompt": f"Explain why '{eid}' suffers cone broadening at f/{fa['f_number_loc']:.1f} and propose 2 clickable ways to relocate it to a collimated section.",
+            })
+            break
+
+    # 3. Only offer fix_safety when fixable optical/mechanical safety issues actually exist
+    has_fixable_safety = (
+        ver.get("blocked_count", 0) > 0
+        or ver.get("optical_danger_count", 0) > 0
+        or ver.get("mount_collision_count", 0) > 0
+        or any(
+            h.get("status") == "WARN" and (_f(h.get("ca_fill_pct"), 0.0) > 85.0 or _f(h.get("lidt_pct"), 0.0) >= 50.0)
+            for h in hits
+        )
+    )
+    if has_fixable_safety:
         opts.append({
-            "label": "Auto-fix safety / LIDT / blocked optics",
+            "label": "Auto-fix safety / LIDT / blocked optics / collisions",
             "actions": [{"op": "fix_safety"}],
         })
 
@@ -350,18 +423,29 @@ def _build_contextual_options(scene: Dict[str, Any], ver: Dict[str, Any]) -> Lis
                 "actions": [{"op": "snap_standard_efl", "target": "all", "reposition": True}],
             })
 
-    if ver.get("mount_collision_count", 0) > 0 or ver.get("beam_clearance_count", 0) > 0:
+    if (
+        ver.get("mount_collision_count", 0) > 0
+        or ver.get("tight_mount_count", 0) > 0
+        or ver.get("beam_clearance_count", 0) > 0
+    ):
         opts.append({
-            "label": "Explain mechanical collisions / tight clearances & suggest fixes",
-            "prompt": "Explain all mechanical mount collisions or tight beam-edge clearances in this layout and propose 2-3 clickable spacing options.",
+            "label": "Explain tight mounts / clearances & suggest spacing fixes",
+            "prompt": "Explain all mechanical mount collisions or tight clearances in this layout and propose 2-3 clickable spacing options.",
         })
 
-    if not opts and any(e.get("type") in ("lens", "focusing_mirror", "oap") for e in elems):
-        opts.append({"label": "Audit 2D FFT focal PSF & LIDT safety", "prompt": "check safety"})
-        opts.append({
-            "label": "Suggest compact layout or beam-size options",
-            "prompt": "Explain current beam waist and footprint trade-offs and propose 2-3 clickable optimization options without modifying the bench yet.",
-        })
+    if not opts:
+        if any(e.get("type") in ("lens", "focusing_mirror", "oap") for e in elems):
+            opts.append({"label": "Audit dispersion, B-integral & 2D FFT PSF", "prompt": "check dispersion"})
+            opts.append({
+                "label": "Suggest compact layout or beam-size options",
+                "prompt": "Explain current beam waist, GDD, and footprint trade-offs and propose 2-3 clickable optimization options without modifying the bench yet.",
+            })
+        else:
+            opts.append({"label": "Audit dispersion, B-integral & clearances", "prompt": "check dispersion"})
+            opts.append({
+                "label": "Analyze beam splitting & propose 2 refinements",
+                "prompt": "Explain the current optical path, dispersion, and beam-splitting trade-offs and propose 2-3 clickable design refinements.",
+            })
     return opts[:3]
 
 
@@ -395,6 +479,10 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                     chosen = all_p[2]
                 elif "ao" in q or "adapt" in q or "dm" in q:
                     chosen = all_p[3]
+                elif ("grating" in q or "compress" in q or "dispers" in q) and len(all_p) > 4:
+                    chosen = all_p[4]
+                elif ("hole" in q or "annular" in q or "etalon" in q or "prism" in q) and len(all_p) > 5:
+                    chosen = all_p[5]
             if chosen is not None:
                 sc = copy.deepcopy(chosen)
                 log.append(f"Loaded preset '{chosen['name']}'")
@@ -470,6 +558,22 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 params.setdefault("efl_mm", fl or 250.0)
                 params.setdefault("oaa_deg", 90.0)
                 params.setdefault("deflect_sign", -1)
+            elif etype == "grating":
+                params.setdefault("groove_density_lpmm", _f(act.get("groove_density_lpmm"), 1200.0))
+                params.setdefault("order", int(round(_f(act.get("order"), 1))))
+                params.setdefault("reflectivity_pct", 92.0)
+            elif etype == "prism":
+                params.setdefault("apex_deg", _f(act.get("apex_deg"), 60.0))
+                params.setdefault("material", str(act.get("material") or "fused_silica"))
+                params.setdefault("deflect_sign", int(round(_f(act.get("deflect_sign"), -1))))
+            elif etype == "hole_mirror":
+                params.setdefault("hole_dia_mm", _f(act.get("hole_dia_mm"), 10.0))
+                params.setdefault("reflectivity_pct", 99.5)
+            elif etype == "etalon":
+                params.setdefault("thickness_um", _f(act.get("thickness_um"), 75.0))
+                params.setdefault("n_eff", _f(act.get("n_eff"), 1.46))
+                params.setdefault("reflectivity_pct", _f(act.get("reflectivity_pct"), 92.0))
+                params.setdefault("material", str(act.get("material") or "fused_silica"))
             el = {
                 "id": eid,
                 "type": etype,
@@ -567,12 +671,40 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                     log.append(f"Auto-widened '{el['id']}' clear aperture to {el['clear_aperture_mm']:g} mm")
                     fixed += 1
                 elif h.get("status") == "DANGER" and el.get("type") != "target":
-                    req_lidt = round(float(h.get("peak_fluence_j_cm2", 1.0)) * 2.0, 3)
-                    el["lidt_j_cm2"] = max(float(el.get("lidt_j_cm2", 1.0)), req_lidt)
-                    log.append(f"Raised LIDT spec on '{el['id']}' to {el['lidt_j_cm2']:g} J/cm^2 (2x safety margin)")
-                    fixed += 1
+                    if _f(h.get("ca_fill_pct"), 0.0) >= 125.0:
+                        need_ca = round(_f(h.get("beam_dia_mm"), 20.0) * 1.45, 1)
+                        el["clear_aperture_mm"] = max(_f(el.get("clear_aperture_mm"), 25.0), need_ca)
+                        el["diameter_mm"] = max(_f(el.get("diameter_mm"), 30.0), round(need_ca + 6.0, 1))
+                        log.append(f"Auto-widened '{el['id']}' clear aperture to {el['clear_aperture_mm']:g} mm")
+                        fixed += 1
+                    if _f(h.get("lidt_pct"), 0.0) >= 100.0:
+                        req_lidt = round(_f(h.get("peak_fluence_j_cm2"), 1.0) * 2.0, 3)
+                        el["lidt_j_cm2"] = max(_f(el.get("lidt_j_cm2"), 1.0), req_lidt)
+                        log.append(f"Raised LIDT spec on '{el['id']}' to {el['lidt_j_cm2']:g} J/cm^2 (2x safety margin)")
+                        fixed += 1
+
+            # Also separate physically colliding mounts (gap < 0)
+            tbl_w = _f(sc["table"].get("width_mm"), 1200.0)
+            tbl_h = _f(sc["table"].get("height_mm"), 600.0)
+            for c in ver.get("mount_collisions") or []:
+                if c.get("severity") != "COLLISION":
+                    continue
+                ea = _find_element(elems, str(c.get("a_id") or ""))
+                eb = _find_element(elems, str(c.get("b_id") or ""))
+                if ea is None or eb is None:
+                    continue
+                dx = _f(eb.get("x"), 0.0) - _f(ea.get("x"), 0.0)
+                dy = _f(eb.get("y"), 0.0) - _f(ea.get("y"), 0.0)
+                dlen = math.hypot(dx, dy)
+                ux, uy = (dx / dlen, dy / dlen) if dlen > 1e-4 else (1.0, 0.0)
+                shift = abs(_f(c.get("gap_mm"), 0.0)) + 12.0
+                eb["x"] = round(min(max(_f(eb.get("x"), 0.0) + ux * shift, 20.0), tbl_w - 20.0), 2)
+                eb["y"] = round(min(max(_f(eb.get("y"), 0.0) + uy * shift, 20.0), tbl_h - 20.0), 2)
+                log.append(f"Separated colliding '{eb['id']}' from '{ea['id']}' by {shift:.1f} mm to ({eb['x']:g}, {eb['y']:g})")
+                fixed += 1
+
             if fixed == 0:
-                log.append("Safety check passed: no optical BLOCKED, clipping, or LIDT violations to fix")
+                log.append("Safety check passed: no optical BLOCKED, clipping, collision, or LIDT violations to fix")
 
         elif op == "snap_standard_efl":
             tgt_q = str(act.get("target") or act.get("id") or "all").strip()
@@ -668,17 +800,17 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
     if not text or low in ("help", "?"):
         return [], (
             "Available offline commands:\n"
-            "• load preset <4f | oap | mach-zehnder | ao>\n"
-            "• set wavelength <nm> nm | set energy <mJ> mJ | set pulse <fs> fs | set waist <mm> mm\n"
-            "• add <lens|flat_mirror|oap|beamsplitter|camera|aperture|filter> at <x>,<y> [f=<mm>]\n"
+            "• load preset <4f | oap | mach-zehnder | ao | grating | etalon>\n"
+            "• set table <W>x<H> | set wavelength <nm> nm | set cw power <mW> mW | set energy <mJ> mJ | set pulse <fs> fs | set waist <mm> mm\n"
+            "• add <lens|flat_mirror|oap|grating|prism|hole_mirror|etalon|beamsplitter|camera|aperture|filter> at <x>,<y> [f=<mm>]\n"
             "• move <id/label> to <x>,<y> | rotate <id/label> to <deg> | flip <id/label>\n"
-            "• set <id/label> f=<mm> / defocus=<rad> / astig=<rad> / coma=<rad> / spherical=<rad>\n"
+            "• set <id/label> f=<mm> / material=<fused_silica|bk7|caf2|sapphire> / thickness=<mm> / defocus=<rad>\n"
             "• auto-aim <mirror> to <target> | delete <id/label>\n"
-            "• snap efl [id/all] | check safety | fix safety"
+            "• snap efl [id/all] | check safety | check dispersion | fix safety"
         )
 
     # 1. Preset switching
-    m_pre = re.search(r"\b(?:load|switch|open)\s+(?:preset\s+)?(4f|relay|oap|ultrafast|mach[\s-]*zehnder|mz|interferometer|ao|adaptive)", low)
+    m_pre = re.search(r"\b(?:load|switch|open)\s+(?:preset\s+)?(4f|relay|oap|ultrafast|mach[\s-]*zehnder|mz|interferometer|ao|adaptive|grating|compressor|dispersion|hole|annular|etalon|prism)", low)
     if m_pre:
         actions.append({"op": "load_preset", "preset": m_pre.group(1)})
         return actions, f"Switching to preset matching '{m_pre.group(1)}'."
@@ -689,16 +821,23 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
         tgt = m_t.group(1) if m_t else "all"
         actions.append({"op": "snap_standard_efl", "target": tgt, "reposition": True})
         return actions, f"Snapping focusing optic focal length(s) ('{tgt}') to nearest standard metric catalog EFL."
-    if re.search(r"\bfix\s+(?:safety|lidt|clipping|blocked|all)\b", low):
+    if re.search(r"\bfix\s+(?:safety|lidt|clipping|blocked|collisions?|all)\b", low):
         actions.append({"op": "fix_safety"})
-        return actions, "Running automated optical safety remediation."
-    if re.search(r"\b(?:check|audit|inspect)\s+(?:safety|lidt|beam|scene|clearance|collision|efl)\b", low):
-        return [], "Running live physics, mechanical clearance, and LIDT safety audit on current scene."
+        return actions, "Running automated optical safety and collision remediation."
+    if re.search(r"\b(?:check|audit|inspect)\s+(?:safety|lidt|beam|scene|clearance|collision|efl|dispersion|gdd|b[\s-]*integral|etalon)\b", low):
+        ver_now = verify_scene_physics(scene)
+        return [], f"Live optical audit complete. {_format_telemetry_line(ver_now)}"
+
+    # 2b. Table resize: "set table 800x400" or "set table 800, 400"
+    m_tbl = re.search(r"\b(?:set\s+)?table\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:x|by|,)\s*([0-9]+(?:\.[0-9]+)?)", low)
+    if m_tbl:
+        actions.append({"op": "set_table", "width_mm": float(m_tbl.group(1)), "height_mm": float(m_tbl.group(2))})
 
     # 3. Laser source parameters (can combine multiple in one prompt!)
     laser_act: Dict[str, Any] = {"op": "set_laser"}
     for key, pat in [
         ("wavelength_nm", r"(?:wavelength|lambda)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:nm)?"),
+        ("power_mw", r"(?:cw\s+power|power|cw)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9eE+-]+)?)\s*mw\b"),
         ("energy_mj", r"(?:energy|pulse energy)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9eE+-]+)?)\s*(?:mj)?"),
         ("pulse_fs", r"(?:pulse(?:\s+duration)?|tau)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9eE+-]+)?)\s*(?:fs)?"),
         ("w0_mm", r"(?:waist|w0|beam radius)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:mm)?"),
@@ -727,7 +866,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
 
     # 7. Add element
     m_add = re.search(
-        r"\b(?:add|insert|place)\s+(?:a\s+|an\s+)?(flat[\s_]*mirror|focusing[\s_]*mirror|concave[\s_]*mirror|deformable[\s_]*mirror|beam[\s_]*splitter|beamsplitter|oap|lens|mirror|dm|bs|filter|window|aperture|iris|pinhole|camera|cmos|target|chamber)\b",
+        r"\b(?:add|insert|place)\s+(?:a\s+|an\s+)?(flat[\s_]*mirror|focusing[\s_]*mirror|concave[\s_]*mirror|deformable[\s_]*mirror|hole[\s_]*mirror|annular[\s_]*mirror|diffraction[\s_]*grating|dispersing[\s_]*prism|beam[\s_]*splitter|beamsplitter|grating|prism|etalon|oap|lens|mirror|dm|bs|filter|window|aperture|iris|pinhole|camera|cmos|target|chamber)\b",
         low,
     )
     if m_add:
@@ -758,7 +897,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
 
     # 9. Update element parameters (f, defocus, astig, coma, spherical, dia, ca, lidt)
     m_set_el = re.search(r"\bset\s+([a-z0-9_\-]+)\s+(.+)$", low)
-    if m_set_el and m_set_el.group(1) not in ("wavelength", "lambda", "energy", "pulse", "waist", "w0", "m2", "table"):
+    if m_set_el and m_set_el.group(1) not in ("wavelength", "lambda", "energy", "pulse", "waist", "w0", "m2", "table", "power", "cw"):
         tgt = m_set_el.group(1)
         rest = m_set_el.group(2)
         upd: Dict[str, Any] = {"op": "update_element", "target": tgt}
@@ -767,6 +906,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
             ("focal_length_mm", r"\b(?:f|efl)\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
             ("diameter_mm", r"\bdia(?:meter)?\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
             ("clear_aperture_mm", r"\bca\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("thickness_mm", r"\bthick(?:ness)?\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
             ("lidt_j_cm2", r"\blidt\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
         ]:
             mm = re.search(pat, rest)
@@ -777,10 +917,17 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
             ("astig_rad", r"\bastig(?:matism)?\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
             ("coma_rad", r"\bcoma\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
             ("spherical_rad", r"\bspherical\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
+            ("groove_density_lpmm", r"\b(?:lpmm|grooves?)\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("hole_dia_mm", r"\bhole(?:_dia)?\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("thickness_um", r"\b(?:d_um|thickness_um)\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("fwhm_nm", r"\bfwhm\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
         ]:
             mm = re.search(pat, rest)
             if mm:
                 p_upd[pk] = float(mm.group(1))
+        m_mat = re.search(r"\bmat(?:erial)?\s*=\s*(fused_silica|bk7|n_bk7|caf2|sapphire|air|vacuum)\b", rest)
+        if m_mat:
+            p_upd["material"] = m_mat.group(1)
         if p_upd:
             upd["params"] = p_upd
         if len(upd) > 2:
@@ -801,10 +948,10 @@ Respond ONLY with a valid JSON object matching this exact schema (no markdown fe
 {
   "explanation": "Clear 2-3 sentence explanation (in the user's language) summarizing the current optical situation, what changed (or key engineering trade-offs), and what the user can choose next.",
   "actions": [
-    {"op": "load_preset", "preset": "4f|oap|mach|ao"},
+    {"op": "load_preset", "preset": "4f|oap|mach|ao|grating|etalon"},
     {"op": "set_table", "width_mm": 1200, "height_mm": 600, "grid_mm": 25},
     {"op": "set_laser", "wavelength_nm": 800, "power_mw": 1.2, "w0_mm": 1.5, "m2": 1.1, "label": "...", "part_hint": "..."},
-    {"op": "add_element", "id": "lens_1", "type": "lens", "label": "Relay L1", "x": 500, "y": 400, "angle_deg": 0, "focal_length_mm": 200},
+    {"op": "add_element", "id": "lens_1", "type": "lens|flat_mirror|oap|grating|prism|hole_mirror|etalon|filter|beamsplitter|camera", "label": "Relay L1", "x": 500, "y": 400, "angle_deg": 0, "focal_length_mm": 200, "params": {"material": "fused_silica"}},
     {"op": "update_element", "target": "m1_fold", "x": 350, "y": 150, "focal_length_mm": 300, "params": {"defocus_rad": 0.0}},
     {"op": "auto_aim", "mirror": "m1_fold", "aim_at": "m2_fold"},
     {"op": "flip_normal", "target": "m1_fold"},
@@ -818,8 +965,9 @@ Respond ONLY with a valid JSON object matching this exact schema (no markdown fe
   ]
 }
 Coordinate rules: (0,0) mm is top-left, +x right, +y down, angle_deg clockwise from +x.
-For reflective optics (flat_mirror, focusing_mirror, oap, deformable_mirror), angle_deg is the outward FRONT coating normal; rear-side incidence is BLOCKED. Always call `auto_aim` in upstream-to-downstream order after moving mirrors!
+For reflective optics (flat_mirror, focusing_mirror, oap, deformable_mirror, grating, hole_mirror), angle_deg is the outward FRONT coating normal; rear-side incidence is BLOCKED. Always call `auto_aim` in upstream-to-downstream order after moving mirrors!
 Never emit null for numeric parameters. For CW lasers (e.g. diode or He-Ne), pass `power_mw` (or `pulse_fs: 1e9`, `rep_hz: 1000`, `energy_mj = power_mw * 1e-3`) and optionally update `label` and `part_hint`.
+Keep component names and recommendations vendor-neutral (use standard metric optical specifications such as Ø25.4 mm UVFS achromatic doublet rather than commercial vendor brand names unless explicitly requested).
 UX rule: Always explain the optical situation and trade-offs concisely, and ALWAYS include 2-3 helpful clickable `options` (alternatives or logical next refinements). If the user asks an open-ended or ambiguous design question (e.g. "how should I fix this?" or "make it more compact" with major trade-offs), you may either apply the safest layout plus 2-3 alternative `options`, or set `"actions": []` and present 2-3 clickable `options` for the user to choose."""
 
 
@@ -966,6 +1114,7 @@ def run_copilot(
             "ok": True,
             "mode": "option",
             "explanation": prompt or "Applied selected option.",
+            "telemetry_line": _format_telemetry_line(ver),
             "actions": direct_actions,
             "action_log": action_log,
             "options": _build_contextual_options(new_scene, ver),
@@ -984,6 +1133,7 @@ def run_copilot(
             "ok": True,
             "mode": "local",
             "explanation": explanation,
+            "telemetry_line": _format_telemetry_line(ver),
             "actions": actions,
             "action_log": action_log,
             "options": _build_contextual_options(new_scene, ver),
@@ -1090,6 +1240,7 @@ def run_copilot(
         "ok": True,
         "mode": mode_norm,
         "explanation": explanation,
+        "telemetry_line": _format_telemetry_line(cur_ver),
         "actions": all_actions,
         "action_log": all_logs,
         "options": options_out,
