@@ -282,7 +282,7 @@ class CadHandler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             idx = STATIC_DIR / "index.html"
             if not idx.is_file():
-                self._send_json({"error": "static/index.html missing"}, 500)
+                self._send_error_json(FileNotFoundError("static/index.html missing"), 500)
                 return
             self._send_bytes(idx.read_bytes(), "text/html; charset=utf-8")
             return
@@ -324,7 +324,7 @@ class CadHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "ok": True,
                 "app": "OptiBench CAD v1.5",
-                "version": "1.5.1",
+                "version": "1.5.2",
                 "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,

@@ -807,8 +807,8 @@ def is_cw_source(params: Optional[Dict[str, Any]]) -> bool:
     has_pw = p.get("power_mw") is not None and p.get("power_mw") != ""
     if has_pw:
         has_pulse = p.get("pulse_fs") is not None and p.get("pulse_fs") != ""
-        e_val = _f(p.get("energy_mj"), 0.0)
-        if (not has_pulse) or e_val <= 0.0:
+        has_pos_energy = p.get("energy_mj") is not None and p.get("energy_mj") != "" and _f(p.get("energy_mj"), 0.0) > 0.0
+        if not has_pulse and not has_pos_energy:
             return True
     return False
 
@@ -1691,12 +1691,10 @@ def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
                         out_tau0_fs = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * fwhm_eff)
                         out_pulse_fs = stretched_pulse_fs(out_tau0_fs, gdd_after)
             qt_out, qs_out = q2_t, q2_s
-            # Smooth Gaussian aperture clipping transmission; hard mode-radius clip when 2w > CA
+            # Smooth C^inf Gaussian aperture clipping transmission; hard mode-radius clip when 2w > CA
             if etype == "aperture":
-                ap_ratio = (2.0 * w2_t) / max(ca_mm, 1e-6)
-                if ap_ratio > 0.7:
-                    tr *= 1.0 - math.exp(-2.0 * ((0.5 * ca_mm / max(w2_t, 1e-6)) ** 2))
-                if ap_ratio > 1.0:
+                tr *= 1.0 - math.exp(-2.0 * ((0.5 * ca_mm / max(w2_t, 1e-6)) ** 2))
+                if (2.0 * w2_t) > ca_mm:
                     w_clipped = 0.5 * ca_mm
                     lam_eff_mm = ray.m2 * ray.wavelength_nm * 1e-6
                     inv_r = (1.0 / q2_t).real

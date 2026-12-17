@@ -544,7 +544,15 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 continue
             p = src.setdefault("params", {})
             changed = []
-            if act.get("power_mw") is not None:
+            has_pulse_spec = (
+                (act.get("energy_mj") is not None and _f(act.get("energy_mj"), 0.0) > 0.0)
+                or (act.get("pulse_fs") is not None and _f(act.get("pulse_fs"), 0.0) > 0.0)
+            )
+            explicit_cw = act.get("cw")
+            if explicit_cw is None and isinstance(act.get("params"), dict) and act["params"].get("cw") is not None:
+                explicit_cw = act["params"]["cw"]
+
+            if act.get("power_mw") is not None and explicit_cw is not False and not has_pulse_spec:
                 pw_mw = max(_f(act.get("power_mw"), 1.0), 1e-6)
                 p["power_mw"] = pw_mw
                 p["cw"] = True
@@ -552,14 +560,19 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 p["pulse_fs"] = 1.0e9
                 p["energy_mj"] = 0.0
                 changed.append(f"CW power={pw_mw:g} mW")
+            elif act.get("power_mw") is not None:
+                pw_mw = max(_f(act.get("power_mw"), 1.0), 1e-6)
+                p["power_mw"] = pw_mw
+                changed.append(f"avg power={pw_mw:g} mW")
+
             for k in ("wavelength_nm", "energy_mj", "pulse_fs", "w0_mm", "z0_mm", "m2", "rep_hz", "initial_gdd_fs2"):
                 if k in act and act[k] is not None:
                     p[k] = _f(act[k], p.get(k, 1.0) or 1.0)
                     changed.append(f"{k}={p[k]:g}")
-            if act.get("power_mw") is None and (
-                (act.get("energy_mj") is not None and _f(act.get("energy_mj"), 0.0) > 0.0)
-                or (act.get("pulse_fs") is not None and _f(act.get("pulse_fs"), 1e9) < 1.0e8)
-            ):
+            if explicit_cw is not None:
+                p["cw"] = bool(explicit_cw)
+                changed.append(f"cw={p['cw']}")
+            elif has_pulse_spec:
                 p["cw"] = False
             if "angle_deg" in act and act["angle_deg"] is not None:
                 src["angle_deg"] = pe.normalize_angle_deg(_f(act["angle_deg"], 0.0))
@@ -754,6 +767,13 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 eb["y"] = round(min(max(_f(eb.get("y"), 0.0) + uy * shift, 20.0), tbl_h - 20.0), 2)
                 log.append(f"Separated colliding '{eb['id']}' from '{ea['id']}' by {shift:.1f} mm to ({eb['x']:g}, {eb['y']:g})")
                 fixed += 1
+
+            if _f(ver.get("max_b_integral_rad"), 0.0) >= 3.0 and unfixable_alerts == 0:
+                unfixable_alerts += 1
+                log.append(
+                    f"High free-space B-integral ({_f(ver.get('max_b_integral_rad'), 0.0):.2f} rad >= 3 rad) — "
+                    f"enclose beam path in vacuum, expand beam waist w0, or reduce peak power."
+                )
 
             if fixed == 0 and unfixable_alerts == 0:
                 log.append("Safety check passed: no optical BLOCKED, clipping, collision, or LIDT violations to fix")
@@ -1190,8 +1210,29 @@ def run_copilot(
     against `scene` with automatic physics verification and interactive choices.
     """
     if direct_actions is not None:
+        orig_ver = verify_scene_physics(scene)
         new_scene, action_log = apply_actions(scene, direct_actions)
         ver = verify_scene_physics(new_scene)
+        # Fail-closed guard: never let a direct option break a previously passing bench
+        if direct_actions and orig_ver["passed"] and not ver["passed"]:
+            return {
+                "ok": True,
+                "applied": False,
+                "mode": "option",
+                "explanation": (
+                    f"Selected option failed physics verification and was NOT applied. "
+                    f"{prompt or ''}".strip()
+                ),
+                "telemetry_line": _format_telemetry_line(ver),
+                "actions": direct_actions,
+                "action_log": action_log,
+                "options": _build_contextual_options(scene, orig_ver),
+                "repair_rounds": 0,
+                "verification": {k: v for k, v in ver.items() if k != "trace"},
+                "scene": copy.deepcopy(scene),
+                "candidate_scene": new_scene,
+                "trace": orig_ver["trace"],
+            }
         return {
             "ok": True,
             "applied": True,
@@ -1305,16 +1346,29 @@ def run_copilot(
     options_out: List[Dict[str, Any]] = []
     explanation = ""
     repair_rounds = 0
-    user_requested_lidt = bool(re.search(r"\blidt\b|damage\s+threshold", prompt or "", re.IGNORECASE))
+    orig_is_cw = bool((orig_ver.get("trace") or {}).get("summary", {}).get("cw", False))
+    orig_max_lidt_by_type: Dict[str, float] = {}
+    for _el in (scene.get("elements") or []):
+        _et = str(_el.get("type") or "")
+        _lv = _f(_el.get("lidt_j_cm2"), DEFAULT_SPEC.get(_et, {}).get("lidt", 1.0))
+        orig_max_lidt_by_type[_et] = max(orig_max_lidt_by_type.get(_et, 0.0), _lv)
 
     try:
         for attempt in range(max_repair_rounds + 1):
             resp = invoke(messages)
             explanation = str(resp.get("explanation") or explanation or "Applied optical layout updates.")
             if isinstance(resp.get("options"), list):
-                options_out = [o for o in resp["options"] if isinstance(o, dict) and o.get("label")][:4]
+                # Strip raw 'actions' from LLM-generated options so every clicked option re-enters verified run_copilot
+                sanitized_opts: List[Dict[str, Any]] = []
+                for o in resp["options"]:
+                    if not isinstance(o, dict) or not o.get("label"):
+                        continue
+                    lbl = str(o["label"]).strip()
+                    p_txt = str(o.get("prompt") or lbl).strip()
+                    sanitized_opts.append({"label": lbl, "prompt": p_txt})
+                options_out = sanitized_opts[:4]
             raw_actions = list(resp.get("actions") or [])
-            # Structural anti-cheating guard: prevent LLMs from raising lidt_j_cm2 to silence damage alarms
+            # Unconditional structural anti-cheating guard across all LLM mutation paths
             step_actions: List[Dict[str, Any]] = []
             lidt_cheat_blocked: List[str] = []
             for act in raw_actions:
@@ -1322,14 +1376,52 @@ def run_copilot(
                     continue
                 act_copy = copy.deepcopy(act)
                 op_nm = str(act_copy.get("op") or act_copy.get("action") or "").strip().lower()
-                if op_nm == "update_element" and act_copy.get("lidt_j_cm2") is not None and (attempt > 0 or not user_requested_lidt):
+                if op_nm == "update_element":
                     tgt_el = _find_element(cur_scene.get("elements") or [], str(act_copy.get("target") or act_copy.get("id") or ""))
-                    cur_lidt = _f(tgt_el.get("lidt_j_cm2"), 1.0) if tgt_el else 1.0
-                    if _f(act_copy.get("lidt_j_cm2"), cur_lidt) > cur_lidt:
+                    if act_copy.get("lidt_j_cm2") is not None:
+                        cur_lidt = _f(tgt_el.get("lidt_j_cm2"), 1.0) if tgt_el else 1.0
+                        if _f(act_copy.get("lidt_j_cm2"), cur_lidt) > cur_lidt:
+                            act_copy.pop("lidt_j_cm2", None)
+                            lidt_cheat_blocked.append(
+                                f"Blocked unauthorized LIDT inflation on '{act_copy.get('target') or act_copy.get('id')}' — "
+                                f"fix laser fluence physically (expand beam waist or reduce energy) instead of raising lidt_j_cm2."
+                            )
+                    if isinstance(act_copy.get("params"), dict) and act_copy["params"].get("cw_lidt_w_cm2") is not None:
+                        cur_cw_lim = _f((tgt_el.get("params") or {}).get("cw_lidt_w_cm2"), 1.0e4 if (tgt_el and tgt_el.get("type") == "camera") else 1.0e6) if tgt_el else 1.0e6
+                        if _f(act_copy["params"].get("cw_lidt_w_cm2"), cur_cw_lim) > cur_cw_lim:
+                            act_copy["params"].pop("cw_lidt_w_cm2", None)
+                            lidt_cheat_blocked.append(
+                                f"Blocked unauthorized CW irradiance limit inflation on '{act_copy.get('target') or act_copy.get('id')}'."
+                            )
+                elif op_nm == "add_element" and act_copy.get("lidt_j_cm2") is not None:
+                    raw_t = str(act_copy.get("type") or "flat_mirror").strip().lower()
+                    et = TYPE_ALIASES.get(raw_t, raw_t)
+                    cap_lidt = max(
+                        float(DEFAULT_SPEC.get(et, {}).get("lidt", 1.0)),
+                        float(orig_max_lidt_by_type.get(et, 0.0)),
+                    )
+                    if _f(act_copy.get("lidt_j_cm2"), cap_lidt) > cap_lidt:
                         act_copy.pop("lidt_j_cm2", None)
                         lidt_cheat_blocked.append(
-                            f"Blocked unauthorized LIDT inflation on '{act_copy.get('target') or act_copy.get('id')}' — "
-                            f"fix laser fluence physically (expand beam waist or reduce energy) instead of raising lidt_j_cm2."
+                            f"Blocked unauthorized LIDT inflation on added '{et}' element (max allowed {cap_lidt:g} J/cm^2)."
+                        )
+                elif op_nm == "set_laser" and not orig_is_cw and (attempt > 0 or orig_ver.get("optical_danger_count", 0) > 0):
+                    wants_cw = (
+                        act_copy.get("cw") is True
+                        or (isinstance(act_copy.get("params"), dict) and act_copy["params"].get("cw") is True)
+                        or (
+                            act_copy.get("power_mw") is not None
+                            and act_copy.get("energy_mj") is None
+                            and act_copy.get("pulse_fs") is None
+                        )
+                    )
+                    if wants_cw:
+                        act_copy.pop("cw", None)
+                        act_copy.pop("power_mw", None)
+                        if isinstance(act_copy.get("params"), dict):
+                            act_copy["params"].pop("cw", None)
+                        lidt_cheat_blocked.append(
+                            "Blocked switching a pulsed laser to CW mode to bypass pulsed LIDT/B-integral alarms."
                         )
                 step_actions.append(act_copy)
             cur_scene, step_log = apply_actions(cur_scene, step_actions)

@@ -276,19 +276,82 @@ class TestCopilotAndMCP(unittest.TestCase):
         sc_hi, _ = ce.apply_actions(self.scene, [{"op": "set_laser", "energy_mj": 500.0}])
         orig_lidt = next(e for e in sc_hi["elements"] if e["id"] == "m1_fold")["lidt_j_cm2"]
 
+        # Even if prompt mentions "LIDT", LLM must NEVER be allowed to raise LIDT ratings
         def cheating_llm(_messages):
             return {
                 "explanation": "Raised M1 LIDT to 100 J/cm^2.",
                 "actions": [{"op": "update_element", "target": "m1_fold", "lidt_j_cm2": 100.0}],
+                "options": [{"label": "Cheat option", "actions": [{"op": "flip_normal", "target": "m1_fold"}]}],
             }
 
-        res = ce.run_copilot("Fix the damage alert on M1", sc_hi, mode="openai", llm_caller=cheating_llm, max_repair_rounds=1)
+        res = ce.run_copilot(
+            "Fix LIDT violations without changing ratings",
+            sc_hi,
+            mode="openai",
+            llm_caller=cheating_llm,
+            max_repair_rounds=1,
+        )
         self.assertTrue(res["ok"])
         self.assertFalse(res["applied"])
         self.assertFalse(res["verification"]["passed"])
         self.assertTrue(any("Blocked unauthorized LIDT inflation" in line for line in res["action_log"]))
         after_lidt = next(e for e in res["scene"]["elements"] if e["id"] == "m1_fold")["lidt_j_cm2"]
         self.assertEqual(after_lidt, orig_lidt)
+        # LLM options must have raw 'actions' stripped so clicking them cannot bypass verification
+        for opt in res["options"]:
+            self.assertNotIn("actions", opt)
+
+        # Also block switching pulsed laser to CW to bypass pulsed LIDT alarms
+        def cw_cheat_llm(_messages):
+            return {
+                "explanation": "Switched to CW.",
+                "actions": [{"op": "set_laser", "params": {"cw": True}}],
+            }
+
+        res_cw = ce.run_copilot("Fix the mirror damage", sc_hi, mode="openai", llm_caller=cw_cheat_llm, max_repair_rounds=0)
+        self.assertFalse(res_cw["applied"])
+        self.assertTrue(any("Blocked switching a pulsed laser to CW" in line for line in res_cw["action_log"]))
+
+    def test_set_laser_pulsed_with_avg_power_and_direct_option_fail_closed(self) -> None:
+        # Pulsed ns laser passed alongside consistent 5000 mW average power must STAY pulsed!
+        sc_ns, _ = ce.apply_actions(
+            self.scene,
+            [{"op": "set_laser", "wavelength_nm": 1064.0, "energy_mj": 500.0, "pulse_fs": 8.0e6, "rep_hz": 10.0, "power_mw": 5000.0, "w0_mm": 2.0}],
+        )
+        ver_ns = ce.verify_scene_physics(sc_ns)
+        self.assertFalse(ver_ns["trace"]["summary"]["cw"])
+        self.assertGreater(ver_ns["optical_danger_count"], 0)
+
+        # Free-space high-B scene: fix_safety must NOT report "Safety check passed"
+        free_b_scene = {
+            "table": {"width_mm": 800.0, "height_mm": 300.0, "grid_mm": 25.0, "ambient": "air"},
+            "elements": [
+                {
+                    "id": "src",
+                    "type": "laser_source",
+                    "label": "3 TW Laser",
+                    "x": 50.0,
+                    "y": 150.0,
+                    "angle_deg": 0.0,
+                    "diameter_mm": 30.0,
+                    "clear_aperture_mm": 25.0,
+                    "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "energy_mj": 100.0, "pulse_fs": 30.0, "w0_mm": 4.0, "m2": 1.0},
+                }
+            ],
+        }
+        r_fb = ce.run_copilot("fix safety", free_b_scene, mode="local")
+        self.assertFalse(r_fb["verification"]["passed"])
+        self.assertFalse(any("Safety check passed" in line for line in r_fb["action_log"]))
+
+        # Direct option that breaks a passing scene must fail closed (applied=False)
+        r_bad_opt = ce.run_copilot(
+            "Unsafe option",
+            self.scene,
+            direct_actions=[{"op": "flip_normal", "target": "m1_fold"}],
+        )
+        self.assertFalse(r_bad_opt["applied"])
+        self.assertFalse(r_bad_opt["verification"]["passed"])
 
     def test_llm_fail_closed_when_repair_loop_exhausted(self) -> None:
         def always_broken_llm(_messages):
