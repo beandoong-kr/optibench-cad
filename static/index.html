@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>OptiBench CAD v1.1 // Open-Source Optical Table CAD &amp; AI Copilot</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div id="cadShell" class="cad-shell">
+
+  <!-- 1. TOP COMMAND BAR -->
+  <header class="topbar">
+    <div class="tb-group">
+      <span class="brand-mark"><span id="connLed" class="brand-led"></span>OPTIBENCH CAD</span>
+      <div class="tb-sep"></div>
+      <select id="presetSelect" class="tb-select" title="Select optical bench preset"></select>
+      <div class="tb-sep"></div>
+      <button id="btnOpenJson" class="tb-btn" title="Open Scene JSON">OPEN</button>
+      <button id="btnSaveJson" class="tb-btn" title="Save Scene JSON">SAVE</button>
+      <input id="fileJsonInput" type="file" accept=".json,application/json" style="display:none" />
+    </div>
+
+    <div class="tb-group">
+      <div class="seg-group" title="Edit Tool">
+        <button id="toolSelect" class="tb-btn active" data-tool="select" title="Select &amp; Move [V]">SEL [V]</button>
+        <button id="toolMeasure" class="tb-btn" data-tool="measure" title="Distance &amp; Angle Ruler [M]">MSR [M]</button>
+      </div>
+      <div class="tb-sep"></div>
+      <div class="seg-group" title="Grid Snap (mm)">
+        <button class="tb-btn snap-btn active" data-snap="25" title="25 mm M6 hole pitch snap">25</button>
+        <button class="tb-btn snap-btn" data-snap="5" title="5 mm fine snap">5</button>
+        <button class="tb-btn snap-btn" data-snap="0" title="Free placement (no snap)">FREE</button>
+      </div>
+      <div class="tb-sep"></div>
+      <button id="btnFit" class="tb-btn" title="Fit Table to View [F]">FIT [F]</button>
+      <button id="btnTheme" class="tb-btn" title="Toggle Dark / Publication White Canvas">PAPER</button>
+      <div class="tb-sep"></div>
+      <button id="btnUndo" class="tb-btn" title="Undo [Ctrl+Z]" disabled>UNDO</button>
+      <button id="btnRedo" class="tb-btn" title="Redo [Ctrl+Y]" disabled>REDO</button>
+    </div>
+
+    <div class="tb-group">
+      <button id="btnExpSvg" class="tb-btn ok" title="Export Publication White-Background Vector SVG">SVG</button>
+      <button id="btnExpPng" class="tb-btn ok" title="Export 300-DPI High-Resolution PNG">PNG 300</button>
+      <button id="btnExpDxf" class="tb-btn accent" title="Export AutoCAD R12 DXF (Real mm)">DXF</button>
+      <button id="btnExpBom" class="tb-btn" title="Export Spreadsheet-Ready BOM CSV">BOM</button>
+    </div>
+  </header>
+
+  <!-- 2. MAIN WORKSPACE: PALETTE | CAD VIEWPORT | INSPECTOR -->
+  <main class="workspace">
+    <!-- Left Rail: Optical Palette + Scene Hierarchy -->
+    <aside class="left-rail">
+      <div class="pane-hdr">
+        <span>OPTICAL PALETTE</span>
+        <span style="color:var(--accent)">CLICK ADD</span>
+      </div>
+      <div id="paletteBox" class="palette-scroll">
+        <div class="pal-cat">SOURCES</div>
+        <div class="pal-grid">
+          <button class="pal-btn" data-add="laser_source" title="Add Laser Source"><span class="pal-code">SRC</span><span>Source</span></button>
+          <button class="pal-btn" data-add="chamber" title="Add Vacuum Chamber Enclosure"><span class="pal-code">VAC</span><span>Chamber</span></button>
+        </div>
+
+        <div class="pal-cat">REFLECTORS (FRONT HR)</div>
+        <div class="pal-grid">
+          <button class="pal-btn" data-add="flat_mirror" title="Add Flat Mirror"><span class="pal-code">FM</span><span>Flat Mirror</span></button>
+          <button class="pal-btn focus-item" data-add="focusing_mirror" title="Add Concave Spherical Mirror"><span class="pal-code">CM</span><span>Concave M</span></button>
+          <button class="pal-btn focus-item" data-add="oap" title="Add Off-Axis Parabolic Mirror"><span class="pal-code">OAP</span><span>OAP Mirror</span></button>
+          <button class="pal-btn" data-add="deformable_mirror" title="Add Deformable Mirror"><span class="pal-code">DM</span><span>Deform. M</span></button>
+        </div>
+
+        <div class="pal-cat">TRANSMISSIVE</div>
+        <div class="pal-grid">
+          <button class="pal-btn focus-item" data-add="lens" title="Add Thin Lens / Objective"><span class="pal-code">LENS</span><span>Lens</span></button>
+          <button class="pal-btn" data-add="beamsplitter" title="Add Beamsplitter"><span class="pal-code">BS</span><span>Splitter</span></button>
+          <button class="pal-btn" data-add="filter" title="Add Spectral Filter / Window"><span class="pal-code">FLT</span><span>Filter/Win</span></button>
+          <button class="pal-btn" data-add="aperture" title="Add Iris / Spatial Filter"><span class="pal-code">IRIS</span><span>Iris / Stop</span></button>
+        </div>
+
+        <div class="pal-cat">DETECTORS</div>
+        <div class="pal-grid">
+          <button class="pal-btn" data-add="camera" title="Add CMOS / Wavefront Sensor"><span class="pal-code">CAM</span><span>Camera</span></button>
+          <button class="pal-btn" data-add="target" title="Add Target / Beam Dump"><span class="pal-code">TGT</span><span>Target</span></button>
+        </div>
+      </div>
+
+      <div class="pane-hdr">
+        <span>ELEMENTS</span>
+        <span id="elemCountTag">0</span>
+      </div>
+      <div id="sceneTree" class="tree-scroll"></div>
+    </aside>
+
+    <!-- Center: Millimeter Rulers + Interactive Bench Canvas -->
+    <section class="viewport-grid">
+      <div class="ruler-corner">mm</div>
+      <canvas id="rulerTop" class="ruler-top"></canvas>
+      <canvas id="rulerLeft" class="ruler-left"></canvas>
+      <div id="canvasWrap" class="canvas-wrap">
+        <canvas id="benchCanvas"></canvas>
+        <div id="canvasHud" class="canvas-hud">
+          <span id="hudCoord">X: 0.0 mm  Y: 0.0 mm</span>
+          <span id="hudHole">M6 (0, 0)</span>
+          <span id="hudZoom">100%</span>
+          <span id="hudOpl">OPL: 0.0 mm</span>
+        </div>
+        <div id="measureHud" class="measure-hud"></div>
+      </div>
+    </section>
+
+    <!-- Right Rail: Precision Numeric Inspector -->
+    <aside class="right-rail">
+      <div class="pane-hdr">
+        <span>INSPECTOR</span>
+        <span id="inspSelTag" style="color:var(--accent)">TABLE</span>
+      </div>
+      <div id="inspectorBody" class="inspector-body"></div>
+    </aside>
+  </main>
+
+  <!-- 3. BOTTOM DOCKED ENGINEERING PANEL -->
+  <section class="bottom-dock">
+    <div class="dock-tabs">
+      <div class="dock-tab-list">
+        <button class="dock-tab active" data-dock="profile">
+          <span>1. w(z) &amp; Fluence(z) Profile</span>
+        </button>
+        <button class="dock-tab" data-dock="bom">
+          <span>2. Safety Audit &amp; BOM</span>
+          <span id="dockAlertBadge" class="dock-badge ok">OK</span>
+        </button>
+        <button class="dock-tab" data-dock="psf">
+          <span>3. 2D FFT Focal PSF &amp; Strehl</span>
+          <span id="dockFocusBadge" class="dock-badge">0 OPTICS</span>
+        </button>
+        <button class="dock-tab" data-dock="copilot">
+          <span>4. AI Copilot [Ctrl+K]</span>
+          <span id="dockCopilotBadge" class="dock-badge ok">BUILT-IN</span>
+        </button>
+      </div>
+      <div class="tb-group">
+        <span id="dockSummaryText" style="font-family:var(--mono);font-size:10.5px;color:var(--muted)"></span>
+        <button id="btnToggleDock" class="tb-btn" style="height:20px;padding:0 6px" title="Collapse/Expand Bottom Panel">▼</button>
+      </div>
+    </div>
+
+    <div class="dock-content">
+      <!-- Tab 1: Real-time w(z) & Fluence(z) Profile -->
+      <div id="pane-profile" class="dock-pane active">
+        <div class="profile-wrap">
+          <canvas id="profileCanvas"></canvas>
+          <div id="profileStats" class="profile-stats"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Safety Audit & BOM Table -->
+      <div id="pane-bom" class="dock-pane">
+        <div class="bom-wrap">
+          <table class="cad-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>LABEL</th>
+                <th>TYPE</th>
+                <th>X (mm)</th>
+                <th>Y (mm)</th>
+                <th>M6 HOLE</th>
+                <th>ANGLE (°)</th>
+                <th>DIA / CA</th>
+                <th>f (mm)</th>
+                <th>2w (mm)</th>
+                <th>FLUENCE (J/cm²)</th>
+                <th>LIDT %</th>
+                <th>STATUS</th>
+                <th>PART HINT</th>
+              </tr>
+            </thead>
+            <tbody id="bomTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 3: Live 2D FFT Focal-Plane PSF & Strehl Preview -->
+      <div id="pane-psf" class="dock-pane">
+        <div class="psf-wrap">
+          <div id="psfImgBox" class="psf-img-box">
+            <span style="font-family:var(--mono);font-size:11px;color:var(--muted);text-align:center;padding:10px">
+              Select a focusing optic (Lens, Concave Mirror, or OAP)<br>and click Refresh to compute 2D FFT PSF
+            </span>
+          </div>
+          <div class="psf-info">
+            <div class="psf-hdr">
+              <div class="psf-hdr-left">
+                <span style="font-family:var(--mono);font-size:11px;font-weight:700;color:var(--ok);white-space:nowrap">128×128 2D FFT Focal PSF (Airy vs Aberrated)</span>
+                <select id="psfElemSelect" class="insp-sel"></select>
+              </div>
+              <button id="btnRefreshPsf" class="tb-btn ok" style="flex-shrink:0">Refresh FFT</button>
+            </div>
+            <div id="psfMetricsGrid" class="psf-metrics-grid"></div>
+            <div id="psfFootnote" style="font-family:var(--mono);font-size:10px;color:var(--muted)">
+              Left: Diffraction-limited Airy PSF. Right: Zernike-aberrated PSF (adjust Defocus / Astig / Coma / Spherical in Inspector).
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- Tab 4: Physics-Verified Natural Language AI Copilot & MCP Live Sync -->
+      <div id="pane-copilot" class="dock-pane">
+        <div class="copilot-wrap">
+          <div class="copilot-left">
+            <div class="copilot-bar">
+              <select id="copilotMode" class="insp-sel" style="width:170px;flex-shrink:0" title="Copilot backend mode">
+                <option value="codex_cli">CODEX CLI (Local)</option>
+                <option value="local" selected>BUILT-IN (No Key)</option>
+                <option value="openai">OPENAI / OLLAMA</option>
+              </select>
+              <input id="copilotPrompt" class="insp-inp" type="text"
+                placeholder="Type any optical command in natural language (Korean/English in CODEX CLI or LLM mode)..." />
+              <button id="btnRunCopilot" class="tb-btn ok" style="flex-shrink:0">RUN</button>
+            </div>
+            <div id="copilotLlmCfg" class="copilot-cfg" style="display:none">
+              <input id="llmBaseUrl" class="insp-inp" type="text" value="https://api.openai.com/v1" placeholder="Base URL (OpenAI or http://127.0.0.1:11434/v1)" title="OpenAI-compatible base URL" />
+              <input id="llmModel" class="insp-inp" type="text" value="gpt-4o-mini" placeholder="Model (e.g. gpt-4o-mini, llama3.1)" style="max-width:160px" title="Model name" />
+              <input id="llmApiKey" class="insp-inp" type="password" placeholder="API Key (session-only; blank for Ollama)" style="max-width:210px" title="Stored only in browser sessionStorage" />
+            </div>
+            <div class="copilot-chips">
+              <button class="cp-chip" data-cmd="set wavelength 532 nm">λ = 532 nm</button>
+              <button class="cp-chip" data-cmd="add lens at 850,400 f=250">+ Lens f=250</button>
+              <button class="cp-chip" data-cmd="load preset oap">Preset: OAP</button>
+              <button class="cp-chip" data-cmd="check safety">Audit Safety</button>
+              <button class="cp-chip" data-cmd="fix safety">Auto-Fix Safety</button>
+              <button class="cp-chip" data-cmd="help">Help</button>
+            </div>
+            <div class="copilot-hint">
+              MCP Live Sync active (free stdio server: <code>python mcp_server.py</code>). External MCP edits update this canvas automatically; use <code>Ctrl+Z</code> to undo any action.
+            </div>
+          </div>
+          <div id="copilotLog" class="copilot-log">
+            <div class="cp-entry muted">[READY] Physics-verified Optical CAD Copilot initialized. Try a quick chip or type a command (Ctrl+K).</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. STATUS BAR -->
+  <footer class="statusbar">
+    <span id="statusMsg">READY // Wheel:Zoom · Space+Drag/Mid:Pan · M:Measure · F:Fit · Ctrl+K:AI Copilot · Ctrl+Z/Y/D</span>
+    <div class="sb-right">
+      <span id="sbWaist">Min Waist: -</span>
+      <span id="sbIntensity">Peak I: -</span>
+      <span id="sbA0">Max a0: -</span>
+      <span id="sbAlerts">Alerts: 0</span>
+    </div>
+  </footer>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

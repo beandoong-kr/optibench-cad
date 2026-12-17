@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""
+OptiBench CAD v1.1 — Free, Zero-Dependency Local MCP Server (mcp_server.py)
+===========================================================================
+Implements the Model Context Protocol (MCP, JSON-RPC 2.0 over stdio) using only
+the Python standard library so any MCP-compatible AI client (Codex CLI, Claude,
+Cursor, or local agents) can inspect, design, physics-verify, and export optical
+bench layouts at zero server cost.
+
+Live Browser Sync:
+  If `server.py` is running locally (default http://127.0.0.1:8785, override via
+  OPTIBENCH_URL), every edit made through MCP is mirrored to `/api/live-scene`
+  so the open browser CAD canvas updates automatically in real time.
+  If `server.py` is not running, the MCP server operates seamlessly in-memory.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+import copilot_engine as ce
+import exporters
+import physics_engine as pe
+import presets as presets_mod
+
+OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.1.0"}
+
+
+class LiveBridge:
+    """Syncs MCP scene state with the local OptiBench CAD HTTP server when running."""
+
+    def __init__(self, base_url: str = OPTIBENCH_URL) -> None:
+        self.base_url = base_url
+        self._local_scene: Dict[str, Any] = copy.deepcopy(presets_mod.list_presets()[0])
+
+    def get_scene(self) -> Dict[str, Any]:
+        try:
+            with urllib.request.urlopen(f"{self.base_url}/api/live-scene", timeout=2.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data.get("scene"), dict):
+                    self._local_scene = data["scene"]
+                    return copy.deepcopy(self._local_scene)
+        except Exception:
+            pass
+        return copy.deepcopy(self._local_scene)
+
+    def push_scene(self, scene: Dict[str, Any], note: str = "MCP edit") -> bool:
+        self._local_scene = copy.deepcopy(scene)
+        try:
+            req = urllib.request.Request(
+                f"{self.base_url}/api/live-scene",
+                data=json.dumps({"scene": scene, "updated_by": "mcp", "note": note}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+
+BRIDGE = LiveBridge()
+
+TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "list_presets",
+        "description": "List all built-in textbook optical bench presets (id, name, description).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_live_scene",
+        "description": "Return the current optical bench Scene JSON and live physics/LIDT audit summary.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "load_preset",
+        "description": "Load one of the built-in presets (e.g. '4f', 'oap', 'mach', 'ao') into the live CAD canvas.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset": {"type": "string", "description": "Preset id or keyword ('4f', 'oap', 'mach', 'ao')."}
+            },
+            "required": ["preset"],
+        },
+    },
+    {
+        "name": "run_natural_command",
+        "description": "Execute an English natural-language CAD instruction (offline parser) and physics-verify the resulting optical table.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Natural-language CAD command (e.g. 'set wavelength 532 nm', 'add lens at 600,400 f=150', 'fix safety')."}
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "apply_cad_actions",
+        "description": "Apply one or more structured optical CAD actions (set_table, set_laser, add_element, update_element, auto_aim, flip_normal, delete_element, fix_safety) and immediately run full Gaussian ABCD + LIDT verification.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "actions": {
+                    "type": "array",
+                    "description": "List of action objects with 'op' field.",
+                    "items": {"type": "object"},
+                },
+                "note": {"type": "string", "description": "Short description shown in live CAD UI."},
+            },
+            "required": ["actions"],
+        },
+    },
+    {
+        "name": "trace_and_audit",
+        "description": "Run exact vector reflection, M^2 Gaussian q-parameter ABCD propagation, clear-aperture clipping, and LIDT safety audit on the current scene.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "compute_focal_psf",
+        "description": "Compute 128x128 2D-FFT focal-plane diffraction PSF metrics (Strehl ratio, RMS WFE, Airy radius, EE50/EE80) for a focusing optic in the current scene.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "element_id": {"type": "string", "description": "Optional id of a lens, focusing_mirror, or oap."}
+            },
+        },
+    },
+    {
+        "name": "export_layout",
+        "description": "Export the current optical bench layout as SVG, AutoCAD R12 DXF, or BOM CSV text (or save to an output_path).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "format": {"type": "string", "enum": ["svg", "dxf", "bom"], "description": "Export format."},
+                "theme": {"type": "string", "enum": ["paper", "dark"], "description": "Theme for SVG export (default: paper)."},
+                "output_path": {"type": "string", "description": "Optional file path to save the exported content."},
+            },
+            "required": ["format"],
+        },
+    },
+]
+
+
+def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    if name == "list_presets":
+        items = [{"id": p["id"], "name": p["name"], "description": p["description"]} for p in presets_mod.list_presets()]
+        return {"presets": items}
+
+    if name == "get_live_scene":
+        sc = BRIDGE.get_scene()
+        ver = ce.verify_scene_physics(sc)
+        return {"scene": sc, "verification": {k: v for k, v in ver.items() if k != "trace"}}
+
+    if name == "load_preset":
+        sc = BRIDGE.get_scene()
+        new_sc, log = ce.apply_actions(sc, [{"op": "load_preset", "preset": str(args.get("preset", ""))}])
+        synced = BRIDGE.push_scene(new_sc, note="; ".join(log))
+        ver = ce.verify_scene_physics(new_sc)
+        return {"synced_to_browser": synced, "action_log": log, "verification": {k: v for k, v in ver.items() if k != "trace"}}
+
+    if name == "run_natural_command":
+        sc = BRIDGE.get_scene()
+        res = ce.run_copilot(str(args.get("command", "")), sc, mode="local")
+        synced = BRIDGE.push_scene(res["scene"], note=str(args.get("command", ""))[:80]) if res.get("actions") else False
+        return {
+            "ok": res["ok"],
+            "synced_to_browser": synced,
+            "explanation": res.get("explanation"),
+            "action_log": res.get("action_log"),
+            "verification": res.get("verification"),
+        }
+
+    if name == "apply_cad_actions":
+        sc = BRIDGE.get_scene()
+        actions = list(args.get("actions") or [])
+        new_sc, log = ce.apply_actions(sc, actions)
+        synced = BRIDGE.push_scene(new_sc, note=str(args.get("note") or "MCP apply_cad_actions")[:80])
+        ver = ce.verify_scene_physics(new_sc)
+        return {
+            "synced_to_browser": synced,
+            "action_log": log,
+            "verification": {k: v for k, v in ver.items() if k != "trace"},
+            "elements_count": len(new_sc.get("elements") or []),
+        }
+
+    if name == "trace_and_audit":
+        sc = BRIDGE.get_scene()
+        ver = ce.verify_scene_physics(sc)
+        return {
+            "verification": {k: v for k, v in ver.items() if k != "trace"},
+            "hits": ver["trace"].get("hits") or [],
+        }
+
+    if name == "compute_focal_psf":
+        sc = BRIDGE.get_scene()
+        elems = sc.get("elements") or []
+        eid = args.get("element_id")
+        el = next((e for e in elems if e.get("id") == eid), None) if eid else None
+        if el is None:
+            el = next((e for e in elems if e.get("type") in ("lens", "focusing_mirror", "oap")), None)
+        if el is None:
+            return {"error": "No focusing optic (lens, focusing_mirror, or oap) in scene"}
+        tr = pe.trace_scene(sc)
+        hit = next((h for h in (tr.get("hits") or []) if h.get("element_id") == el.get("id")), {})
+        psf = pe.render_focal_psf_preview(hit, el)
+        return {"element_id": el.get("id"), "label": el.get("label"), "metrics": psf["metrics"]}
+
+    if name == "export_layout":
+        fmt = str(args.get("format") or "svg").lower()
+        sc = BRIDGE.get_scene()
+        tr = pe.trace_scene(sc)
+        if fmt == "svg":
+            content = exporters.export_publication_svg(sc, tr, theme=str(args.get("theme") or "paper"), include_profile=True)
+        elif fmt == "dxf":
+            content = exporters.export_dxf(sc, tr)
+        elif fmt == "bom":
+            content = exporters.export_bom_csv(tr, sc)
+        else:
+            return {"error": f"Unsupported format '{fmt}'"}
+        out_p = args.get("output_path")
+        if out_p:
+            Path(out_p).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_p).write_text(content, encoding="utf-8")
+            return {"format": fmt, "saved_to": str(out_p), "bytes": len(content.encode("utf-8"))}
+        return {"format": fmt, "bytes": len(content.encode("utf-8")), "preview": content[:2000]}
+
+    return {"error": f"Unknown tool '{name}'"}
+
+
+def dispatch_rpc(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            },
+        }
+    if method == "notifications/initialized":
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        tname = str(params.get("name") or "")
+        targs = params.get("arguments") or {}
+        try:
+            out = handle_tool_call(tname, targs)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}],
+                    "isError": "error" in out,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
+                    "isError": True,
+                },
+            }
+
+    if req_id is None:
+        return None
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def main() -> None:
+    """Line-delimited JSON-RPC 2.0 MCP stdio loop."""
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception as exc:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            continue
+        reply = dispatch_rpc(msg)
+        if reply is not None:
+            sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,951 @@
+#!/usr/bin/env python3
+"""
+OptiBench CAD v1.1 — Natural-Language Optical CAD Copilot Engine (copilot_engine.py)
+====================================================================================
+Translates natural-language optical bench instructions into structured, deterministic
+CAD mutations, executes `physics_engine.trace_scene` immediately to verify every change
+(reflection law, opaque rear-surface blocking, clear-aperture clipping, LIDT safety),
+and runs an automatic Physics Verification Repair Loop when using an LLM backend.
+
+Supported modes (zero external web/SDK dependencies; Python stdlib only):
+  1. "local"  : Zero-cost offline natural-language parser (works with no API key)
+  2. "openai" : Any OpenAI-compatible /chat/completions endpoint
+                (OpenAI API, local Ollama http://127.0.0.1:11434/v1, LM Studio, vLLM)
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import physics_engine as pe
+import presets as presets_mod
+
+DEFAULT_SPEC: Dict[str, Dict[str, Any]] = {
+    "laser_source":      {"dia": 40.0,  "ca": 25.0,  "thick": 60.0, "f": None,  "lidt": 99.0},
+    "flat_mirror":       {"dia": 50.8,  "ca": 45.0,  "thick": 9.5,  "f": None,  "lidt": 1.0},
+    "focusing_mirror":   {"dia": 50.8,  "ca": 45.0,  "thick": 10.0, "f": 500.0, "lidt": 1.0},
+    "oap":               {"dia": 76.2,  "ca": 70.0,  "thick": 16.0, "f": 250.0, "lidt": 1.0},
+    "deformable_mirror": {"dia": 50.0,  "ca": 44.0,  "thick": 14.0, "f": None,  "lidt": 0.8},
+    "lens":              {"dia": 50.8,  "ca": 45.0,  "thick": 8.0,  "f": 200.0, "lidt": 1.5},
+    "beamsplitter":      {"dia": 50.8,  "ca": 45.0,  "thick": 6.0,  "f": None,  "lidt": 0.8},
+    "filter":            {"dia": 50.8,  "ca": 45.0,  "thick": 5.0,  "f": None,  "lidt": 0.6},
+    "aperture":          {"dia": 50.8,  "ca": 25.0,  "thick": 4.0,  "f": None,  "lidt": 5.0},
+    "camera":            {"dia": 36.0,  "ca": 24.0,  "thick": 22.0, "f": None,  "lidt": 0.1},
+    "target":            {"dia": 40.0,  "ca": 35.0,  "thick": 16.0, "f": None,  "lidt": 999.0},
+    "chamber":           {"dia": 300.0, "ca": 300.0, "thick": 4.0,  "f": None,  "lidt": 99.0},
+}
+
+TYPE_ALIASES: Dict[str, str] = {
+    "laser": "laser_source",
+    "source": "laser_source",
+    "laser_source": "laser_source",
+    "mirror": "flat_mirror",
+    "flat mirror": "flat_mirror",
+    "flat_mirror": "flat_mirror",
+    "concave mirror": "focusing_mirror",
+    "focusing mirror": "focusing_mirror",
+    "spherical mirror": "focusing_mirror",
+    "focusing_mirror": "focusing_mirror",
+    "oap": "oap",
+    "parabolic mirror": "oap",
+    "dm": "deformable_mirror",
+    "deformable mirror": "deformable_mirror",
+    "deformable_mirror": "deformable_mirror",
+    "lens": "lens",
+    "objective": "lens",
+    "bs": "beamsplitter",
+    "beamsplitter": "beamsplitter",
+    "beam splitter": "beamsplitter",
+    "splitter": "beamsplitter",
+    "filter": "filter",
+    "window": "filter",
+    "iris": "aperture",
+    "pinhole": "aperture",
+    "aperture": "aperture",
+    "camera": "camera",
+    "cmos": "camera",
+    "sensor": "camera",
+    "wfs": "camera",
+    "target": "target",
+    "dump": "target",
+    "beam dump": "target",
+    "chamber": "chamber",
+    "vacuum chamber": "chamber",
+}
+
+
+def _f(val: Any, default: float) -> float:
+    """Safely convert JSON values to float, ignoring None or empty strings."""
+    if val is None or val == "":
+        return float(default)
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _find_element(elements: List[Dict[str, Any]], query: str) -> Optional[Dict[str, Any]]:
+    q = (query or "").strip().lower()
+    if not q:
+        return None
+    # 1. Exact ID match
+    for el in elements:
+        if str(el.get("id", "")).lower() == q:
+            return el
+    # 2. Exact label match
+    for el in elements:
+        if str(el.get("label", "")).lower() == q:
+            return el
+    # 3. Substring on ID or label
+    for el in elements:
+        if q in str(el.get("id", "")).lower() or q in str(el.get("label", "")).lower():
+            return el
+    # 4. Type alias match (first matching element)
+    alias_t = TYPE_ALIASES.get(q)
+    if alias_t:
+        for el in elements:
+            if el.get("type") == alias_t:
+                return el
+    return None
+
+
+def _unique_id(elements: List[Dict[str, Any]], prefix: str) -> str:
+    used = {str(e.get("id", "")) for e in elements}
+    idx = 1
+    while f"{prefix}_{idx}" in used:
+        idx += 1
+    return f"{prefix}_{idx}"
+
+
+def _incoming_dir_at_element(scene: Dict[str, Any], element_id: str) -> float:
+    """Return exact incoming ray direction (deg) at `element_id` from live trace."""
+    elems = scene.get("elements") or []
+    target_el = next((e for e in elems if e.get("id") == element_id), None)
+    trace = pe.trace_scene(scene)
+    segs = trace.get("segments") or []
+    hits = trace.get("hits") or []
+
+    # 1. Match exact first hit point of this element against segment endpoints (x2, y2)
+    el_hit = next((h for h in hits if h.get("element_id") == element_id and h.get("branch") == "main"), None)
+    if el_hit is None:
+        el_hit = next((h for h in hits if h.get("element_id") == element_id), None)
+    if el_hit is not None:
+        hx, hy = _f(el_hit.get("x"), 0.0), _f(el_hit.get("y"), 0.0)
+        best_seg = None
+        best_dist = 1e9
+        for seg in segs:
+            d = math.hypot(_f(seg.get("x2"), 0.0) - hx, _f(seg.get("y2"), 0.0) - hy)
+            if d < best_dist:
+                best_dist = d
+                best_seg = seg
+        if best_seg is not None and best_dist < 1.0:
+            if best_seg.get("dir_deg") is not None:
+                return pe.normalize_angle_deg(_f(best_seg.get("dir_deg"), 0.0))
+            dx = _f(best_seg.get("x2"), 0.0) - _f(best_seg.get("x1"), 0.0)
+            dy = _f(best_seg.get("y2"), 0.0) - _f(best_seg.get("y1"), 0.0)
+            if math.hypot(dx, dy) > 1e-6:
+                return pe.normalize_angle_deg(math.degrees(math.atan2(dy, dx)))
+
+    # 2. Match by target_label on segments
+    if target_el is not None:
+        lbl = str(target_el.get("label") or "")
+        for seg in segs:
+            if lbl and seg.get("target_label") == lbl and seg.get("dir_deg") is not None:
+                return pe.normalize_angle_deg(_f(seg.get("dir_deg"), 0.0))
+
+    # 3. Fallback to laser source direction
+    src = next((e for e in elems if e.get("type") == "laser_source"), None)
+    return _f(src.get("angle_deg"), 0.0) if src else 0.0
+
+
+def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
+    """Run exact ray-trace & Gaussian ABCD audit and return pass/issue report including missed detectors."""
+    trace = pe.trace_scene(scene)
+    hits = trace.get("hits") or []
+    summary = trace.get("summary") or {}
+    elems = scene.get("elements") or []
+    hit_ids = {str(h.get("element_id") or "") for h in hits}
+
+    issues: List[str] = []
+    optical_dangers = 0
+    for h in hits:
+        st = h.get("status", "OK")
+        et = h.get("type", "")
+        lbl = h.get("label") or h.get("element_id")
+        if st == "BLOCKED":
+            issues.append(f"BLOCKED rear-side hit on '{lbl}' ({h.get('element_id')}) — rotate normal by 180 deg.")
+        elif st == "DANGER" and et != "target":
+            optical_dangers += 1
+            issues.append(
+                f"DANGER LIDT exceeded on '{lbl}' ({h.get('element_id')}): "
+                f"{h.get('peak_fluence_j_cm2', 0):.3g} J/cm^2 ({h.get('lidt_pct', 0):.1f}% of LIDT)."
+            )
+        elif st == "WARN":
+            notes = "; ".join(h.get("notes") or [])
+            issues.append(f"WARN on '{lbl}' ({h.get('element_id')}): {notes}")
+
+    # Detect retro-reflection (ray bouncing back onto an already-visited optic on the same branch)
+    seen_by_branch: Dict[str, List[str]] = {}
+    retro_source_mirrors: List[str] = []
+    for h in hits:
+        br = str(h.get("branch") or "main")
+        eid = str(h.get("element_id") or "")
+        seq = seen_by_branch.setdefault(br, [])
+        if eid and eid in seq:
+            prev_id = seq[-1] if seq else ""
+            if prev_id and prev_id != eid and prev_id not in retro_source_mirrors:
+                retro_source_mirrors.append(prev_id)
+                issues.append(
+                    f"RETRO-REFLECTION detected: beam bounced from '{prev_id}' back onto already-visited '{eid}' — check angle of '{prev_id}' with auto_aim."
+                )
+        elif eid:
+            seq.append(eid)
+
+    # Detect unhit detectors (camera / target) and unhit inline optics (missed beam alignment!)
+    unhit_detectors: List[str] = []
+    unhit_optics: List[str] = []
+    has_source = any(e.get("type") == "laser_source" for e in elems)
+    if has_source:
+        for el in elems:
+            eid = str(el.get("id") or "")
+            et = str(el.get("type") or "")
+            lbl = str(el.get("label") or eid)
+            if eid in hit_ids:
+                continue
+            if et in ("camera", "target"):
+                unhit_detectors.append(eid)
+                issues.append(f"MISSED detector '{lbl}' ({eid}) received 0 rays — check upstream mirror angles with auto_aim.")
+            elif et in ("lens", "aperture", "beamsplitter", "oap", "focusing_mirror", "flat_mirror", "deformable_mirror"):
+                unhit_optics.append(eid)
+                issues.append(f"MISSED optic '{lbl}' ({eid}) received 0 rays.")
+
+    passed = (
+        int(summary.get("blocked_count", 0)) == 0
+        and optical_dangers == 0
+        and len(unhit_detectors) == 0
+    )
+    return {
+        "passed": passed,
+        "blocked_count": int(summary.get("blocked_count", 0)),
+        "optical_danger_count": optical_dangers,
+        "warnings_count": int(summary.get("warnings_count", 0)),
+        "unhit_detectors": unhit_detectors,
+        "unhit_optics": unhit_optics,
+        "retro_mirrors": retro_source_mirrors,
+        "total_opl_mm": summary.get("total_opl_mm", 0.0),
+        "min_waist_um": summary.get("min_waist_um", 0.0),
+        "max_intensity_w_cm2": summary.get("max_intensity_w_cm2", 0.0),
+        "max_a0": summary.get("max_a0", 0.0),
+        "issues": issues,
+        "trace": trace,
+    }
+
+
+def _build_contextual_options(scene: Dict[str, Any], ver: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build helpful clickable engineering choices whenever issues or clear refinements exist."""
+    opts: List[Dict[str, Any]] = []
+    elems = scene.get("elements") or []
+    hits = ver.get("trace", {}).get("hits") or []
+
+    # 1. If a mirror is hit and downstream detectors are missed, offer one-click auto-aim
+    #    on the farthest forward-path mirror (never a retro-reflected return bounce!).
+    if ver.get("unhit_detectors"):
+        unique_hit_mirrors: List[str] = []
+        seen_ids: set[str] = set()
+        for h in hits:
+            eid = str(h.get("element_id") or "")
+            if not eid:
+                continue
+            if eid in seen_ids:
+                break  # stop before retro-reflected return bounces
+            seen_ids.add(eid)
+            if h.get("type") in pe.REFLECTIVE_TYPES:
+                unique_hit_mirrors.append(eid)
+
+        retro_mirrors = ver.get("retro_mirrors") or []
+        missed_targets = ver.get("unhit_optics", []) + ver.get("unhit_detectors", [])
+        target_mirror = retro_mirrors[0] if retro_mirrors else (unique_hit_mirrors[-1] if unique_hit_mirrors else "")
+        if target_mirror and missed_targets:
+            next_t = missed_targets[0]
+            opts.append({
+                "label": f"Auto-aim '{target_mirror}' -> '{next_t}'",
+                "actions": [{"op": "auto_aim", "mirror": target_mirror, "aim_at": next_t}],
+            })
+            opts.append({
+                "label": "Explain misalignment & suggest 2 layout options",
+                "prompt": f"Explain why '{next_t}' is missed after '{target_mirror}' and give me 2-3 clickable design options before making further changes.",
+            })
+
+    if ver.get("blocked_count", 0) > 0 or ver.get("optical_danger_count", 0) > 0 or ver.get("warnings_count", 0) > 0:
+        opts.append({
+            "label": "Auto-fix safety / LIDT / blocked optics",
+            "actions": [{"op": "fix_safety"}],
+        })
+
+    if not opts and any(e.get("type") in ("lens", "focusing_mirror", "oap") for e in elems):
+        opts.append({"label": "Audit 2D FFT focal PSF & LIDT safety", "prompt": "check safety"})
+        opts.append({
+            "label": "Suggest compact layout or beam-size options",
+            "prompt": "Explain current beam waist and footprint trade-offs and propose 2-3 clickable optimization options without modifying the bench yet.",
+        })
+    return opts[:3]
+
+
+def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[str]]:
+    """Deterministically apply a list of structured CAD actions to a deep-copied scene."""
+    sc = copy.deepcopy(scene)
+    sc.setdefault("table", {"width_mm": 1200.0, "height_mm": 600.0, "grid_mm": 25.0})
+    sc.setdefault("elements", [])
+    log: List[str] = []
+
+    for act in actions:
+        if not isinstance(act, dict):
+            continue
+        op = str(act.get("op") or act.get("action") or "").strip().lower()
+        elems = sc["elements"]
+
+        if op == "load_preset":
+            q = str(act.get("preset") or act.get("id") or "").strip().lower()
+            all_p = presets_mod.list_presets()
+            chosen = None
+            for p in all_p:
+                if q in p["id"].lower() or q in p["name"].lower():
+                    chosen = p
+                    break
+            if chosen is None and all_p:
+                if "4f" in q or "relay" in q or "filter" in q:
+                    chosen = all_p[0]
+                elif "oap" in q or "ultra" in q or "parab" in q:
+                    chosen = all_p[1]
+                elif "mach" in q or "interfer" in q or "mz" in q:
+                    chosen = all_p[2]
+                elif "ao" in q or "adapt" in q or "dm" in q:
+                    chosen = all_p[3]
+            if chosen is not None:
+                sc = copy.deepcopy(chosen)
+                log.append(f"Loaded preset '{chosen['name']}'")
+            else:
+                log.append(f"Preset '{q}' not found")
+
+        elif op == "set_table":
+            tbl = sc["table"]
+            if "width_mm" in act:
+                tbl["width_mm"] = max(200.0, float(act["width_mm"]))
+            if "height_mm" in act:
+                tbl["height_mm"] = max(200.0, float(act["height_mm"]))
+            if "grid_mm" in act:
+                tbl["grid_mm"] = max(5.0, float(act["grid_mm"]))
+            log.append(f"Table set to {tbl['width_mm']:g} x {tbl['height_mm']:g} mm (grid {tbl['grid_mm']:g} mm)")
+
+        elif op == "set_laser":
+            src = next((e for e in elems if e.get("type") == "laser_source"), None)
+            if src is None:
+                log.append("No laser_source element found in scene")
+                continue
+            p = src.setdefault("params", {})
+            changed = []
+            if act.get("power_mw") is not None:
+                pw_mw = max(_f(act.get("power_mw"), 1.0), 1e-6)
+                p["power_mw"] = pw_mw
+                p["cw"] = True
+                p["rep_hz"] = 1000.0
+                p["pulse_fs"] = 1.0e9
+                p["energy_mj"] = pw_mw * 1e-3
+                changed.append(f"CW power={pw_mw:g} mW")
+            for k in ("wavelength_nm", "energy_mj", "pulse_fs", "w0_mm", "z0_mm", "m2", "rep_hz"):
+                if k in act and act[k] is not None:
+                    p[k] = _f(act[k], p.get(k, 1.0) or 1.0)
+                    changed.append(f"{k}={p[k]:g}")
+            if "angle_deg" in act and act["angle_deg"] is not None:
+                src["angle_deg"] = pe.normalize_angle_deg(_f(act["angle_deg"], 0.0))
+                changed.append(f"angle={src['angle_deg']:g} deg")
+            if act.get("label"):
+                src["label"] = str(act["label"])
+                changed.append(f"label='{src['label']}'")
+            if act.get("part_hint"):
+                p["part_hint"] = str(act["part_hint"])
+                changed.append(f"part='{p['part_hint']}'")
+            if isinstance(act.get("params"), dict):
+                for pk, pv in act["params"].items():
+                    if pv is None:
+                        continue
+                    p[pk] = pv
+                    changed.append(f"{pk}={pv}")
+            log.append(f"Updated laser '{src['id']}': {', '.join(changed) or 'no changes'}")
+
+        elif op == "add_element":
+            raw_t = str(act.get("type") or "flat_mirror").strip().lower()
+            etype = TYPE_ALIASES.get(raw_t, raw_t)
+            if etype not in DEFAULT_SPEC:
+                log.append(f"Unknown element type '{raw_t}'")
+                continue
+            spec = DEFAULT_SPEC[etype]
+            eid = str(act.get("id") or _unique_id(elems, etype[:4]))
+            tbl = sc["table"]
+            x = _f(act.get("x"), tbl["width_mm"] * 0.5)
+            y = _f(act.get("y"), tbl["height_mm"] * 0.5)
+            ang = _f(act.get("angle_deg"), 135.0 if etype in pe.REFLECTIVE_TYPES else 0.0)
+            fl_raw = act.get("focal_length_mm") if act.get("focal_length_mm") is not None else spec["f"]
+            fl = _f(fl_raw, 0.0) if fl_raw is not None else None
+            params = {k: v for k, v in (act.get("params") or {}).items() if v is not None}
+            if etype == "beamsplitter":
+                r_pct = _f(params.get("R_pct") if params.get("R_pct") is not None else act.get("R_pct"), 50.0)
+                params["R_pct"] = r_pct
+                params["T_pct"] = _f(params.get("T_pct"), max(0.0, 100.0 - r_pct))
+            elif etype == "oap":
+                params.setdefault("efl_mm", fl or 250.0)
+                params.setdefault("oaa_deg", 90.0)
+                params.setdefault("deflect_sign", -1)
+            el = {
+                "id": eid,
+                "type": etype,
+                "label": str(act.get("label") or f"{etype.replace('_', ' ').title()} ({eid})"),
+                "x": round(x, 3),
+                "y": round(y, 3),
+                "angle_deg": round(pe.normalize_angle_deg(ang), 3),
+                "diameter_mm": _f(act.get("diameter_mm"), spec["dia"]),
+                "clear_aperture_mm": _f(act.get("clear_aperture_mm"), spec["ca"]),
+                "thickness_mm": _f(act.get("thickness_mm"), spec["thick"]),
+                "focal_length_mm": fl,
+                "lidt_j_cm2": _f(act.get("lidt_j_cm2"), spec["lidt"]),
+                "params": params,
+            }
+            elems.append(el)
+            log.append(f"Added {etype} '{el['label']}' (id={eid}) at ({el['x']:g}, {el['y']:g}) mm")
+
+        elif op == "update_element":
+            target_q = str(act.get("target") or act.get("id") or "")
+            el = _find_element(elems, target_q)
+            if el is None:
+                log.append(f"Element '{target_q}' not found")
+                continue
+            changed = []
+            for k in ("x", "y", "angle_deg", "diameter_mm", "clear_aperture_mm", "thickness_mm", "focal_length_mm", "lidt_j_cm2"):
+                if k in act and act[k] is not None:
+                    val = _f(act[k], el.get(k) or 0.0)
+                    if k == "angle_deg":
+                        val = pe.normalize_angle_deg(val)
+                    el[k] = round(val, 4)
+                    changed.append(f"{k}={el[k]:g}")
+            if act.get("dx") is not None:
+                el["x"] = round(_f(el.get("x"), 0.0) + _f(act["dx"], 0.0), 4)
+                changed.append(f"x={el['x']:g}")
+            if act.get("dy") is not None:
+                el["y"] = round(_f(el.get("y"), 0.0) + _f(act["dy"], 0.0), 4)
+                changed.append(f"y={el['y']:g}")
+            if act.get("label"):
+                el["label"] = str(act["label"])
+                changed.append(f"label='{el['label']}'")
+            if isinstance(act.get("params"), dict):
+                p = el.setdefault("params", {})
+                for pk, pv in act["params"].items():
+                    if pv is None:
+                        if pk == "pulse_fs":
+                            p[pk] = 1.0e9
+                            changed.append("pulse_fs=1e9 (CW)")
+                        continue
+                    p[pk] = pv
+                    changed.append(f"{pk}={pv}")
+            log.append(f"Updated '{el['id']}': {', '.join(changed) or 'no changes'}")
+
+        elif op == "flip_normal":
+            el = _find_element(elems, str(act.get("target") or act.get("id") or ""))
+            if el is None:
+                log.append("Target element not found for flip_normal")
+                continue
+            el["angle_deg"] = round(pe.normalize_angle_deg(float(el.get("angle_deg", 0.0)) + 180.0), 3)
+            log.append(f"Flipped '{el['id']}' normal to {el['angle_deg']:g} deg")
+
+        elif op == "auto_aim":
+            src_el = _find_element(elems, str(act.get("mirror") or act.get("target") or act.get("id") or ""))
+            dst_el = _find_element(elems, str(act.get("aim_at") or act.get("to") or ""))
+            if src_el is None or dst_el is None:
+                log.append("auto_aim requires valid 'mirror' and 'aim_at' elements")
+                continue
+            inc = _incoming_dir_at_element(sc, src_el["id"])
+            new_ang = pe.compute_auto_aim_angle(inc, float(src_el["x"]), float(src_el["y"]), float(dst_el["x"]), float(dst_el["y"]))
+            src_el["angle_deg"] = round(new_ang, 3)
+            log.append(f"Auto-aimed '{src_el['id']}' -> '{dst_el['id']}' (angle={src_el['angle_deg']:g} deg)")
+
+        elif op == "delete_element":
+            el = _find_element(elems, str(act.get("target") or act.get("id") or ""))
+            if el is None:
+                log.append("Target element not found for deletion")
+                continue
+            elems[:] = [e for e in elems if e.get("id") != el.get("id")]
+            log.append(f"Deleted element '{el['id']}' ({el.get('label', '')})")
+
+        elif op == "fix_safety":
+            ver = verify_scene_physics(sc)
+            fixed = 0
+            for h in ver["trace"].get("hits") or []:
+                el = _find_element(elems, str(h.get("element_id") or ""))
+                if el is None:
+                    continue
+                if h.get("status") == "BLOCKED":
+                    el["angle_deg"] = round(pe.normalize_angle_deg(float(el.get("angle_deg", 0.0)) + 180.0), 3)
+                    log.append(f"Auto-fixed BLOCKED rear hit on '{el['id']}' by flipping normal +180 deg")
+                    fixed += 1
+                elif h.get("status") == "WARN" and float(h.get("ca_fill_pct", 0.0)) > 85.0:
+                    need_ca = round(float(h.get("beam_dia_mm", 20.0)) * 1.45, 1)
+                    el["clear_aperture_mm"] = max(float(el.get("clear_aperture_mm", 25.0)), need_ca)
+                    el["diameter_mm"] = max(float(el.get("diameter_mm", 30.0)), round(need_ca + 6.0, 1))
+                    log.append(f"Auto-widened '{el['id']}' clear aperture to {el['clear_aperture_mm']:g} mm")
+                    fixed += 1
+                elif h.get("status") == "DANGER" and el.get("type") != "target":
+                    req_lidt = round(float(h.get("peak_fluence_j_cm2", 1.0)) * 2.0, 3)
+                    el["lidt_j_cm2"] = max(float(el.get("lidt_j_cm2", 1.0)), req_lidt)
+                    log.append(f"Raised LIDT spec on '{el['id']}' to {el['lidt_j_cm2']:g} J/cm^2 (2x safety margin)")
+                    fixed += 1
+            if fixed == 0:
+                log.append("Safety check passed: no optical BLOCKED, clipping, or LIDT violations to fix")
+
+    return sc, log
+
+
+def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str]:
+    """
+    Zero-cost deterministic English natural-language command parser so users can
+    interact with OptiBench CAD immediately with no API key.
+    """
+    text = (prompt or "").strip()
+    low = text.lower()
+    actions: List[Dict[str, Any]] = []
+
+    if not text or low in ("help", "?"):
+        return [], (
+            "Available offline commands:\n"
+            "• load preset <4f | oap | mach-zehnder | ao>\n"
+            "• set wavelength <nm> nm | set energy <mJ> mJ | set pulse <fs> fs | set waist <mm> mm\n"
+            "• add <lens|flat_mirror|oap|beamsplitter|camera|aperture|filter> at <x>,<y> [f=<mm>]\n"
+            "• move <id/label> to <x>,<y> | rotate <id/label> to <deg> | flip <id/label>\n"
+            "• set <id/label> f=<mm> / defocus=<rad> / astig=<rad> / coma=<rad> / spherical=<rad>\n"
+            "• auto-aim <mirror> to <target> | delete <id/label>\n"
+            "• check safety | fix safety"
+        )
+
+    # 1. Preset switching
+    m_pre = re.search(r"\b(?:load|switch|open)\s+(?:preset\s+)?(4f|relay|oap|ultrafast|mach[\s-]*zehnder|mz|interferometer|ao|adaptive)", low)
+    if m_pre:
+        actions.append({"op": "load_preset", "preset": m_pre.group(1)})
+        return actions, f"Switching to preset matching '{m_pre.group(1)}'."
+
+    # 2. Check / fix safety
+    if re.search(r"\bfix\s+(?:safety|lidt|clipping|blocked|all)\b", low):
+        actions.append({"op": "fix_safety"})
+        return actions, "Running automated optical safety remediation."
+    if re.search(r"\b(?:check|audit|inspect)\s+(?:safety|lidt|beam|scene)\b", low):
+        return [], "Running live physics and LIDT safety audit on current scene."
+
+    # 3. Laser source parameters (can combine multiple in one prompt!)
+    laser_act: Dict[str, Any] = {"op": "set_laser"}
+    for key, pat in [
+        ("wavelength_nm", r"(?:wavelength|lambda)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:nm)?"),
+        ("energy_mj", r"(?:energy|pulse energy)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9eE+-]+)?)\s*(?:mj)?"),
+        ("pulse_fs", r"(?:pulse(?:\s+duration)?|tau)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9eE+-]+)?)\s*(?:fs)?"),
+        ("w0_mm", r"(?:waist|w0|beam radius)\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:mm)?"),
+        ("m2", r"\bm\^?2\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)"),
+    ]:
+        m = re.search(pat, low)
+        if m:
+            laser_act[key] = float(m.group(1))
+    if len(laser_act) > 1:
+        actions.append(laser_act)
+
+    # 4. Auto-aim
+    m_aim = re.search(r"auto[\s-]*aim\s+([a-z0-9_\-]+)\s+(?:to|at|->)\s+([a-z0-9_\-]+)", low)
+    if m_aim:
+        actions.append({"op": "auto_aim", "mirror": m_aim.group(1), "aim_at": m_aim.group(2)})
+
+    # 5. Flip normal
+    m_flip = re.search(r"\bflip\s+([a-z0-9_\-]+)", low)
+    if m_flip:
+        actions.append({"op": "flip_normal", "target": m_flip.group(1)})
+
+    # 6. Delete element
+    m_del = re.search(r"\b(?:delete|remove)\s+([a-z0-9_\-]+)", low)
+    if m_del:
+        actions.append({"op": "delete_element", "target": m_del.group(1)})
+
+    # 7. Add element
+    m_add = re.search(
+        r"\b(?:add|insert|place)\s+(?:a\s+|an\s+)?(flat[\s_]*mirror|focusing[\s_]*mirror|concave[\s_]*mirror|deformable[\s_]*mirror|beam[\s_]*splitter|beamsplitter|oap|lens|mirror|dm|bs|filter|window|aperture|iris|pinhole|camera|cmos|target|chamber)\b",
+        low,
+    )
+    if m_add:
+        act: Dict[str, Any] = {"op": "add_element", "type": m_add.group(1).replace("  ", " ")}
+        m_xy = re.search(r"\bat\s*\(?\s*([0-9]+(?:\.[0-9]+)?)\s*[, ]\s*([0-9]+(?:\.[0-9]+)?)\s*\)?", low)
+        if m_xy:
+            act["x"] = float(m_xy.group(1))
+            act["y"] = float(m_xy.group(2))
+        m_f = re.search(r"\b(?:f|efl|focal)\s*(?:=|:)?\s*([+-]?[0-9]+(?:\.[0-9]+)?)", low)
+        if m_f:
+            act["focal_length_mm"] = float(m_f.group(1))
+        m_ang = re.search(r"\b(?:angle|rot(?:ate)?)\s*(?:=|:)?\s*([+-]?[0-9]+(?:\.[0-9]+)?)", low)
+        if m_ang:
+            act["angle_deg"] = float(m_ang.group(1))
+        m_r = re.search(r"\br\s*=\s*([0-9]+(?:\.[0-9]+)?)", low)
+        if m_r:
+            act["R_pct"] = float(m_r.group(1))
+        actions.append(act)
+
+    # 8. Move or rotate existing element
+    m_mv = re.search(r"\bmove\s+([a-z0-9_\-]+)\s+to\s*\(?\s*([0-9]+(?:\.[0-9]+)?)\s*[, ]\s*([0-9]+(?:\.[0-9]+)?)\s*\)?", low)
+    if m_mv:
+        actions.append({"op": "update_element", "target": m_mv.group(1), "x": float(m_mv.group(2)), "y": float(m_mv.group(3))})
+
+    m_rot = re.search(r"\brotate\s+([a-z0-9_\-]+)\s+to\s*([+-]?[0-9]+(?:\.[0-9]+)?)", low)
+    if m_rot:
+        actions.append({"op": "update_element", "target": m_rot.group(1), "angle_deg": float(m_rot.group(2))})
+
+    # 9. Update element parameters (f, defocus, astig, coma, spherical, dia, ca, lidt)
+    m_set_el = re.search(r"\bset\s+([a-z0-9_\-]+)\s+(.+)$", low)
+    if m_set_el and m_set_el.group(1) not in ("wavelength", "lambda", "energy", "pulse", "waist", "w0", "m2", "table"):
+        tgt = m_set_el.group(1)
+        rest = m_set_el.group(2)
+        upd: Dict[str, Any] = {"op": "update_element", "target": tgt}
+        p_upd: Dict[str, Any] = {}
+        for k, pat in [
+            ("focal_length_mm", r"\b(?:f|efl)\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
+            ("diameter_mm", r"\bdia(?:meter)?\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("clear_aperture_mm", r"\bca\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
+            ("lidt_j_cm2", r"\blidt\s*=\s*([0-9]+(?:\.[0-9]+)?)"),
+        ]:
+            mm = re.search(pat, rest)
+            if mm:
+                upd[k] = float(mm.group(1))
+        for pk, pat in [
+            ("defocus_rad", r"\bdefocus\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
+            ("astig_rad", r"\bastig(?:matism)?\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
+            ("coma_rad", r"\bcoma\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
+            ("spherical_rad", r"\bspherical\s*=\s*([+-]?[0-9]+(?:\.[0-9]+)?)"),
+        ]:
+            mm = re.search(pat, rest)
+            if mm:
+                p_upd[pk] = float(mm.group(1))
+        if p_upd:
+            upd["params"] = p_upd
+        if len(upd) > 2:
+            actions.append(upd)
+
+    if not actions:
+        return [], (
+            "Built-in rule parser did not recognize this free-form instruction. "
+            "Type 'help' for built-in syntax, or switch to 'CODEX CLI' / 'OPENAI / OLLAMA' mode "
+            "for full free-form natural language optical design."
+        )
+    return actions, f"Parsed {len(actions)} optical CAD action(s) in built-in mode."
+
+
+LLM_SYSTEM_PROMPT = """You are the OptiBench CAD Physics-Aware Optical Design Copilot.
+You receive the current optical table Scene JSON, its live ray-trace & LIDT safety summary, and a user instruction (in any language).
+Respond ONLY with a valid JSON object matching this exact schema (no markdown fences):
+{
+  "explanation": "Clear 2-3 sentence explanation (in the user's language) summarizing the current optical situation, what changed (or key engineering trade-offs), and what the user can choose next.",
+  "actions": [
+    {"op": "load_preset", "preset": "4f|oap|mach|ao"},
+    {"op": "set_table", "width_mm": 1200, "height_mm": 600, "grid_mm": 25},
+    {"op": "set_laser", "wavelength_nm": 800, "power_mw": 1.2, "w0_mm": 1.5, "m2": 1.1, "label": "...", "part_hint": "..."},
+    {"op": "add_element", "id": "lens_1", "type": "lens", "label": "Relay L1", "x": 500, "y": 400, "angle_deg": 0, "focal_length_mm": 200},
+    {"op": "update_element", "target": "m1_fold", "x": 350, "y": 150, "focal_length_mm": 300, "params": {"defocus_rad": 0.0}},
+    {"op": "auto_aim", "mirror": "m1_fold", "aim_at": "m2_fold"},
+    {"op": "flip_normal", "target": "m1_fold"},
+    {"op": "delete_element", "target": "pinhole_sf"},
+    {"op": "fix_safety"}
+  ],
+  "options": [
+    {"label": "Short clickable option 1 (in user's language)", "prompt": "Concrete follow-up instruction if clicked"},
+    {"label": "Short clickable option 2 (in user's language)", "prompt": "Alternative design trade-off if clicked"}
+  ]
+}
+Coordinate rules: (0,0) mm is top-left, +x right, +y down, angle_deg clockwise from +x.
+For reflective optics (flat_mirror, focusing_mirror, oap, deformable_mirror), angle_deg is the outward FRONT coating normal; rear-side incidence is BLOCKED. Always call `auto_aim` in upstream-to-downstream order after moving mirrors!
+Never emit null for numeric parameters. For CW lasers (e.g. diode or He-Ne), pass `power_mw` (or `pulse_fs: 1e9`, `rep_hz: 1000`, `energy_mj = power_mw * 1e-3`) and optionally update `label` and `part_hint`.
+UX rule: Always explain the optical situation and trade-offs concisely, and ALWAYS include 2-3 helpful clickable `options` (alternatives or logical next refinements). If the user asks an open-ended or ambiguous design question (e.g. "how should I fix this?" or "make it more compact" with major trade-offs), you may either apply the safest layout plus 2-3 alternative `options`, or set `"actions": []` and present 2-3 clickable `options` for the user to choose."""
+
+
+def _call_openai_compat(
+    messages: List[Dict[str, str]],
+    base_url: str,
+    model: str,
+    api_key: str,
+    timeout_s: int = 45,
+) -> Dict[str, Any]:
+    url = base_url.rstrip("/") + "/chat/completions"
+    body = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.15,
+        "response_format": {"type": "json_object"},
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = data["choices"][0]["message"]["content"]
+    # Strip optional code fences if model ignored response_format
+    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.S)
+    return json.loads(content)
+
+
+def find_codex_command() -> Optional[List[str]]:
+    """Locate local Codex CLI generically across Windows/macOS/Linux (zero hardcoded paths)."""
+    override = os.environ.get("OPTIBENCH_CODEX_BIN", "").strip()
+    if override and os.path.exists(override):
+        cand = override
+    else:
+        cand = shutil.which("codex.exe") or shutil.which("codex.cmd") or shutil.which("codex")
+        if not cand and os.name == "nt":
+            # Also check PATH entries for codex.ps1 on Windows
+            for d in os.environ.get("PATH", "").split(os.pathsep):
+                p = os.path.join(d.strip(), "codex.ps1")
+                if d.strip() and os.path.isfile(p):
+                    cand = p
+                    break
+    if not cand:
+        return None
+    if cand.lower().endswith(".ps1"):
+        return ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", cand]
+    return [cand]
+
+
+def _call_codex_cli(
+    messages: List[Dict[str, str]],
+    model: str = "",
+    reasoning_effort: str = "low",
+    timeout_s: int = 90,
+) -> Dict[str, Any]:
+    """Invoke the user's locally authenticated Codex CLI in read-only ephemeral mode."""
+    base_cmd = find_codex_command()
+    if not base_cmd:
+        raise RuntimeError("Codex CLI ('codex') was not found on PATH.")
+
+    transcript_parts = []
+    for m in messages:
+        transcript_parts.append(f"[{m['role'].upper()}]\n{m['content']}")
+    full_prompt = (
+        "\n\n".join(transcript_parts)
+        + "\n\nIMPORTANT: Do NOT run any shell commands or read files. Return ONLY the single valid JSON object."
+    )
+
+    with tempfile.NamedTemporaryFile(prefix="optibench_codex_", suffix=".txt", delete=False) as tf:
+        out_path = tf.name
+
+    try:
+        cmd = base_cmd + [
+            "exec",
+            "-s", "read-only",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "-c", f'model_reasoning_effort="{reasoning_effort}"',
+            "-o", out_path,
+        ]
+        if model.strip():
+            cmd.extend(["-m", model.strip()])
+        cmd.append("-")
+
+        env = os.environ.copy()
+        for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+            env.pop(k, None)
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        proc = subprocess.run(
+            cmd,
+            input=full_prompt,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            env=env,
+            timeout=timeout_s,
+        )
+        raw = ""
+        if os.path.exists(out_path):
+            with open(out_path, "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read().strip()
+        if proc.returncode != 0 and not raw:
+            err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+            raise RuntimeError(f"Codex CLI error: {err_msg[:300]}")
+        # Extract JSON object cleanly even if wrapped in fences or prose
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S).strip()
+        m_obj = re.search(r"\{.*\}", cleaned, flags=re.S)
+        if not m_obj:
+            raise RuntimeError(f"Codex CLI did not return valid JSON: {cleaned[:240]}")
+        return json.loads(m_obj.group(0))
+    finally:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except OSError:
+            pass
+
+
+def run_copilot(
+    prompt: str,
+    scene: Dict[str, Any],
+    mode: str = "local",
+    llm_config: Optional[Dict[str, Any]] = None,
+    llm_caller: Optional[Callable[[List[Dict[str, str]]], Dict[str, Any]]] = None,
+    max_repair_rounds: int = 2,
+    direct_actions: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Execute a natural-language instruction (or direct clickable option actions)
+    against `scene` with automatic physics verification and interactive choices.
+    """
+    if direct_actions is not None:
+        new_scene, action_log = apply_actions(scene, direct_actions)
+        ver = verify_scene_physics(new_scene)
+        return {
+            "ok": True,
+            "mode": "option",
+            "explanation": prompt or "Applied selected option.",
+            "actions": direct_actions,
+            "action_log": action_log,
+            "options": _build_contextual_options(new_scene, ver),
+            "repair_rounds": 0,
+            "verification": {k: v for k, v in ver.items() if k != "trace"},
+            "scene": new_scene,
+            "trace": ver["trace"],
+        }
+
+    mode_norm = (mode or "local").strip().lower()
+    if mode_norm == "local":
+        actions, explanation = parse_offline_command(prompt, scene)
+        new_scene, action_log = apply_actions(scene, actions)
+        ver = verify_scene_physics(new_scene)
+        return {
+            "ok": True,
+            "mode": "local",
+            "explanation": explanation,
+            "actions": actions,
+            "action_log": action_log,
+            "options": _build_contextual_options(new_scene, ver),
+            "repair_rounds": 0,
+            "verification": {k: v for k, v in ver.items() if k != "trace"},
+            "scene": new_scene,
+            "trace": ver["trace"],
+        }
+
+    cfg = llm_config or {}
+    if mode_norm == "codex_cli":
+        model = str(cfg.get("model") or os.environ.get("OPTIBENCH_CODEX_MODEL") or "").strip()
+        effort = str(cfg.get("reasoning_effort") or "low").strip()
+        if llm_caller is None and find_codex_command() is None:
+            return {
+                "ok": False,
+                "mode": "codex_cli",
+                "error": "Local Codex CLI ('codex') not found on PATH. Install/sign in to Codex CLI or use BUILT-IN / OPENAI mode.",
+                "scene": scene,
+            }
+
+        def invoke(msgs: List[Dict[str, str]]) -> Dict[str, Any]:
+            if llm_caller is not None:
+                return llm_caller(msgs)
+            return _call_codex_cli(msgs, model=model, reasoning_effort=effort)
+    else:
+        base_url = str(cfg.get("base_url") or os.environ.get("OPTIBENCH_LLM_BASE_URL") or "https://api.openai.com/v1").strip()
+        model = str(cfg.get("model") or os.environ.get("OPTIBENCH_LLM_MODEL") or "gpt-4o-mini").strip()
+        api_key = str(cfg.get("api_key") or os.environ.get("OPTIBENCH_LLM_API_KEY") or "").strip()
+
+        if llm_caller is None and not api_key and "127.0.0.1" not in base_url and "localhost" not in base_url:
+            return {
+                "ok": False,
+                "mode": "openai",
+                "error": "No API key provided. Enter your API key (session-only), use a local Ollama URL (http://127.0.0.1:11434/v1), or switch to CODEX CLI / BUILT-IN mode.",
+                "scene": scene,
+            }
+
+        def invoke(msgs: List[Dict[str, str]]) -> Dict[str, Any]:
+            if llm_caller is not None:
+                return llm_caller(msgs)
+            return _call_openai_compat(msgs, base_url=base_url, model=model, api_key=api_key)
+
+    cur_scene = copy.deepcopy(scene)
+    cur_ver = verify_scene_physics(cur_scene)
+    compact_scene = {
+        "name": cur_scene.get("name"),
+        "table": cur_scene.get("table"),
+        "elements": cur_scene.get("elements"),
+    }
+    messages = [
+        {"role": "system", "content": LLM_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"CURRENT SCENE JSON:\n{json.dumps(compact_scene, ensure_ascii=False)}\n\n"
+                f"CURRENT PHYSICS AUDIT:\n{json.dumps({k: v for k, v in cur_ver.items() if k != 'trace'}, ensure_ascii=False)}\n\n"
+                f"USER INSTRUCTION:\n{prompt}"
+            ),
+        },
+    ]
+
+    all_actions: List[Dict[str, Any]] = []
+    all_logs: List[str] = []
+    options_out: List[Dict[str, Any]] = []
+    explanation = ""
+    repair_rounds = 0
+
+    try:
+        for attempt in range(max_repair_rounds + 1):
+            resp = invoke(messages)
+            explanation = str(resp.get("explanation") or explanation or "Applied optical layout updates.")
+            if isinstance(resp.get("options"), list):
+                options_out = [o for o in resp["options"] if isinstance(o, dict) and o.get("label")][:4]
+            step_actions = list(resp.get("actions") or [])
+            cur_scene, step_log = apply_actions(cur_scene, step_actions)
+            all_actions.extend(step_actions)
+            all_logs.extend(step_log)
+            cur_ver = verify_scene_physics(cur_scene)
+
+            if cur_ver["passed"] or attempt >= max_repair_rounds:
+                break
+
+            repair_rounds += 1
+            messages.append({"role": "assistant", "content": json.dumps(resp, ensure_ascii=False)})
+            messages.append({
+                "role": "user",
+                "content": (
+                    "PHYSICS VERIFICATION FAILED after your actions! Fix these exact issues immediately:\n"
+                    + "\n".join(f"- {iss}" for iss in cur_ver["issues"])
+                    + "\nReturn ONLY the corrective JSON actions (and updated options if helpful)."
+                ),
+            })
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        return {"ok": False, "mode": mode_norm, "error": f"LLM HTTP {exc.code}: {err_body}", "scene": scene}
+    except Exception as exc:
+        return {"ok": False, "mode": mode_norm, "error": f"Copilot call failed: {exc}", "scene": scene}
+
+    if not options_out:
+        options_out = _build_contextual_options(cur_scene, cur_ver)
+
+    return {
+        "ok": True,
+        "mode": mode_norm,
+        "explanation": explanation,
+        "actions": all_actions,
+        "action_log": all_logs,
+        "options": options_out,
+        "repair_rounds": repair_rounds,
+        "verification": {k: v for k, v in cur_ver.items() if k != "trace"},
+        "scene": cur_scene,
+        "trace": cur_ver["trace"],
+    }

@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "optibench-cad"
+version = "1.2.0"
+description = "Open-source browser-based optical table CAD with exact reflection, M^2 Gaussian ABCD beam propagation, 2D-FFT focal PSF analysis, physics-verified AI Copilot, free stdio MCP server, and SVG/PNG/DXF/BOM export."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["optics", "laser", "cad", "gaussian-beam", "ray-tracing", "psf", "dxf", "photonics", "mcp"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+  "numpy>=1.24.0",
+  "matplotlib>=3.7.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/beandoong-kr/optibench-cad"
+Repository = "https://github.com/beandoong-kr/optibench-cad"
+Issues = "https://github.com/beandoong-kr/optibench-cad/issues"
+
+[project.scripts]
+optibench-cad = "server:main"
+optibench-mcp = "mcp_server:main"
+
+[tool.setuptools]
+py-modules = ["physics_engine", "presets", "exporters", "copilot_engine", "mcp_server", "server"]

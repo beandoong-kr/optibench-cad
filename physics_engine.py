@@ -1,0 +1,1082 @@
+#!/usr/bin/env python3
+"""
+OptiBench CAD v1.0 — Optical Bench Physics Engine (physics_engine.py)
+
+Provides 2D metric optical-table ray tracing, M^2-embedded complex Gaussian
+q-parameter ABCD beam propagation, opaque back-surface blocking for reflective
+optics, off-axis spherical astigmatism (f_t = f cos theta, f_s = f / cos theta),
+off-axis parabolic (OAP) focusing, fluence / LIDT / clear-aperture safety
+auditing, peak focal intensity & normalized vector potential a_0 evaluation,
+and real-time (<0.05 s) 2D-FFT focal-plane PSF & Strehl ratio analysis.
+
+Coordinate convention:
+  - Origin (0, 0) mm at top-left of optical table; +x right, +y down.
+  - angle_deg measured clockwise from +x: u(a) = (cos a, sin a).
+  - For all reflective elements (flat_mirror, focusing_mirror, oap,
+    deformable_mirror), angle_deg is the outward front-surface normal n_hat.
+    The opposite (-n_hat) side is an opaque hatched substrate (0% transmission;
+    back-side incidence terminates with status='BLOCKED').
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import math
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+# Lazy-loaded matplotlib colormap / PIL or PNG encoder for <0.10 s 2D-FFT preview
+import zlib
+import struct
+
+REFLECTIVE_TYPES = {
+    "flat_mirror",
+    "focusing_mirror",
+    "oap",
+    "deformable_mirror",
+}
+
+SENSOR_STOP_TYPES = {
+    "camera",
+    "target",
+}
+
+PASSIVE_OVERLAY_TYPES = {
+    "chamber",
+}
+
+PART_HINTS = {
+    "laser_source": "Ultrafast / Diode Collimated Source",
+    "flat_mirror": "High-R Dielectric / Protected Metal Mirror",
+    "focusing_mirror": "Concave Spherical Focusing Mirror",
+    "oap": "Off-Axis Parabolic Focusing Mirror (OAP)",
+    "lens": "Singlet / Infinity-Corrected Objective",
+    "beamsplitter": "Plate / Pellicle Beamsplitter",
+    "deformable_mirror": "Continuous-Facesheet Piezo / Bimorph DM",
+    "camera": "12/16-Bit Scientific CMOS / Wavefront Sensor",
+    "target": "Interaction Target / High-Power Beam Dump",
+    "aperture": "Precision Iris / Hard Aperture Stop",
+    "filter": "Narrowband Interference Filter / Optical Isolator",
+    "chamber": "Aluminum High-Vacuum Target Chamber",
+}
+
+
+# ==============================================================================
+# Low-Level Vector & Pure-Python Fast PNG Encoder (Zero Matplotlib Overhead!)
+# ==============================================================================
+def _f(val: Any, default: float) -> float:
+    """Safely convert JSON values to float, treating None or empty strings as default."""
+    if val is None or val == "":
+        return float(default)
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def deg2vec(angle_deg: float) -> np.ndarray:
+    rad = math.radians(float(angle_deg))
+    return np.array([math.cos(rad), math.sin(rad)], dtype=np.float64)
+
+
+def vec2deg(v: np.ndarray) -> float:
+    ang = math.degrees(math.atan2(float(v[1]), float(v[0])))
+    return ang
+
+
+def normalize_angle_deg(angle_deg: float) -> float:
+    """Normalize angle to (-180, +180] degrees."""
+    a = (float(angle_deg) + 180.0) % 360.0 - 180.0
+    if a <= -180.0:
+        a += 360.0
+    return a
+
+
+def compute_auto_aim_angle(
+    incident_dir_deg: float,
+    mirror_x: float,
+    mirror_y: float,
+    target_x: float,
+    target_y: float,
+) -> float:
+    """
+    Compute exact outward front-surface normal angle_deg so an incoming beam
+    along incident_dir_deg reflects precisely onto (target_x, target_y).
+    """
+    k_in = deg2vec(incident_dir_deg)
+    dv = np.array([target_x - mirror_x, target_y - mirror_y], dtype=np.float64)
+    norm_dv = float(np.hypot(dv[0], dv[1]))
+    if norm_dv < 1e-9:
+        return normalize_angle_deg(incident_dir_deg + 180.0)
+    k_out = dv / norm_dv
+    bisector = k_out - k_in
+    nb = float(np.hypot(bisector[0], bisector[1]))
+    if nb < 1e-12:
+        # Grazing 0-deg deflection fallback: normal perpendicular to k_in
+        return normalize_angle_deg(incident_dir_deg - 90.0)
+    n_hat = bisector / nb
+    return normalize_angle_deg(vec2deg(n_hat))
+
+
+def _encode_rgb_png_bytes(rgb_uint8: np.ndarray) -> bytes:
+    """Encode an (H, W, 3) uint8 RGB array into valid PNG bytes in ~1 ms."""
+    h, w, c = rgb_uint8.shape
+    assert c == 3
+    # Prepend filter byte 0 to each scanline
+    raw_rows = np.empty((h, w * 3 + 1), dtype=np.uint8)
+    raw_rows[:, 0] = 0
+    raw_rows[:, 1:] = rgb_uint8.reshape(h, w * 3)
+    compressed = zlib.compress(raw_rows.tobytes(), level=6)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", compressed)
+        + chunk(b"IEND", b"")
+    )
+
+
+def _inferno_lut() -> np.ndarray:
+    """256x3 uint8 perceptual inferno-like colormap LUT (zero external import cost)."""
+    stops = np.array([
+        [0.00,   4,   3,  18],
+        [0.18,  48,  11,  84],
+        [0.36, 107,  23, 110],
+        [0.54, 168,  46,  94],
+        [0.72, 222,  87,  44],
+        [0.88, 249, 162,  15],
+        [1.00, 252, 254, 164],
+    ], dtype=np.float64)
+    xs = np.linspace(0.0, 1.0, 256)
+    lut = np.zeros((256, 3), dtype=np.uint8)
+    for ch in range(3):
+        lut[:, ch] = np.clip(np.round(np.interp(xs, stops[:, 0], stops[:, ch + 1])), 0, 255).astype(np.uint8)
+    return lut
+
+
+_INFERNO_LUT = _inferno_lut()
+
+# Tiny crisp 5x3 bitmap glyphs for fast tile corner tags (AIRY, PSF, etc.)
+_GLYPHS_5X3 = {
+    "+": [[0,1,0],[1,1,1],[0,1,0],[0,0,0],[0,0,0]],
+    "-": [[0,0,0],[1,1,1],[0,0,0],[0,0,0],[0,0,0]],
+    "0": [[1,1,1],[1,0,1],[1,0,1],[1,0,1],[1,1,1]],
+    "A": [[0,1,0],[1,0,1],[1,1,1],[1,0,1],[1,0,1]],
+    "C": [[1,1,1],[1,0,0],[1,0,0],[1,0,0],[1,1,1]],
+    "D": [[1,1,0],[1,0,1],[1,0,1],[1,0,1],[1,1,0]],
+    "F": [[1,1,1],[1,0,0],[1,1,0],[1,0,0],[1,0,0]],
+    "I": [[1,1,1],[0,1,0],[0,1,0],[0,1,0],[1,1,1]],
+    "P": [[1,1,0],[1,0,1],[1,1,0],[1,0,0],[1,0,0]],
+    "R": [[1,1,0],[1,0,1],[1,1,0],[1,0,1],[1,0,1]],
+    "S": [[0,1,1],[1,0,0],[0,1,0],[0,0,1],[1,1,0]],
+    "T": [[1,1,1],[0,1,0],[0,1,0],[0,1,0],[0,1,0]],
+    "Y": [[1,0,1],[1,0,1],[0,1,0],[0,1,0],[0,1,0]],
+}
+
+
+def _stamp_tag(canvas: np.ndarray, y0: int, x0: int, tag: str, color: Tuple[int, int, int], scale: int = 2) -> None:
+    cx = x0
+    H, W, _ = canvas.shape
+    for ch in tag:
+        g = _GLYPHS_5X3.get(ch)
+        if g is None:
+            cx += 2 * scale
+            continue
+        for r in range(5):
+            for c in range(3):
+                if g[r][c]:
+                    yr0, yr1 = y0 + r * scale, min(H, y0 + (r + 1) * scale)
+                    xc0, xc1 = cx + c * scale, min(W, cx + (c + 1) * scale)
+                    if yr0 < H and xc0 < W:
+                        canvas[yr0:yr1, xc0:xc1] = color
+        cx += 4 * scale
+
+
+# ==============================================================================
+# Gaussian Beam & Ray State
+# ==============================================================================
+@dataclass
+class BeamRay:
+    x: float
+    y: float
+    dir_deg: float
+    q_t: complex               # Tangential (in-plane) complex Gaussian parameter (mm)
+    q_s: complex               # Sagittal (out-of-plane) complex Gaussian parameter (mm)
+    wavelength_nm: float
+    energy_mj: float
+    pulse_fs: float
+    m2: float
+    branch: str = "main"       # "main" | "split" | "ref"
+    label: str = "Main Beam"
+    opl_mm: float = 0.0
+    depth: int = 0
+    max_distance_mm: Optional[float] = None
+    last_element_id: Optional[str] = None
+    source_label: str = "Laser"
+
+
+def gaussian_radius_mm(q: complex, wavelength_nm: float, m2: float) -> float:
+    """Compute real 1/e^2 Gaussian intensity radius w(z) in mm from q (mm)."""
+    lam_eff_mm = float(m2) * float(wavelength_nm) * 1e-6
+    inv_q = 1.0 / q
+    im_part = -inv_q.imag
+    if im_part <= 1e-18:
+        # Guard numerical underflow
+        im_part = max(abs(q.imag) / max(abs(q) ** 2, 1e-18), 1e-18)
+    w_sq = lam_eff_mm / (math.pi * im_part)
+    return math.sqrt(max(w_sq, 1e-14))
+
+
+def waist_radius_from_q_mm(q: complex, wavelength_nm: float, m2: float) -> float:
+    """Exact focal waist radius w_0 of the Gaussian mode represented by q."""
+    lam_eff_mm = float(m2) * float(wavelength_nm) * 1e-6
+    z_r = max(abs(q.imag), 1e-15)
+    return math.sqrt(lam_eff_mm * z_r / math.pi)
+
+
+def apply_focusing_power(q: complex, focal_length_mm: Optional[float]) -> complex:
+    if focal_length_mm is None or abs(float(focal_length_mm)) < 1e-9:
+        return q
+    inv_q_out = (1.0 / q) - (1.0 / float(focal_length_mm))
+    if abs(inv_q_out) < 1e-18:
+        return complex(1e12, q.imag)
+    return 1.0 / inv_q_out
+
+
+def compute_peak_intensity_and_a0(
+    energy_mj: float,
+    pulse_fs: float,
+    w_t_mm: float,
+    w_s_mm: float,
+    wavelength_nm: float,
+) -> Tuple[float, float]:
+    """
+    Compute Gaussian temporal + elliptical spatial peak intensity (W/cm^2)
+    and relativistic dimensionless vector potential a_0.
+    """
+    e_j = max(float(energy_mj), 0.0) * 1e-3
+    tau_s = max(float(pulse_fs), 1e-3) * 1e-15
+    # Gaussian temporal peak factor: 2 * sqrt(ln 2 / pi) = 0.9394372787
+    p_peak_w = 0.9394372786996513 * (e_j / tau_s)
+    wt_cm = max(float(w_t_mm) * 0.1, 1e-9)
+    ws_cm = max(float(w_s_mm) * 0.1, 1e-9)
+    i_peak = (2.0 * p_peak_w) / (math.pi * wt_cm * ws_cm)
+    lam_um = float(wavelength_nm) * 1e-3
+    a0 = 0.8549 * lam_um * math.sqrt(max(i_peak, 0.0) / 1.0e18)
+    return float(i_peak), float(a0)
+
+
+# ==============================================================================
+# Ray-Segment & Table Boundary Intersection Geometry
+# ==============================================================================
+def intersect_ray_segment(
+    ray_o: np.ndarray,
+    ray_d: np.ndarray,
+    seg_a: np.ndarray,
+    seg_b: np.ndarray,
+    min_t: float = 1e-4,
+) -> Optional[Tuple[float, float, np.ndarray]]:
+    """
+    Intersect ray O + t * D (t > min_t) with line segment A + u * (B - A), u in [0, 1].
+    Returns (t_mm, signed_offset_from_center_mm, hit_point) if hit, else None.
+    """
+    v1 = ray_o - seg_a
+    v2 = seg_b - seg_a
+    v3 = np.array([-ray_d[1], ray_d[0]], dtype=np.float64)
+    denom = float(np.dot(v2, v3))
+    if abs(denom) < 1e-12:
+        return None
+    t = float(v2[0] * v1[1] - v2[1] * v1[0]) / denom
+    # Wait: verify sign of 2D cross product!
+    # Solve: ray_o + t * ray_d = seg_a + u * v2
+    # => t * ray_d - u * v2 = seg_a - ray_o = -v1
+    # Dot with v3 (where ray_d . v3 = 0): -u * (v2 . v3) = -v1 . v3 => u = (v1 . v3) / denom
+    # Cross with v2: t * (ray_d x v2) = (-v1) x v2 = v2 x v1
+    cross_d_v2 = float(ray_d[0] * v2[1] - ray_d[1] * v2[0])
+    if abs(cross_d_v2) < 1e-12:
+        return None
+    diff = seg_a - ray_o
+    t = float(diff[0] * v2[1] - diff[1] * v2[0]) / cross_d_v2
+    u = float(diff[0] * ray_d[1] - diff[1] * ray_d[0]) / cross_d_v2
+    if t > min_t and 0.0 <= u <= 1.0:
+        hit_pt = ray_o + t * ray_d
+        seg_len = float(np.hypot(v2[0], v2[1]))
+        offset_mm = (u - 0.5) * seg_len
+        return t, offset_mm, hit_pt
+    return None
+
+
+def intersect_table_bounds(
+    ray_o: np.ndarray,
+    ray_d: np.ndarray,
+    width_mm: float,
+    height_mm: float,
+) -> float:
+    """Distance t > 0 to table rectangle [0, width_mm] x [0, height_mm]."""
+    candidates = []
+    if abs(ray_d[0]) > 1e-12:
+        for bx in (0.0, float(width_mm)):
+            tx = (bx - ray_o[0]) / ray_d[0]
+            if tx > 1e-4:
+                yy = ray_o[1] + tx * ray_d[1]
+                if -1e-3 <= yy <= height_mm + 1e-3:
+                    candidates.append(tx)
+    if abs(ray_d[1]) > 1e-12:
+        for by in (0.0, float(height_mm)):
+            ty = (by - ray_o[1]) / ray_d[1]
+            if ty > 1e-4:
+                xx = ray_o[0] + ty * ray_d[0]
+                if -1e-3 <= xx <= width_mm + 1e-3:
+                    candidates.append(ty)
+    return float(min(candidates)) if candidates else 500.0
+
+
+def element_hit_geometry(
+    ray_o: np.ndarray,
+    ray_d: np.ndarray,
+    el: Dict[str, Any],
+) -> Optional[Tuple[float, np.ndarray, bool]]:
+    """
+    Find earliest valid intersection of ray with optical element `el`.
+    For reflective mirrors, tests BOTH the front high-reflectivity face AND the
+    opaque substrate box (front, back, and two side walls) so any back-incident
+    ray is caught on the opaque substrate and strictly BLOCKED (zero transmission!).
+    Returns (t_mm, hit_pt, is_back_blocked).
+    """
+    etype = str(el.get("type", ""))
+    if etype in ("laser_source", "chamber"):
+        return None
+
+    cx = float(el.get("x", 0.0))
+    cy = float(el.get("y", 0.0))
+    ang = float(el.get("angle_deg", 0.0))
+    dia = max(float(el.get("diameter_mm") or 25.4), 2.0)
+    thick = max(float(el.get("thickness_mm") or 6.0), 1.0)
+
+    C = np.array([cx, cy], dtype=np.float64)
+    n_hat = deg2vec(ang)
+    t_hat = np.array([-n_hat[1], n_hat[0]], dtype=np.float64)
+    half_d = 0.5 * dia
+
+    f_a = C - half_d * t_hat
+    f_b = C + half_d * t_hat
+
+    if etype in REFLECTIVE_TYPES:
+        # Front face vs back substrate walls
+        dot_kn = float(np.dot(ray_d, n_hat))
+        front_hit = intersect_ray_segment(ray_o, ray_d, f_a, f_b)
+        if dot_kn < -1e-9 and front_hit is not None:
+            # Proper front-side incidence
+            return front_hit[0], front_hit[2], False
+
+        # Check all 4 faces of opaque substrate block [front, back, side1, side2]
+        b_a = f_a - thick * n_hat
+        b_b = f_b - thick * n_hat
+        best_t = None
+        best_pt = None
+        for sa, sb in ((f_a, f_b), (b_a, b_b), (f_a, b_a), (f_b, b_b)):
+            res = intersect_ray_segment(ray_o, ray_d, sa, sb)
+            if res is not None and (best_t is None or res[0] < best_t):
+                best_t = res[0]
+                best_pt = res[2]
+        if best_t is not None and best_pt is not None:
+            return best_t, best_pt, True
+        return None
+
+    # Transmissive / splitter / sensor / filter / aperture plane centered at C
+    res = intersect_ray_segment(ray_o, ray_d, f_a, f_b)
+    if res is not None:
+        return res[0], res[2], False
+    return None
+
+
+def nearest_m6_hole_index(x_mm: float, y_mm: float, grid_mm: float = 25.0) -> str:
+    g = max(float(grid_mm), 1.0)
+    col = int(round(float(x_mm) / g))
+    row = int(round(float(y_mm) / g))
+    return f"C{col:02d}-R{row:02d}"
+
+
+# ==============================================================================
+# Core Optical Scene Tracer: trace_scene(scene)
+# ==============================================================================
+def trace_scene(scene: Dict[str, Any]) -> Dict[str, Any]:
+    table = scene.get("table") or {}
+    width_mm = _f(table.get("width_mm"), 1200.0)
+    height_mm = _f(table.get("height_mm"), 600.0)
+    grid_mm = _f(table.get("grid_mm"), 25.0)
+    elements: List[Dict[str, Any]] = list(scene.get("elements") or [])
+
+    segments: List[Dict[str, Any]] = []
+    hits: List[Dict[str, Any]] = []
+
+    # Track main-beam segment chain for continuous 240-point w(z) & Fluence(z) profile
+    main_seg_records: List[Tuple[BeamRay, float, str]] = []
+
+    # Initialize queue with all laser_source elements
+    queue: List[BeamRay] = []
+    for el in elements:
+        if el.get("type") == "laser_source":
+            params = el.get("params") or {}
+            lam_nm = max(_f(params.get("wavelength_nm"), 800.0), 1.0)
+            e_mj = max(_f(params.get("energy_mj"), 1.0), 1e-12)
+            tau_fs = max(_f(params.get("pulse_fs"), 1.0e9), 1e-3)
+            w0_mm = max(_f(params.get("w0_mm"), 3.0), 1e-4)
+            z0_mm = _f(params.get("z0_mm"), 0.0)
+            m2 = max(_f(params.get("m2"), 1.0), 1.0)
+            lam_eff_mm = m2 * lam_nm * 1e-6
+            z_r = math.pi * (w0_mm ** 2) / lam_eff_mm
+            q_init = complex(-z0_mm, z_r)
+            queue.append(
+                BeamRay(
+                    x=_f(el.get("x"), 100.0),
+                    y=_f(el.get("y"), 300.0),
+                    dir_deg=_f(el.get("angle_deg"), 0.0),
+                    q_t=q_init,
+                    q_s=q_init,
+                    wavelength_nm=lam_nm,
+                    energy_mj=e_mj,
+                    pulse_fs=tau_fs,
+                    m2=m2,
+                    branch="main",
+                    label=str(el.get("label", "Laser")),
+                    opl_mm=0.0,
+                    depth=0,
+                    max_distance_mm=None,
+                    last_element_id=str(el.get("id", "")),
+                    source_label=str(el.get("label", "Laser")),
+                )
+            )
+
+    MAX_DEPTH = 28
+    MAX_SEGMENTS = 180
+
+    while queue and len(segments) < MAX_SEGMENTS:
+        ray = queue.pop(0)
+        if ray.depth > MAX_DEPTH or ray.energy_mj <= 0.0:
+            continue
+
+        ray_o = np.array([ray.x, ray.y], dtype=np.float64)
+        ray_d = deg2vec(ray.dir_deg)
+
+        # Find nearest intersecting element
+        best_t: Optional[float] = None
+        best_el: Optional[Dict[str, Any]] = None
+        best_pt: Optional[np.ndarray] = None
+        best_back_blocked: bool = False
+
+        for el in elements:
+            el_id = str(el.get("id", ""))
+            if el_id and el_id == ray.last_element_id:
+                continue
+            hres = element_hit_geometry(ray_o, ray_d, el)
+            if hres is not None:
+                t_cand, pt_cand, back_blk = hres
+                if best_t is None or t_cand < best_t:
+                    best_t = t_cand
+                    best_el = el
+                    best_pt = pt_cand
+                    best_back_blocked = back_blk
+
+        # Check if reference beam or max_distance_mm terminates at free-space focus first
+        t_bound = intersect_table_bounds(ray_o, ray_d, width_mm, height_mm)
+        if ray.max_distance_mm is not None:
+            if best_t is None or ray.max_distance_mm < best_t:
+                best_t = min(ray.max_distance_mm, t_bound)
+                best_el = None
+                best_pt = ray_o + best_t * ray_d
+
+        if best_t is None:
+            best_t = t_bound
+            best_pt = ray_o + best_t * ray_d
+
+        seg_len = max(float(best_t), 0.0)
+        q2_t = ray.q_t + seg_len
+        q2_s = ray.q_s + seg_len
+
+        w1_t = gaussian_radius_mm(ray.q_t, ray.wavelength_nm, ray.m2)
+        w2_t = gaussian_radius_mm(q2_t, ray.wavelength_nm, ray.m2)
+        w1_s = gaussian_radius_mm(ray.q_s, ray.wavelength_nm, ray.m2)
+        w2_s = gaussian_radius_mm(q2_s, ray.wavelength_nm, ray.m2)
+
+        # Internal waist detection along segment [0, seg_len]
+        s_waist = -ray.q_t.real
+        if 0.0 <= s_waist <= seg_len:
+            wx = float(ray_o[0] + s_waist * ray_d[0])
+            wy = float(ray_o[1] + s_waist * ray_d[1])
+            wt_min = waist_radius_from_q_mm(ray.q_t, ray.wavelength_nm, ray.m2)
+            q_s_at_wt = ray.q_s + s_waist
+            ws_min = gaussian_radius_mm(q_s_at_wt, ray.wavelength_nm, ray.m2)
+        elif w1_t <= w2_t:
+            wx, wy = float(ray_o[0]), float(ray_o[1])
+            wt_min, ws_min = w1_t, w1_s
+        else:
+            wx, wy = float(best_pt[0]), float(best_pt[1])
+            wt_min, ws_min = w2_t, w2_s
+
+        i_peak, a0_seg = compute_peak_intensity_and_a0(
+            ray.energy_mj, ray.pulse_fs, wt_min, ws_min, ray.wavelength_nm
+        )
+
+        end_label = str(best_el.get("label", "")) if best_el is not None else "Free Boundary"
+        segments.append({
+            "x1": float(ray_o[0]),
+            "y1": float(ray_o[1]),
+            "x2": float(best_pt[0]),
+            "y2": float(best_pt[1]),
+            "w1_mm": float(w1_t),
+            "w2_mm": float(w2_t),
+            "q1_re": float(ray.q_t.real),
+            "q1_im": float(ray.q_t.imag),
+            "q2_re": float(q2_t.real),
+            "q2_im": float(q2_t.imag),
+            "length_mm": float(seg_len),
+            "dir_deg": float(normalize_angle_deg(ray.dir_deg)),
+            "wavelength_nm": float(ray.wavelength_nm),
+            "energy_mj": float(ray.energy_mj),
+            "branch": ray.branch,
+            "label": ray.label,
+            "target_label": end_label,
+            "waist_x": float(wx),
+            "waist_y": float(wy),
+            "waist_w_mm": float(wt_min),
+            "peak_intensity_w_cm2": float(i_peak),
+            "a0": float(a0_seg),
+        })
+
+        if ray.branch == "main":
+            main_seg_records.append((ray, seg_len, end_label))
+
+        if best_el is None:
+            continue
+
+        # --- Evaluate Hit Physics & Safety Audit at best_el ---
+        etype = str(best_el.get("type", ""))
+        el_id = str(best_el.get("id", ""))
+        el_label = str(best_el.get("label", el_id))
+        el_ang = float(best_el.get("angle_deg", 0.0))
+        n_hat = deg2vec(el_ang)
+        dia_mm = max(float(best_el.get("diameter_mm") or 25.4), 1.0)
+        ca_mm = max(float(best_el.get("clear_aperture_mm") or (0.9 * dia_mm)), 0.5)
+        lidt_val = max(float(best_el.get("lidt_j_cm2") or 1.0), 1e-9)
+        params = best_el.get("params") or {}
+        new_opl = ray.opl_mm + seg_len
+
+        notes: List[str] = []
+
+        # Back-side opaque mirror interception -> STRICT BLOCKED (0% transmission!)
+        if etype in REFLECTIVE_TYPES and best_back_blocked:
+            cos_back = float(np.clip(-np.dot(ray_d, n_hat), -1.0, 1.0))
+            inc_deg = math.degrees(math.acos(cos_back))
+            e_j = ray.energy_mj * 1e-3
+            f_norm = (2.0 * e_j) / (math.pi * max(w2_t * 0.1, 1e-7) * max(w2_s * 0.1, 1e-7))
+            hits.append({
+                "element_id": el_id,
+                "label": el_label,
+                "type": etype,
+                "branch": ray.branch,
+                "x": round(float(best_pt[0]), 4),
+                "y": round(float(best_pt[1]), 4),
+                "inc_angle_deg": round(inc_deg, 3),
+                "beam_dia_mm": round(2.0 * w2_t, 4),
+                "ca_fill_pct": round(100.0 * (2.0 * w2_t) / ca_mm, 2),
+                "peak_fluence_j_cm2": float(f_norm),
+                "lidt_j_cm2": float(lidt_val),
+                "lidt_pct": round(100.0 * f_norm / lidt_val, 2),
+                "opl_mm": round(new_opl, 3),
+                "status": "BLOCKED",
+                "notes": ["Blocked by opaque hatched mirror substrate back side (0% transmission)."],
+            })
+            continue
+
+        # Incidence angle relative to surface axis/normal
+        if etype in REFLECTIVE_TYPES:
+            cos_theta = float(np.clip(-np.dot(ray_d, n_hat), 0.0, 1.0))
+        else:
+            cos_theta = float(np.clip(abs(np.dot(ray_d, n_hat)), 0.0, 1.0))
+        inc_deg = math.degrees(math.acos(cos_theta))
+        cos_proj = max(cos_theta, 1e-3)
+
+        # Projected footprint & clear-aperture clipping check
+        beam_dia_mm = 2.0 * w2_t
+        proj_dia_mm = beam_dia_mm / cos_proj
+        ca_fill_pct = 100.0 * proj_dia_mm / ca_mm
+
+        # Oblique-incidence surface peak fluence (J/cm^2)
+        e_j = max(ray.energy_mj, 0.0) * 1e-3
+        fluence_surf = (2.0 * e_j * cos_theta) / (
+            math.pi * max(w2_t * 0.1, 1e-8) * max(w2_s * 0.1, 1e-8)
+        )
+        lidt_pct = 100.0 * fluence_surf / lidt_val
+
+        status = "OK"
+        if ca_fill_pct > 100.0:
+            clip_frac = math.exp(-2.0 / max((proj_dia_mm / ca_mm) ** 2, 1e-9))
+            notes.append(
+                f"Clear-aperture clipping: projected 1/e² footprint {proj_dia_mm:.2f} mm > CA {ca_mm:.1f} mm "
+                f"({100.0 * clip_frac:.2f}% wing energy clipped)."
+            )
+            status = "DANGER" if ca_fill_pct >= 125.0 else "WARN"
+
+        if lidt_pct >= 100.0:
+            notes.append(
+                f"LIDT exceeded: peak fluence {fluence_surf:.3g} J/cm² is {lidt_pct:.1f}% of {lidt_val:.3g} J/cm² threshold."
+            )
+            status = "DANGER"
+        elif lidt_pct >= 50.0:
+            notes.append(
+                f"Elevated fluence: {fluence_surf:.3g} J/cm² ({lidt_pct:.1f}% of LIDT)."
+            )
+            if status == "OK":
+                status = "WARN"
+
+        # Unidirectional Faraday isolator check (blocks reverse cat's-eye return beam)
+        if etype == "filter" and params.get("is_isolator"):
+            fwd_deg = float(params.get("forward_angle_deg", 0.0))
+            fwd_vec = deg2vec(fwd_deg)
+            if float(np.dot(ray_d, fwd_vec)) < 0.0:
+                status = "BLOCKED"
+                iso_db = float(params.get("isolation_db", 35.0))
+                notes.append(f"Reverse return beam rejected by Faraday isolator ({iso_db:.0f} dB cat's-eye protection).")
+
+        # OAP off-axis alignment check
+        if etype == "oap":
+            oaa_nom = float(params.get("oaa_deg", 90.0))
+            actual_defl = 2.0 * inc_deg
+            if abs(actual_defl - oaa_nom) > 1.5:
+                notes.append(
+                    f"OAP off-axis angle mismatch: 2*theta_i = {actual_defl:.1f}° vs design OAA {oaa_nom:.1f}°."
+                )
+                if status == "OK":
+                    status = "WARN"
+
+        hits.append({
+            "element_id": el_id,
+            "label": el_label,
+            "type": etype,
+            "branch": ray.branch,
+            "x": round(float(best_pt[0]), 4),
+            "y": round(float(best_pt[1]), 4),
+            "inc_angle_deg": round(inc_deg, 3),
+            "beam_dia_mm": round(beam_dia_mm, 4),
+            "ca_fill_pct": round(ca_fill_pct, 2),
+            "peak_fluence_j_cm2": float(fluence_surf),
+            "lidt_j_cm2": float(lidt_val),
+            "lidt_pct": round(lidt_pct, 2),
+            "opl_mm": round(new_opl, 3),
+            "status": status,
+            "notes": notes,
+        })
+
+        if status == "BLOCKED" or etype in SENSOR_STOP_TYPES:
+            continue
+
+        # --- Spawn Outgoing Rays by Element Physics ---
+        hx, hy = float(best_pt[0]), float(best_pt[1])
+
+        if etype in ("flat_mirror", "deformable_mirror"):
+            k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
+            out_deg = normalize_angle_deg(vec2deg(k_out))
+            refl = float(params.get("reflectivity_pct", 99.5)) / 100.0
+            f_val = best_el.get("focal_length_mm")
+            if f_val is not None and abs(float(f_val)) > 1e-6:
+                qt_out = apply_focusing_power(q2_t, float(f_val) * cos_proj)
+                qs_out = apply_focusing_power(q2_s, float(f_val) / cos_proj)
+            else:
+                qt_out, qs_out = q2_t, q2_s
+            queue.append(BeamRay(
+                x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
+                wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl,
+                pulse_fs=ray.pulse_fs, m2=ray.m2, branch=ray.branch,
+                label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
+                last_element_id=el_id, source_label=el_label,
+            ))
+
+        elif etype == "focusing_mirror":
+            k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
+            out_deg = normalize_angle_deg(vec2deg(k_out))
+            refl = float(params.get("reflectivity_pct", 99.5)) / 100.0
+            f_nom = float(best_el.get("focal_length_mm") or params.get("focal_length_mm") or 500.0)
+            ft = f_nom * cos_proj
+            fs = f_nom / cos_proj
+            qt_out = apply_focusing_power(q2_t, ft)
+            qs_out = apply_focusing_power(q2_s, fs)
+            if inc_deg > 2.0:
+                hits[-1]["notes"].append(
+                    f"Oblique spherical focusing: f_t = {ft:.2f} mm, f_s = {fs:.2f} mm."
+                )
+            queue.append(BeamRay(
+                x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
+                wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl,
+                pulse_fs=ray.pulse_fs, m2=ray.m2, branch=ray.branch,
+                label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
+                last_element_id=el_id, source_label=el_label,
+            ))
+
+        elif etype == "oap":
+            k_out = ray_d - 2.0 * float(np.dot(ray_d, n_hat)) * n_hat
+            out_deg = normalize_angle_deg(vec2deg(k_out))
+            refl = float(params.get("reflectivity_pct", 99.0)) / 100.0
+            efl = float(params.get("efl_mm") or best_el.get("focal_length_mm") or 300.0)
+            # Stigmatic off-axis parabolic focusing (f_t = f_s = EFL at design vertex)
+            qt_out = apply_focusing_power(q2_t, efl)
+            qs_out = apply_focusing_power(q2_s, efl)
+            queue.append(BeamRay(
+                x=hx, y=hy, dir_deg=out_deg, q_t=qt_out, q_s=qs_out,
+                wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * refl,
+                pulse_fs=ray.pulse_fs, m2=ray.m2, branch=ray.branch,
+                label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
+                last_element_id=el_id, source_label=el_label,
+            ))
+
+        elif etype == "lens":
+            f_lens = float(best_el.get("focal_length_mm") or params.get("efl_mm") or 100.0)
+            tr = float(params.get("transmission_pct", 99.0)) / 100.0
+            qt_out = apply_focusing_power(q2_t, f_lens)
+            qs_out = apply_focusing_power(q2_s, f_lens)
+            queue.append(BeamRay(
+                x=hx, y=hy, dir_deg=ray.dir_deg, q_t=qt_out, q_s=qs_out,
+                wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * tr,
+                pulse_fs=ray.pulse_fs, m2=ray.m2, branch=ray.branch,
+                label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
+                last_element_id=el_id, source_label=el_label,
+            ))
+
+        elif etype == "beamsplitter":
+            r_pct = float(params.get("R_pct", 50.0))
+            t_pct = float(params.get("T_pct", max(0.0, 100.0 - r_pct)))
+            primary_port = str(params.get("primary_port", "T" if t_pct >= r_pct else "R")).upper()
+
+            # Effective normal opposing incoming ray so BS works cleanly on both forward & return passes
+            dot_rn = float(np.dot(ray_d, n_hat))
+            n_eff = -n_hat if dot_rn > 0.0 else n_hat
+            k_refl = ray_d - 2.0 * float(np.dot(ray_d, n_eff)) * n_eff
+            refl_deg = normalize_angle_deg(vec2deg(k_refl))
+
+            if dot_rn > 0.0 and params.get("return_reflect_main"):
+                primary_port = "R"
+
+            t_branch = ray.branch if primary_port == "T" else ("split" if ray.branch == "main" else ray.branch)
+            r_branch = ray.branch if primary_port == "R" else ("split" if ray.branch == "main" else ray.branch)
+
+            if t_pct > 0.01:
+                queue.append(BeamRay(
+                    x=hx, y=hy, dir_deg=ray.dir_deg, q_t=q2_t, q_s=q2_s,
+                    wavelength_nm=ray.wavelength_nm,
+                    energy_mj=ray.energy_mj * (t_pct / 100.0),
+                    pulse_fs=ray.pulse_fs, m2=ray.m2, branch=t_branch,
+                    label=ray.label if t_branch == "main" else f"{el_label} Transmitted",
+                    opl_mm=new_opl, depth=ray.depth + 1,
+                    last_element_id=el_id, source_label=el_label,
+                ))
+            if r_pct > 0.01:
+                queue.append(BeamRay(
+                    x=hx, y=hy, dir_deg=refl_deg, q_t=q2_t, q_s=q2_s,
+                    wavelength_nm=ray.wavelength_nm,
+                    energy_mj=ray.energy_mj * (r_pct / 100.0),
+                    pulse_fs=ray.pulse_fs, m2=ray.m2, branch=r_branch,
+                    label=ray.label if r_branch == "main" else f"{el_label} Split",
+                    opl_mm=new_opl, depth=ray.depth + 1,
+                    last_element_id=el_id, source_label=el_label,
+                ))
+
+        elif etype in ("filter", "aperture"):
+            tr = float(params.get("transmission_pct", 95.0 if etype == "filter" else 100.0)) / 100.0
+            out_pulse_fs = ray.pulse_fs
+            # Narrowband spectral bandpass filtering of broadband ultrafast pulses
+            if etype == "filter" and params.get("fwhm_nm") is not None:
+                fwhm_flt_nm = max(float(params.get("fwhm_nm")), 1e-4)
+                bw_pulse_nm = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * max(ray.pulse_fs, 0.1))
+                if fwhm_flt_nm < bw_pulse_nm:
+                    tr *= fwhm_flt_nm / bw_pulse_nm
+                    out_pulse_fs = (0.4413 * (ray.wavelength_nm ** 2)) / (299.792458 * fwhm_flt_nm)
+            qt_out, qs_out = q2_t, q2_s
+            # Hard aperture clips Gaussian mode radius if 2w > CA
+            if etype == "aperture" and (2.0 * w2_t) > ca_mm:
+                w_clipped = 0.5 * ca_mm
+                lam_eff_mm = ray.m2 * ray.wavelength_nm * 1e-6
+                inv_r = (1.0 / q2_t).real
+                inv_im = -lam_eff_mm / (math.pi * max(w_clipped ** 2, 1e-8))
+                qt_out = 1.0 / complex(inv_r, inv_im)
+                qs_out = qt_out
+                tr *= 1.0 - math.exp(-2.0 * ((0.5 * ca_mm / max(w2_t, 1e-6)) ** 2))
+            queue.append(BeamRay(
+                x=hx, y=hy, dir_deg=ray.dir_deg, q_t=qt_out, q_s=qs_out,
+                wavelength_nm=ray.wavelength_nm, energy_mj=ray.energy_mj * tr,
+                pulse_fs=out_pulse_fs, m2=ray.m2, branch=ray.branch,
+                label=ray.label, opl_mm=new_opl, depth=ray.depth + 1,
+                last_element_id=el_id, source_label=el_label,
+            ))
+
+    # --- Build 240-Point Continuous Axial Profile w(z) & Fluence(z) Along Main Beam ---
+    profile: List[Dict[str, Any]] = []
+    total_main_opl = sum(sl for _, sl, _ in main_seg_records)
+    if total_main_opl > 1e-6 and main_seg_records:
+        n_total_samples = 240
+        z_cursor = 0.0
+        for s_ray, s_len, s_target in main_seg_records:
+            if s_len <= 1e-6:
+                continue
+            n_seg = max(int(round(n_total_samples * (s_len / total_main_opl))), 6)
+            ds_arr = np.linspace(0.0, s_len, n_seg, endpoint=True)
+            e_j = max(s_ray.energy_mj, 0.0) * 1e-3
+            for idx_pt, ds in enumerate(ds_arr):
+                if idx_pt == 0 and profile:
+                    continue
+                qt_z = s_ray.q_t + float(ds)
+                qs_z = s_ray.q_s + float(ds)
+                wt_z = gaussian_radius_mm(qt_z, s_ray.wavelength_nm, s_ray.m2)
+                ws_z = gaussian_radius_mm(qs_z, s_ray.wavelength_nm, s_ray.m2)
+                fl_z = (2.0 * e_j) / (math.pi * max(wt_z * 0.1, 1e-8) * max(ws_z * 0.1, 1e-8))
+                lbl_here = s_target if idx_pt == len(ds_arr) - 1 else s_ray.source_label
+                profile.append({
+                    "z_mm": round(z_cursor + float(ds), 3),
+                    "w_mm": round(wt_z, 6),
+                    "fluence_j_cm2": float(fl_z),
+                    "element_label": lbl_here,
+                })
+            z_cursor += s_len
+
+    # --- Build Bill of Materials (BOM) & Safety Table ---
+    # Index worst/primary hit per element_id
+    status_rank = {"OK": 0, "WARN": 1, "DANGER": 2, "BLOCKED": 3}
+    hits_by_el: Dict[str, Dict[str, Any]] = {}
+    for h in hits:
+        eid = h["element_id"]
+        prev = hits_by_el.get(eid)
+        if prev is None or (
+            status_rank.get(h["status"], 0) > status_rank.get(prev["status"], 0)
+            or (h["branch"] == "main" and prev["branch"] != "main")
+        ):
+            hits_by_el[eid] = h
+
+    bom: List[Dict[str, Any]] = []
+    for el in elements:
+        etype = str(el.get("type", ""))
+        eid = str(el.get("id", ""))
+        el_lbl = str(el.get("label", eid))
+        ex = _f(el.get("x"), 0.0)
+        ey = _f(el.get("y"), 0.0)
+        eang = _f(el.get("angle_deg"), 0.0)
+        edia = _f(el.get("diameter_mm") or (el.get("params") or {}).get("width_mm"), 25.4)
+        eca = _f(el.get("clear_aperture_mm"), 0.9 * edia)
+        efl = el.get("focal_length_mm")
+        if efl is None and etype == "oap":
+            efl = (el.get("params") or {}).get("efl_mm")
+
+        h_rec = hits_by_el.get(eid)
+        if etype == "laser_source":
+            w0_src = max(_f((el.get("params") or {}).get("w0_mm"), 3.0), 1e-4)
+            e_src_j = max(_f((el.get("params") or {}).get("energy_mj"), 1.0), 1e-12) * 1e-3
+            fl_src = (2.0 * e_src_j) / (math.pi * max(w0_src * 0.1, 1e-7) ** 2)
+            b_dia = round(2.0 * w0_src, 4)
+            b_fl = float(fl_src)
+            b_lidt_pct = 0.0
+            b_stat = "OK"
+        elif h_rec is not None:
+            b_dia = h_rec["beam_dia_mm"]
+            b_fl = h_rec["peak_fluence_j_cm2"]
+            b_lidt_pct = h_rec["lidt_pct"]
+            b_stat = h_rec["status"]
+        else:
+            b_dia = 0.0
+            b_fl = 0.0
+            b_lidt_pct = 0.0
+            b_stat = "PASSIVE" if etype == "chamber" else "UNHIT"
+
+        bom.append({
+            "id": eid,
+            "label": el_lbl,
+            "type": etype,
+            "x_mm": round(ex, 2),
+            "y_mm": round(ey, 2),
+            "hole_idx": nearest_m6_hole_index(ex, ey, grid_mm),
+            "angle_deg": round(normalize_angle_deg(eang), 2),
+            "diameter_mm": round(edia, 2),
+            "ca_mm": round(eca, 2),
+            "focal_length_mm": round(float(efl), 2) if efl is not None else None,
+            "beam_dia_mm": b_dia,
+            "fluence_j_cm2": b_fl,
+            "lidt_pct": b_lidt_pct,
+            "status": b_stat,
+            "part_hint": str((el.get("params") or {}).get("part_hint") or PART_HINTS.get(etype, "Optical Component")),
+        })
+
+    # --- Summary Aggregate Metrics ---
+    non_ref_segs = [s for s in segments if s["branch"] in ("main", "split")]
+    eval_segs = non_ref_segs if non_ref_segs else segments
+    if eval_segs:
+        min_waist_um = min(s["waist_w_mm"] for s in eval_segs) * 1000.0
+        max_int = max(s["peak_intensity_w_cm2"] for s in eval_segs)
+        max_a0 = max(s["a0"] for s in eval_segs)
+    else:
+        min_waist_um = 0.0
+        max_int = 0.0
+        max_a0 = 0.0
+
+    warn_cnt = sum(1 for h in hits if h["status"] == "WARN")
+    danger_cnt = sum(1 for h in hits if h["status"] == "DANGER")
+    blocked_cnt = sum(1 for h in hits if h["status"] == "BLOCKED")
+
+    summary = {
+        "total_opl_mm": round(total_main_opl, 3),
+        "min_waist_um": round(float(min_waist_um), 4),
+        "max_intensity_w_cm2": float(max_int),
+        "max_a0": round(float(max_a0), 5),
+        "warnings_count": int(warn_cnt),
+        "dangers_count": int(danger_cnt),
+        "blocked_count": int(blocked_cnt),
+    }
+
+    return {
+        "segments": segments,
+        "hits": hits,
+        "profile": profile,
+        "summary": summary,
+        "bom": bom,
+    }
+
+
+# ==============================================================================
+# Real-Time (<0.05 s) 2D-FFT Focal-Plane PSF & Strehl Ratio Preview Renderer
+# ==============================================================================
+def render_focal_psf_preview(
+    hit_info: Optional[Dict[str, Any]] = None,
+    element: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Compute genuine 128x128 2D-FFT focal-plane diffraction PSFs for a focusing
+    optic (lens, focusing_mirror, or oap): side-by-side comparison of the
+    diffraction-limited Airy PSF (left) and the Zernike-aberrated focal PSF
+    (right), together with exact Strehl ratio, RMS wavefront error, Airy disk
+    radius (1.22 * lambda * f / D), and encircled energy (EE50 / EE80).
+    """
+    el = element or {}
+    params = dict(el.get("params") or {})
+    hit = hit_info if isinstance(hit_info, dict) else {}
+
+    # Wavefront aberrations on circular pupil (rad, zero-to-peak Zernike weights)
+    c_def = _f(hit.get("defocus_rad") if hit.get("defocus_rad") is not None else params.get("defocus_rad"), 0.35)
+    c_ast = _f(hit.get("astig_rad") if hit.get("astig_rad") is not None else params.get("astig_rad"), 0.45)
+    c_com = _f(hit.get("coma_rad") if hit.get("coma_rad") is not None else params.get("coma_rad"), -0.30)
+    c_sph = _f(hit.get("spherical_rad") if hit.get("spherical_rad") is not None else params.get("spherical_rad"), 0.25)
+
+    wl_nm = float(hit.get("wavelength_nm") or params.get("wavelength_nm") or 800.0)
+    f_mm = abs(float(el.get("focal_length_mm") or params.get("efl_mm") or 200.0))
+    d_eff_mm = float(hit.get("beam_dia_mm") or el.get("clear_aperture_mm") or el.get("diameter_mm") or 25.0)
+    d_eff_mm = max(d_eff_mm, 0.5)
+    f_num = f_mm / d_eff_mm
+    airy_um = 1.22 * (wl_nm * 1e-3) * f_num  # 1.22 * lambda(um) * f/#
+
+    N = 128
+    R_pup = 24.0  # 128 / 48 = 2.67 px per (lambda*f/D)
+    coords = (np.arange(N, dtype=np.float64) - N * 0.5) / R_pup
+    X, Y = np.meshgrid(coords, coords)
+    R = np.hypot(X, Y)
+    TH = np.arctan2(Y, X)
+    mask = R <= 1.0
+    mask_f = mask.astype(np.float64)
+    r_c = np.minimum(R, 1.0)
+
+    # Standard Zernike polynomials on unit circular pupil
+    Z_def = (2.0 * r_c ** 2 - 1.0) * mask_f
+    Z_ast = (r_c ** 2 * np.cos(2.0 * TH)) * mask_f
+    Z_com = ((3.0 * r_c ** 3 - 2.0 * r_c) * np.cos(TH)) * mask_f
+    Z_sph = (6.0 * r_c ** 4 - 6.0 * r_c ** 2 + 1.0) * mask_f
+
+    # Gaussian-apodized circular pupil amplitude (truncation ratio ~1.0 at clear aperture)
+    A_pup = np.exp(-0.35 * (r_c ** 2)) * mask_f
+    Phi = c_def * Z_def + c_ast * Z_ast + c_com * Z_com + c_sph * Z_sph
+
+    # Amplitude-weighted RMS wavefront error (piston removed)
+    w_amp = A_pup ** 2
+    w_sum = max(float(np.sum(w_amp)), 1e-30)
+    phi_mean = float(np.sum(w_amp * Phi)) / w_sum
+    wfe_rad = math.sqrt(max(float(np.sum(w_amp * ((Phi - phi_mean) ** 2))) / w_sum, 0.0))
+    wfe_waves = wfe_rad / (2.0 * math.pi)
+
+    E_ideal = A_pup.astype(np.complex128)
+    E_aberr = A_pup * np.exp(1j * Phi)
+    field_stack = np.stack([E_ideal, E_aberr], axis=0)
+    F_stack = np.fft.fftshift(
+        np.fft.fft2(np.fft.ifftshift(field_stack, axes=(-2, -1)), axes=(-2, -1)),
+        axes=(-2, -1),
+    )
+    I_stack = np.abs(F_stack) ** 2
+    I_ideal = I_stack[0]
+    I_aberr = I_stack[1]
+
+    peak_ideal = max(float(np.max(I_ideal)), 1e-30)
+    peak_aberr = float(np.max(I_aberr))
+    strehl = float(np.clip(peak_aberr / peak_ideal, 0.0, 1.0))
+
+    # Encircled energy radii (EE50, EE80) around peak of aberrated PSF in um
+    py, px = np.unravel_index(int(np.argmax(I_aberr)), I_aberr.shape)
+    yy, xx = np.indices(I_aberr.shape)
+    dr_px = np.hypot(xx - px, yy - py)
+    px_scale_um = ((wl_nm * 1e-3) * f_num) * (2.0 * R_pup / N)
+    order = np.argsort(dr_px.ravel())
+    I_sorted = I_aberr.ravel()[order]
+    r_sorted = dr_px.ravel()[order] * px_scale_um
+    cdf = np.cumsum(I_sorted) / max(float(np.sum(I_sorted)), 1e-30)
+    ee50_um = float(r_sorted[int(np.searchsorted(cdf, 0.50))])
+    ee80_um = float(r_sorted[int(np.searchsorted(cdf, 0.80))])
+
+    # Render side-by-side 2-panel composite PNG (Ideal Airy | Aberrated Focal PSF)
+    half_crop = 32  # 64x64 crop -> upsampled 3x = 192x192 per tile
+    c0 = N // 2
+    scale_up = 3
+    tile_px = 2 * half_crop * scale_up  # 192 px
+    gap = 8
+    pad = 8
+    canvas_w = 2 * pad + 2 * tile_px + gap
+    canvas_h = 2 * pad + tile_px
+    canvas = np.full((canvas_h, canvas_w, 3), fill_value=17, dtype=np.uint8)
+    canvas[:, :, 0] = 17
+    canvas[:, :, 1] = 21
+    canvas[:, :, 2] = 27
+
+    panels = [
+        ("AIRY", I_ideal / peak_ideal, (58, 70, 88), (180, 220, 255)),
+        ("PSF",  I_aberr / peak_ideal, (41, 204, 138), (255, 220, 175)),
+    ]
+    for idx, (tag_str, I_norm, border_rgb, tag_rgb) in enumerate(panels):
+        x0 = pad + idx * (tile_px + gap)
+        y0 = pad
+        sub = np.power(np.clip(I_norm[c0 - half_crop:c0 + half_crop, c0 - half_crop:c0 + half_crop], 0.0, 1.0), 0.42)
+        idx_lut = np.clip((sub * 255.0).astype(np.int32), 0, 255)
+        rgb_tile = np.repeat(np.repeat(_INFERNO_LUT[idx_lut], scale_up, axis=0), scale_up, axis=1)
+        canvas[y0:y0 + tile_px, x0:x0 + tile_px] = rgb_tile
+
+        b_col = np.array(border_rgb, dtype=np.uint8)
+        bw = 2 if idx == 1 else 1
+        canvas[y0:y0 + bw, x0:x0 + tile_px] = b_col
+        canvas[y0 + tile_px - bw:y0 + tile_px, x0:x0 + tile_px] = b_col
+        canvas[y0:y0 + tile_px, x0:x0 + bw] = b_col
+        canvas[y0:y0 + tile_px, x0 + tile_px - bw:x0 + tile_px] = b_col
+        _stamp_tag(canvas, y0 + 6, x0 + 6, tag_str, tag_rgb, scale=2)
+
+    png_bytes = _encode_rgb_png_bytes(canvas)
+    return {
+        "png_base64": base64.b64encode(png_bytes).decode("ascii"),
+        "metrics": {
+            "strehl": round(strehl, 4),
+            "wfe_rms_waves": round(wfe_waves, 4),
+            "wfe_rms_nm": round(wfe_waves * wl_nm, 2),
+            "airy_radius_um": round(airy_um, 2),
+            "ee50_radius_um": round(ee50_um, 2),
+            "ee80_radius_um": round(ee80_um, 2),
+            "f_number": round(f_num, 2),
+            "wavelength_nm": round(wl_nm, 1),
+            "focal_length_mm": round(f_mm, 2),
+            "pupil_dia_mm": round(d_eff_mm, 2),
+        },
+    }
