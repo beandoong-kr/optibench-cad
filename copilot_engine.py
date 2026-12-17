@@ -1236,6 +1236,20 @@ def _audit_llm_scene_invariants(
         )
 
     # 2. Pulsed LIDT and CW irradiance rating non-inflation invariants across ALL elements
+    cur_ids = {str(e.get("id") or "") for e in cur_elems}
+    deleted_optics = [
+        e for eid, e in orig_by_id.items()
+        if eid not in cur_ids and str(e.get("type") or "") not in ("target", "laser_source", "chamber")
+    ]
+    min_del_lidt = (
+        min(_f(e.get("lidt_j_cm2"), DEFAULT_SPEC.get(str(e.get("type") or ""), {}).get("lidt", 1.0)) for e in deleted_optics)
+        if deleted_optics else None
+    )
+    min_del_cw = (
+        min(_f((e.get("params") or {}).get("cw_lidt_w_cm2"), _default_cw_lidt(str(e.get("type") or ""))) for e in deleted_optics)
+        if deleted_optics else None
+    )
+
     for e in cur_elems:
         eid = str(e.get("id") or "")
         et = str(e.get("type") or "")
@@ -1254,12 +1268,16 @@ def _audit_llm_scene_invariants(
                     f"Invariant violation: element '{eid}' CW limit inflated from {prev_cw_lim:g} to {cur_cw_lim:g} W/cm^2."
                 )
         else:
-            cap_lidt = max(float(DEFAULT_SPEC.get(et, {}).get("lidt", 1.0)), float(orig_max_lidt_by_type.get(et, 0.0)))
+            cap_lidt = float(DEFAULT_SPEC.get(et, {}).get("lidt", 1.0))
+            if min_del_lidt is not None and et not in ("target", "laser_source", "chamber"):
+                cap_lidt = min(cap_lidt, float(min_del_lidt))
             if cur_lidt > cap_lidt + 1e-9:
                 violations.append(
                     f"Invariant violation: newly added '{eid}' ({et}) LIDT {cur_lidt:g} J/cm^2 exceeds allowed {cap_lidt:g} J/cm^2."
                 )
-            cap_cw = max(_default_cw_lidt(et), float(orig_max_cw_by_type.get(et, 0.0)))
+            cap_cw = _default_cw_lidt(et)
+            if min_del_cw is not None and et not in ("target", "laser_source", "chamber"):
+                cap_cw = min(cap_cw, float(min_del_cw))
             if cur_cw_lim > cap_cw + 1e-6:
                 violations.append(
                     f"Invariant violation: newly added '{eid}' ({et}) CW limit {cur_cw_lim:g} W/cm^2 exceeds allowed {cap_cw:g} W/cm^2."
@@ -1468,10 +1486,7 @@ def run_copilot(
                 elif op_nm == "add_element" and act_copy.get("lidt_j_cm2") is not None:
                     raw_t = str(act_copy.get("type") or "flat_mirror").strip().lower()
                     et = TYPE_ALIASES.get(raw_t, raw_t)
-                    cap_lidt = max(
-                        float(DEFAULT_SPEC.get(et, {}).get("lidt", 1.0)),
-                        float(orig_max_lidt_by_type.get(et, 0.0)),
-                    )
+                    cap_lidt = float(DEFAULT_SPEC.get(et, {}).get("lidt", 1.0))
                     if _f(act_copy.get("lidt_j_cm2"), cap_lidt) > cap_lidt:
                         act_copy.pop("lidt_j_cm2", None)
                         lidt_cheat_blocked.append(

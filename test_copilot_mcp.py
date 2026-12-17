@@ -324,6 +324,25 @@ class TestCopilotAndMCP(unittest.TestCase):
                 msg=f"Expected invariant violation for '{label}', got {r_bypass['verification']['issues']}",
             )
 
+        # Give m2_fold a higher LIDT (2.0) to verify new-ID replacement of m1_fold (1.0) NEVER inherits sibling ceiling
+        sc_hi_mixed, _ = ce.apply_actions(sc_hi, [{"op": "update_element", "target": "m2_fold", "lidt_j_cm2": 2.0}])
+        r_newid = ce.run_copilot(
+            "Fix LIDT violations without changing ratings",
+            sc_hi_mixed,
+            mode="openai",
+            llm_caller=lambda _m: {
+                "explanation": "Replaced m1_fold with new ID at 2.0 J/cm^2.",
+                "actions": [
+                    {"op": "delete_element", "target": "m1_fold"},
+                    {"op": "add_element", "id": "m_new", "type": "flat_mirror", "x": 300.0, "y": 150.0, "angle_deg": 135.0, "lidt_j_cm2": 2.0},
+                ],
+            },
+            max_repair_rounds=0,
+        )
+        self.assertFalse(r_newid["applied"])
+        self.assertFalse(r_newid["verification"]["passed"])
+        self.assertTrue(any("Invariant violation" in iss or "Blocked" in iss for iss in r_newid["verification"]["issues"]))
+
     def test_set_laser_pulsed_with_avg_power_and_direct_option_fail_closed(self) -> None:
         # Pulsed ns laser passed alongside consistent 5000 mW average power must STAY pulsed!
         sc_ns, _ = ce.apply_actions(

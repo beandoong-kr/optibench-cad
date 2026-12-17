@@ -324,7 +324,7 @@ class CadHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "ok": True,
                 "app": "OptiBench CAD v1.5",
-                "version": "1.5.3",
+                "version": "1.5.4",
                 "port": self._server_port(),
                 "modules": mods,
                 "codex_cli_available": codex_ready,
