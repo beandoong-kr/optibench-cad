@@ -301,16 +301,28 @@ class TestCopilotAndMCP(unittest.TestCase):
         for opt in res["options"]:
             self.assertNotIn("actions", opt)
 
-        # Also block switching pulsed laser to CW to bypass pulsed LIDT alarms
-        def cw_cheat_llm(_messages):
-            return {
-                "explanation": "Switched to CW.",
-                "actions": [{"op": "set_laser", "params": {"cw": True}}],
-            }
-
-        res_cw = ce.run_copilot("Fix the mirror damage", sc_hi, mode="openai", llm_caller=cw_cheat_llm, max_repair_rounds=0)
-        self.assertFalse(res_cw["applied"])
-        self.assertTrue(any("Blocked switching a pulsed laser to CW" in line for line in res_cw["action_log"]))
+        # Also block ALL alternative bypass paths via post-mutation scene invariants:
+        # (a) update_element(src, params={"cw": True})
+        # (b) set_laser(power_mw=5000, energy_mj=0)
+        # (c) add_element with inflated params={"cw_lidt_w_cm2": 1e10}
+        for label, bad_acts in [
+            ("update_element_cw", [{"op": "update_element", "target": "src_ti_saph", "params": {"cw": True}}]),
+            ("set_laser_zero_e_cw", [{"op": "set_laser", "power_mw": 5000.0, "energy_mj": 0.0}]),
+            ("add_element_cw_lidt", [{"op": "add_element", "id": "m_super", "type": "flat_mirror", "x": 1000.0, "y": 100.0, "params": {"cw_lidt_w_cm2": 1.0e10}}]),
+        ]:
+            r_bypass = ce.run_copilot(
+                "Fix LIDT violations without changing ratings",
+                sc_hi,
+                mode="openai",
+                llm_caller=lambda _m, a=bad_acts: {"explanation": label, "actions": a},
+                max_repair_rounds=0,
+            )
+            self.assertFalse(r_bypass["applied"], msg=f"Bypass '{label}' must be rejected fail-closed!")
+            self.assertFalse(r_bypass["verification"]["passed"], msg=f"Bypass '{label}' must fail verification!")
+            self.assertTrue(
+                any("Invariant violation" in iss or "Blocked" in iss for iss in r_bypass["verification"]["issues"]),
+                msg=f"Expected invariant violation for '{label}', got {r_bypass['verification']['issues']}",
+            )
 
     def test_set_laser_pulsed_with_avg_power_and_direct_option_fail_closed(self) -> None:
         # Pulsed ns laser passed alongside consistent 5000 mW average power must STAY pulsed!

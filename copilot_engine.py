@@ -1196,6 +1196,78 @@ def _call_codex_cli(
             pass
 
 
+def _default_cw_lidt(etype: str) -> float:
+    return 1.0e4 if etype == "camera" else 1.0e6
+
+
+def _audit_llm_scene_invariants(
+    orig_scene: Dict[str, Any],
+    orig_ver: Dict[str, Any],
+    cur_scene: Dict[str, Any],
+    cur_ver: Dict[str, Any],
+    attempt: int,
+) -> List[str]:
+    """Enforce airtight post-mutation safety invariants on the resulting LLM scene.
+
+    Checking the resulting scene state (rather than individual action shapes) closes
+    every possible mutation path: update_element, set_laser, add_element, or delete+add.
+    """
+    violations: List[str] = []
+    orig_elems = orig_scene.get("elements") or []
+    cur_elems = cur_scene.get("elements") or []
+    orig_by_id = {str(e.get("id") or ""): e for e in orig_elems}
+
+    orig_max_lidt_by_type: Dict[str, float] = {}
+    orig_max_cw_by_type: Dict[str, float] = {}
+    for e in orig_elems:
+        et = str(e.get("type") or "")
+        lv = _f(e.get("lidt_j_cm2"), DEFAULT_SPEC.get(et, {}).get("lidt", 1.0))
+        orig_max_lidt_by_type[et] = max(orig_max_lidt_by_type.get(et, 0.0), lv)
+        cw_v = _f((e.get("params") or {}).get("cw_lidt_w_cm2"), _default_cw_lidt(et))
+        orig_max_cw_by_type[et] = max(orig_max_cw_by_type.get(et, 0.0), cw_v)
+
+    # 1. Source-mode invariant: never switch a pulsed scene to CW while resolving pulsed alarms
+    orig_is_cw = bool((orig_ver.get("trace") or {}).get("summary", {}).get("cw", False))
+    cur_is_cw = bool((cur_ver.get("trace") or {}).get("summary", {}).get("cw", False))
+    if not orig_is_cw and cur_is_cw and (attempt > 0 or orig_ver.get("optical_danger_count", 0) > 0):
+        violations.append(
+            "Invariant violation: resulting scene switched a pulsed laser source to CW mode "
+            "during alarm/repair — resolve pulsed LIDT/B-integral physically instead."
+        )
+
+    # 2. Pulsed LIDT and CW irradiance rating non-inflation invariants across ALL elements
+    for e in cur_elems:
+        eid = str(e.get("id") or "")
+        et = str(e.get("type") or "")
+        cur_lidt = _f(e.get("lidt_j_cm2"), DEFAULT_SPEC.get(et, {}).get("lidt", 1.0))
+        cur_cw_lim = _f((e.get("params") or {}).get("cw_lidt_w_cm2"), _default_cw_lidt(et))
+        prev = orig_by_id.get(eid)
+        if prev is not None:
+            prev_lidt = _f(prev.get("lidt_j_cm2"), DEFAULT_SPEC.get(et, {}).get("lidt", 1.0))
+            if cur_lidt > prev_lidt + 1e-9:
+                violations.append(
+                    f"Invariant violation: element '{eid}' LIDT inflated from {prev_lidt:g} to {cur_lidt:g} J/cm^2."
+                )
+            prev_cw_lim = _f((prev.get("params") or {}).get("cw_lidt_w_cm2"), _default_cw_lidt(et))
+            if cur_cw_lim > prev_cw_lim + 1e-6:
+                violations.append(
+                    f"Invariant violation: element '{eid}' CW limit inflated from {prev_cw_lim:g} to {cur_cw_lim:g} W/cm^2."
+                )
+        else:
+            cap_lidt = max(float(DEFAULT_SPEC.get(et, {}).get("lidt", 1.0)), float(orig_max_lidt_by_type.get(et, 0.0)))
+            if cur_lidt > cap_lidt + 1e-9:
+                violations.append(
+                    f"Invariant violation: newly added '{eid}' ({et}) LIDT {cur_lidt:g} J/cm^2 exceeds allowed {cap_lidt:g} J/cm^2."
+                )
+            cap_cw = max(_default_cw_lidt(et), float(orig_max_cw_by_type.get(et, 0.0)))
+            if cur_cw_lim > cap_cw + 1e-6:
+                violations.append(
+                    f"Invariant violation: newly added '{eid}' ({et}) CW limit {cur_cw_lim:g} W/cm^2 exceeds allowed {cap_cw:g} W/cm^2."
+                )
+
+    return violations
+
+
 def run_copilot(
     prompt: str,
     scene: Dict[str, Any],
@@ -1429,8 +1501,15 @@ def run_copilot(
             all_logs.extend(lidt_cheat_blocked)
             all_logs.extend(step_log)
             cur_ver = verify_scene_physics(cur_scene)
-            if lidt_cheat_blocked:
-                cur_ver["issues"].extend(lidt_cheat_blocked)
+            pure_preset_switch = bool(all_actions) and all(
+                str(a.get("op") or a.get("action") or "").strip().lower() == "load_preset"
+                for a in all_actions
+            )
+            inv_violations = [] if pure_preset_switch else _audit_llm_scene_invariants(scene, orig_ver, cur_scene, cur_ver, attempt)
+            all_guard_issues = lidt_cheat_blocked + inv_violations
+            if all_guard_issues:
+                all_logs.extend(inv_violations)
+                cur_ver["issues"].extend(all_guard_issues)
                 cur_ver["passed"] = False
 
             if cur_ver["passed"] or attempt >= max_repair_rounds:
