@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import http.client
+import copy
 import json
 import os
 import shutil
@@ -116,7 +117,7 @@ class TestCopilotAndMCP(unittest.TestCase):
         self.assertIn("trace_and_audit", tool_names)
 
         presets_out = json.loads(by_id[3]["result"]["content"][0]["text"])
-        self.assertEqual(len(presets_out["presets"]), 6)
+        self.assertEqual(len(presets_out["presets"]), 7)
 
         cmd_out = json.loads(by_id[4]["result"]["content"][0]["text"])
         self.assertTrue(cmd_out["ok"])
@@ -612,6 +613,57 @@ class TestCopilotAndMCP(unittest.TestCase):
         self.assertNotIn("error", mcp_out)
         self.assertIn("tornado", mcp_out)
         self.assertEqual(mcp_out["monte_carlo"]["n_trials"], 20)
+
+    def test_v17_copilot_polarization_hotspot_son1_and_anti_cheat(self) -> None:
+        r_iso = ce.run_copilot("load preset pbs", self.scene, mode="local")
+        self.assertTrue(r_iso["ok"])
+        self.assertTrue(r_iso["verification"]["passed"])
+        self.assertEqual(r_iso["scene"]["id"], "pbs_qwp_isolator_dcut_800nm")
+
+        r_hs = ce.run_copilot("set hotspot 2.0", r_iso["scene"], mode="local")
+        self.assertEqual(r_hs["scene"]["table"]["hotspot_factor"], 2.0)
+        r_s1 = ce.run_copilot("set lidt mode s-on-1", r_hs["scene"], mode="local")
+        self.assertEqual(r_s1["scene"]["table"]["lidt_mode"], "S-on-1")
+
+        # Anti-cheating guard: LLM must NOT relax hotspot_factor or S-on-1 to clear alarms!
+        sc_strict = copy.deepcopy(r_s1["scene"])
+        sc_strict["elements"][0]["params"]["energy_mj"] = 50.0  # trigger LIDT danger under 2x + S-on-1
+        def cheating_caller(_msgs):
+            return {
+                "explanation": "Relaxing safety margins",
+                "actions": [{"op": "set_table", "hotspot_factor": 1.0, "lidt_mode": "1-on-1"}],
+            }
+        r_cheat = ce.run_copilot("fix safety", sc_strict, mode="openai", llm_caller=cheating_caller, max_repair_rounds=0)
+        self.assertFalse(r_cheat["applied"])
+        self.assertEqual(r_cheat["scene"]["table"]["hotspot_factor"], 2.0)
+        self.assertEqual(r_cheat["scene"]["table"]["lidt_mode"], "S-on-1")
+
+        # P1 #6: Canonical S-on-1 alias ('multishot') also strictly protected against relaxation
+        sc_alias = copy.deepcopy(r_s1["scene"])
+        sc_alias["table"]["lidt_mode"] = "multishot"
+        r_alias_cheat = ce.run_copilot("fix safety", sc_alias, mode="openai", llm_caller=cheating_caller, max_repair_rounds=0)
+        self.assertFalse(r_alias_cheat["applied"])
+
+        # P1 #5: GHOST DANGER must fail closed (verify_scene_physics passed=False!)
+        sc_ret_danger = {
+            "name": "Ghost Danger Fail-Closed",
+            "table": {"width_mm": 600.0, "height_mm": 300.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "energy_mj": 5.0, "pulse_fs": 50.0, "w0_mm": 3.0},
+                },
+                {
+                    "id": "win", "type": "filter", "label": "Win", "x": 350.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 5.0, "lidt_j_cm2": 2.0,
+                    "params": {"material": "fused_silica", "ar_reflectivity_pct": 0.5},
+                },
+            ],
+        }
+        ver_gh = ce.verify_scene_physics(sc_ret_danger)
+        self.assertFalse(ver_gh["passed"])
+        self.assertGreaterEqual(ver_gh["ghost_hazard_count"], 1)
 
 
 if __name__ == "__main__":

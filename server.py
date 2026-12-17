@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.6 — Precision Optical Bench CAD Backend Server
+OptiBench CAD v1.7 — Precision Optical Bench CAD Backend Server
 ================================================================
 Zero external web-framework dependencies (Python stdlib ThreadingHTTPServer).
 Default endpoint: http://127.0.0.1:8785
@@ -162,7 +162,7 @@ class _PayloadTooLargeError(ValueError):
 
 
 class CadHandler(BaseHTTPRequestHandler):
-    server_version = "OptiBench-CAD/1.6"
+    server_version = "OptiBench-CAD/1.7"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return  # silent access log

@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-OptiBench CAD v1.5 — Standard Optical Bench Presets (presets.py)
+OptiBench CAD v1.7 — Standard Optical Bench Presets (presets.py)
 
-Six universal, textbook optical-table layouts designed for laser optics,
-ultrafast photonics, interferometry, adaptive optics, pulse compression, and
-narrowband spectroscopy:
+Seven universal, textbook optical-table layouts designed for laser optics,
+ultrafast photonics, interferometry, adaptive optics, pulse compression,
+narrowband spectroscopy, and polarization isolation:
   1. 4f Spatial Filter & 2x Relay Telescope (800 nm)
   2. 90-deg OAP Ultrafast Focusing Beamline (800 nm, 100 mJ, 30 fs, vacuum)
   3. Mach-Zehnder Interferometer (632.8 nm CW He-Ne)
   4. Adaptive Optics Closed-Loop Focusing Bench (635 nm CW)
   5. Treacy Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs)
   6. Annular Hole-Mirror, Prism & Etalon Diagnostic Bench (800 nm)
+  7. Polarization Isolator (PBS + QWP) & D-Cut Pickoff Bench (800 nm)
 
 All mirror normals are derived analytically via `compute_auto_aim_angle` so
 every optical axis intersects downstream apertures cleanly with zero back-side
@@ -981,6 +982,173 @@ def _preset_hole_mirror_etalon_prism() -> Dict[str, Any]:
     }
 
 
+def _preset_pbs_qwp_isolator_dcut_bench() -> Dict[str, Any]:
+    """Preset 7: Polarization Isolator (PBS + QWP) & D-Cut Pickoff Diagnostic Bench (800 nm)."""
+    # P-pol source -> PBS(300,175) transmits P -> QWP@45(475,175) -> Retro Mirror(725,175)
+    # -> returns through QWP@45 as pure S -> PBS reflects S down to D-Mirror(300,350)
+    # -> Lens(550,350, f=200) -> Camera(750,350, 5.5 um pixel Nyquist check)
+    ang_dmir = compute_auto_aim_angle(90.0, 300.0, 350.0, 550.0, 350.0)
+    return {
+        "id": "pbs_qwp_isolator_dcut_800nm",
+        "name": "Polarization Isolator (PBS + QWP) & D-Cut Pickoff (800 nm)",
+        "description": (
+            "Double-pass polarization optical isolator (P-pol -> PBS -> QWP at 45 deg -> normal "
+            "retro-mirror -> QWP -> S-pol reflected 99.5% into diagnostic port), followed by a "
+            "sharp-edge D-cut pickoff mirror, f=200 mm lens, and Nyquist-audited CMOS camera."
+        ),
+        "table": {
+            "width_mm": 1000.0,
+            "height_mm": 500.0,
+            "grid_mm": 25.0,
+            "hotspot_factor": 1.0,
+            "lidt_mode": "1-on-1",
+        },
+        "elements": [
+            {
+                "id": "src_pol",
+                "type": "laser_source",
+                "label": "P-Polarized 800-nm Source",
+                "x": 100.0,
+                "y": 175.0,
+                "angle_deg": 0.0,
+                "diameter_mm": 40.0,
+                "clear_aperture_mm": 25.0,
+                "thickness_mm": 60.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 99.0,
+                "params": {
+                    "wavelength_nm": 800.0,
+                    "energy_mj": 0.001,
+                    "pulse_fs": 100.0,
+                    "w0_mm": 2.5,
+                    "z0_mm": 0.0,
+                    "m2": 1.05,
+                    "rep_hz": 1000.0,
+                    "polarization": "P",
+                    "part_hint": "P-Polarized Ultrafast Seed Source (1 uJ, 100 fs, 2w = 5 mm)",
+                },
+            },
+            {
+                "id": "pbs_iso",
+                "type": "pbs",
+                "label": "PBS Cube (1000:1)",
+                "x": 300.0,
+                "y": 175.0,
+                "angle_deg": -135.0,
+                "diameter_mm": 25.4,
+                "clear_aperture_mm": 22.0,
+                "thickness_mm": 25.4,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "T_p_pct": 98.0,
+                    "R_s_pct": 99.5,
+                    "extinction_ratio": 1000.0,
+                    "material": "bk7",
+                    "part_hint": "25.4-mm Broadband Polarizing Beamsplitter Cube (Tp=98%, Rs=99.5%)",
+                },
+            },
+            {
+                "id": "qwp_45",
+                "type": "waveplate",
+                "label": "Zero-Order QWP (45 deg)",
+                "x": 475.0,
+                "y": 175.0,
+                "angle_deg": 0.0,
+                "diameter_mm": 25.4,
+                "clear_aperture_mm": 22.0,
+                "thickness_mm": 2.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 2.0,
+                "params": {
+                    "retarder": "qwp",
+                    "fast_axis_deg": 45.0,
+                    "transmission_pct": 99.5,
+                    "material": "fused_silica",
+                    "part_hint": "Zero-Order Quarter-Wave Plate (Fast Axis 45 deg)",
+                },
+            },
+            {
+                "id": "m_retro",
+                "type": "flat_mirror",
+                "label": "Retro-Reflection Mirror",
+                "x": 725.0,
+                "y": 175.0,
+                "angle_deg": 180.0,
+                "diameter_mm": 50.8,
+                "clear_aperture_mm": 45.0,
+                "thickness_mm": 9.5,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "reflectivity_pct": 99.8,
+                    "part_hint": "50.8-mm Normal-Incidence Retro-Reflection HR Mirror",
+                },
+            },
+            {
+                "id": "dmir_pick",
+                "type": "d_mirror",
+                "label": "D-Cut Pickoff Mirror",
+                "x": 300.0,
+                "y": 350.0,
+                "angle_deg": round(ang_dmir, 3),
+                "diameter_mm": 50.8,
+                "clear_aperture_mm": 25.4,
+                "thickness_mm": 6.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 1.0,
+                "params": {
+                    "reflectivity_pct": 99.5,
+                    "cut_fraction": 0.5,
+                    "cut_side": 1,
+                    "part_hint": "50.8-mm Sharp-Edge D-Shaped Pickoff Mirror",
+                },
+            },
+            {
+                "id": "l_diag",
+                "type": "lens",
+                "label": "Diagnostic Lens (f=200 mm)",
+                "x": 550.0,
+                "y": 350.0,
+                "angle_deg": 0.0,
+                "diameter_mm": 50.8,
+                "clear_aperture_mm": 45.0,
+                "thickness_mm": 6.0,
+                "focal_length_mm": 200.0,
+                "lidt_j_cm2": 2.0,
+                "params": {
+                    "transmission_pct": 99.2,
+                    "material": "fused_silica",
+                    "ar_reflectivity_pct": 0.5,
+                    "defocus_rad": 0.0,
+                    "astig_rad": 0.15,
+                    "coma_rad": -0.10,
+                    "spherical_rad": 0.10,
+                    "part_hint": "50.8-mm AR-Coated Focusing Lens (f = 200 mm)",
+                },
+            },
+            {
+                "id": "cam_iso",
+                "type": "camera",
+                "label": "Isolated Port CMOS (5.5 um)",
+                "x": 750.0,
+                "y": 350.0,
+                "angle_deg": 180.0,
+                "diameter_mm": 36.0,
+                "clear_aperture_mm": 24.0,
+                "thickness_mm": 22.0,
+                "focal_length_mm": None,
+                "lidt_j_cm2": 0.5,
+                "params": {
+                    "pixel_um": 5.5,
+                    "role": "beam_profiler",
+                    "part_hint": "Scientific CMOS Focal-Spot Profiler (5.5-um Pixel Pitch)",
+                },
+            },
+        ],
+    }
+
+
 def list_presets() -> List[Dict[str, Any]]:
     """Return all standard textbook optical bench presets."""
     return [
@@ -990,6 +1158,7 @@ def list_presets() -> List[Dict[str, Any]]:
         copy.deepcopy(_preset_adaptive_optics_bench()),
         copy.deepcopy(_preset_grating_compressor()),
         copy.deepcopy(_preset_hole_mirror_etalon_prism()),
+        copy.deepcopy(_preset_pbs_qwp_isolator_dcut_bench()),
     ]
 
 

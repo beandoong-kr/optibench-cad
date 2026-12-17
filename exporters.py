@@ -37,6 +37,7 @@ import numpy as np
 
 REFLECTIVE_TYPES = frozenset({
     "flat_mirror",
+    "d_mirror",
     "focusing_mirror",
     "oap",
     "deformable_mirror",
@@ -143,6 +144,9 @@ def _mirror_geometry(el: Dict[str, Any]) -> Dict[str, Any]:
 
     etype = str(el.get("type", "flat_mirror"))
     params = el.get("params") or {}
+    if etype == "d_mirror":
+        cut_frac = float(np.clip(float(params.get("cut_fraction") or 0.5), 0.25, 0.85))
+        diam = max(1.0, diam * cut_frac)
     fl = el.get("focal_length_mm") or params.get("efl_mm") or params.get("focal_length_mm")
     is_curved = etype in ("focusing_mirror", "oap")
 
@@ -776,6 +780,45 @@ def export_publication_svg(
                 f'stroke="{pal["glass_edge"]}" stroke-width="1.6"/>'
             )
 
+        elif etype == "pbs":
+            hs = 0.5 * max(diam, thick)
+            # Cube sides aligned at 45 deg to diagonal normal (nx, ny)
+            c45 = math.sqrt(0.5)
+            ux = c45 * (nx - tx)
+            uy = c45 * (ny - ty)
+            vx = c45 * (nx + tx)
+            vy = c45 * (ny + ty)
+            corners = [
+                (cx + hs * ux + hs * vx, cy + hs * uy + hs * vy),
+                (cx - hs * ux + hs * vx, cy - hs * uy + hs * vy),
+                (cx - hs * ux - hs * vx, cy - hs * uy - hs * vy),
+                (cx + hs * ux - hs * vx, cy + hs * uy - hs * vy),
+            ]
+            cs = " ".join(f"{ox + p[0]:.2f},{oy + p[1]:.2f}" for p in corners)
+            out.append(
+                f'<polygon points="{cs}" fill="{pal["glass_fill"]}" fill-opacity="0.78" '
+                f'stroke="{pal["glass_edge"]}" stroke-width="1.4"/>'
+            )
+            out.append(
+                f'<line x1="{ox + cx - hs * math.sqrt(2.0) * tx:.2f}" y1="{oy + cy - hs * math.sqrt(2.0) * ty:.2f}" '
+                f'x2="{ox + cx + hs * math.sqrt(2.0) * tx:.2f}" y2="{oy + cy + hs * math.sqrt(2.0) * ty:.2f}" '
+                f'stroke="{pal["coating_dm"]}" stroke-width="2.0" stroke-dasharray="4 2"/>'
+            )
+
+        elif etype == "waveplate":
+            ht, hd = max(2.5, 0.5 * thick), 0.5 * diam
+            corners = [
+                (cx - hd * tx + ht * nx, cy - hd * ty + ht * ny),
+                (cx + hd * tx + ht * nx, cy + hd * ty + ht * ny),
+                (cx + hd * tx - ht * nx, cy + hd * ty - ht * ny),
+                (cx - hd * tx - ht * nx, cy - hd * ty - ht * ny),
+            ]
+            cs = " ".join(f"{ox + p[0]:.2f},{oy + p[1]:.2f}" for p in corners)
+            out.append(
+                f'<polygon points="{cs}" fill="{pal["coating_dm"]}" fill-opacity="0.28" '
+                f'stroke="{pal["coating_dm"]}" stroke-width="1.5"/>'
+            )
+
         elif etype == "lens":
             p_top = (ox + cx - 0.5 * diam * tx, oy + cy - 0.5 * diam * ty)
             p_bot = (ox + cx + 0.5 * diam * tx, oy + cy + 0.5 * diam * ty)
@@ -1351,6 +1394,40 @@ def export_publication_png(
                 edgecolor=pal["glass_edge"], lw=1.4, zorder=5.4
             ))
 
+        elif etype == "pbs":
+            hs = 0.5 * max(diam, thick)
+            c45 = math.sqrt(0.5)
+            ux, uy = c45 * (nx - tx), c45 * (ny - ty)
+            vx, vy = c45 * (nx + tx), c45 * (ny + ty)
+            corners = [
+                (cx + hs * ux + hs * vx, cy + hs * uy + hs * vy),
+                (cx - hs * ux + hs * vx, cy - hs * uy + hs * vy),
+                (cx - hs * ux - hs * vx, cy - hs * uy - hs * vy),
+                (cx + hs * ux - hs * vx, cy + hs * uy - hs * vy),
+            ]
+            ax.add_patch(mpatches.Polygon(
+                corners, closed=True, facecolor=pal["glass_fill"], alpha=0.78,
+                edgecolor=pal["glass_edge"], lw=1.3, zorder=5.4
+            ))
+            ax.plot(
+                [cx - hs * math.sqrt(2.0) * tx, cx + hs * math.sqrt(2.0) * tx],
+                [cy - hs * math.sqrt(2.0) * ty, cy + hs * math.sqrt(2.0) * ty],
+                color=pal["coating_dm"], lw=1.8, ls="--", zorder=5.6
+            )
+
+        elif etype == "waveplate":
+            ht, hd = max(2.5, 0.5 * thick), 0.5 * diam
+            corners = [
+                (cx - hd * tx + ht * nx, cy - hd * ty + ht * ny),
+                (cx + hd * tx + ht * nx, cy + hd * ty + ht * ny),
+                (cx + hd * tx - ht * nx, cy + hd * ty - ht * ny),
+                (cx - hd * tx - ht * nx, cy - hd * ty - ht * ny),
+            ]
+            ax.add_patch(mpatches.Polygon(
+                corners, closed=True, facecolor=pal["coating_dm"], alpha=0.30,
+                edgecolor=pal["coating_dm"], lw=1.4, zorder=5.4
+            ))
+
         else:
             fw = max(4.0, 0.5 * thick)
             corners = [
@@ -1693,6 +1770,7 @@ def export_dxf(scene: Dict[str, Any], trace: Dict[str, Any]) -> str:
 _DEFAULT_PART_HINTS: Dict[str, str] = {
     "laser_source": "Femtosecond / CW Laser Source Head",
     "flat_mirror": "Broadband Dielectric / Protected Au Flat Mirror",
+    "d_mirror": "Sharp-Edge D-Shaped Pickoff Mirror",
     "focusing_mirror": "Concave Spherical High-R Mirror",
     "oap": "Off-Axis Parabolic Mirror (High-LIDT Coating)",
     "deformable_mirror": "40+ Actuator Reflective Deformable Mirror",
@@ -1700,6 +1778,8 @@ _DEFAULT_PART_HINTS: Dict[str, str] = {
     "hole_mirror": "Annular HR Mirror with Central Through-Hole",
     "prism": "Dispersing Optical Prism",
     "beamsplitter": "AR-Coated Optical Plate Beamsplitter",
+    "pbs": "Broadband Polarizing Beamsplitter Cube (PBS)",
+    "waveplate": "Zero-Order Quarter-/Half-Wave Plate (QWP/HWP)",
     "lens": "Achromatic Doublet / Focusing Lens",
     "camera": "12/16-bit Scientific CMOS Wavefront/Focal Sensor",
     "target": "Interaction Target / Precision Workpiece Stage",

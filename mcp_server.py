@@ -36,7 +36,7 @@ import presets as presets_mod
 
 OPTIBENCH_URL = os.environ.get("OPTIBENCH_URL", "http://127.0.0.1:8785").rstrip("/")
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.6.1"}
+SERVER_INFO = {"name": "optibench-cad-mcp", "version": "1.7.0"}
 
 
 def _export_root() -> Path:
@@ -110,11 +110,11 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "load_preset",
-        "description": "Load one of the six built-in textbook presets ('4f', 'oap', 'mach', 'ao', 'grating', 'etalon') into the live CAD canvas.",
+        "description": "Load one of the seven built-in textbook presets ('4f', 'oap', 'mach', 'ao', 'grating', 'etalon', 'pbs') into the live CAD canvas.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "description": "Preset id or keyword ('4f', 'oap', 'mach', 'ao', 'grating', 'etalon')."}
+                "preset": {"type": "string", "description": "Preset id or keyword ('4f', 'oap', 'mach', 'ao', 'grating', 'etalon', 'pbs')."}
             },
             "required": ["preset"],
         },

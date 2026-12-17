@@ -179,7 +179,7 @@ class TestOptiBenchPhysics(unittest.TestCase):
 
     def test_all_six_presets_clean_trace(self) -> None:
         all_p = presets.list_presets()
-        self.assertEqual(len(all_p), 6)
+        self.assertEqual(len(all_p), 7)
         for p in all_p:
             res = pe.trace_scene(p)
             self.assertGreater(len(res["segments"]), 2, msg=f"Preset {p['id']} had too few segments")
@@ -733,6 +733,272 @@ class TestOptiBenchPhysics(unittest.TestCase):
         self.assertAlmostEqual(res_rot["metrics"]["d4sigma_minor_mm"], 4.0, delta=0.35)
         self.assertAlmostEqual(res_rot["metrics"]["ellipticity"], 0.50, delta=0.05)
         self.assertAlmostEqual(abs(res_rot["metrics"]["orientation_deg"]), 45.0, delta=4.0)
+
+    def test_v17_pbs_qwp_isolator_jones_and_fresnel_brewster(self) -> None:
+        all_p = presets.list_presets()
+        self.assertGreaterEqual(len(all_p), 7)
+        iso_scene = next(p for p in all_p if p["id"] == "pbs_qwp_isolator_dcut_800nm")
+        res = pe.trace_scene(iso_scene)
+        s = res["summary"]
+        self.assertEqual(s["blocked_count"], 0)
+        self.assertEqual(s["dangers_count"], 0)
+        self.assertEqual(s["warnings_count"], 0)
+        self.assertEqual(s["mount_collision_count"], 0)
+        self.assertEqual(s["beam_clearance_count"], 0)
+
+        pbs_hits = [h for h in res["hits"] if h["element_id"] == "pbs_iso"]
+        self.assertEqual(len(pbs_hits), 2)
+        # Forward pass: P-pol transmitted ~98%, return pass after QWP+Mirror+QWP: S-pol reflected ~99.5%
+        self.assertEqual(pbs_hits[0]["pol_label"], "P")
+        self.assertAlmostEqual(pbs_hits[0]["pbs_t_pct"], 98.0, places=1)
+        self.assertEqual(pbs_hits[1]["pol_label"], "S")
+        self.assertAlmostEqual(pbs_hits[1]["pbs_r_pct"], 99.5, places=1)
+        self.assertGreater(pbs_hits[1]["pbs_isolation_db"], 25.0)
+
+        cam_hit = next(h for h in res["hits"] if h["element_id"] == "cam_iso")
+        self.assertEqual(cam_hit["pol_label"], "S")
+        self.assertIsNotNone(cam_hit["sampling_audit"])
+        self.assertFalse(cam_hit["sampling_audit"]["undersampled"])
+        self.assertGreaterEqual(cam_hit["sampling_audit"]["nyquist_ratio"], 2.0)
+
+        # HWP double-pass reciprocity check: P -> HWP(22.5) -> Mirror -> HWP(22.5 rev) -> P
+        jp, js = pe.parse_initial_jones("P")
+        jp, js = pe.apply_waveplate_jones(jp, js, "hwp", 22.5, reverse_pass=False)
+        lbl_mid, _, _ = pe.jones_summary(jp, js)
+        self.assertEqual(lbl_mid, "+45°")
+        jp, js = pe.jones_normalize(jp, -js)  # mirror reflection
+        jp, js = pe.apply_waveplate_jones(jp, js, "hwp", 22.5, reverse_pass=True)
+        lbl_end, p_end, _ = pe.jones_summary(jp, js)
+        self.assertEqual(lbl_end, "P")
+        self.assertAlmostEqual(p_end, 1.0, places=6)
+
+        # Exact Brewster's angle Fresnel zero P-reflection on fused silica
+        n_fs = pe.material_dispersion_props("fused_silica", 800.0)["n"]
+        theta_b = math.degrees(math.atan(n_fs))
+        rs_b, rp_b = pe.fresnel_rs_rp(theta_b, n_fs)
+        self.assertLess(rp_b, 1e-8)
+        self.assertGreater(rs_b, 0.10)
+
+    def test_v17_dcut_clearance_ghost_focus_nyquist_and_son1_hotspot(self) -> None:
+        # 1. D-cut mirror clears a passing beam that a full 50.8-mm flat mirror would clip
+        base_elems = [
+            {
+                "id": "src", "type": "laser_source", "label": "Src", "x": 50.0, "y": 200.0, "angle_deg": 0.0,
+                "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                "params": {"wavelength_nm": 800.0, "energy_mj": 5.0, "pulse_fs": 50.0, "w0_mm": 2.0, "m2": 1.0},
+            },
+            {
+                "id": "pick", "type": "d_mirror", "label": "Pick", "x": 250.0, "y": 218.0, "angle_deg": 0.0,
+                "diameter_mm": 50.8, "clear_aperture_mm": 25.4, "thickness_mm": 6.0,
+                "params": {"cut_fraction": 0.5},
+            },
+            {
+                "id": "cam", "type": "camera", "label": "Cam", "x": 500.0, "y": 200.0, "angle_deg": 180.0,
+                "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 20.0,
+                "params": {"pixel_um": 5.5},
+            },
+        ]
+        sc_dcut = {"name": "D-Cut Clearance", "table": {"width_mm": 600.0, "height_mm": 400.0, "grid_mm": 25.0}, "elements": base_elems}
+        tr_dcut = pe.trace_scene(sc_dcut)
+        self.assertEqual(tr_dcut["summary"]["beam_clearance_count"], 1)  # tight (~3.3 mm) but NOT clipped!
+        self.assertGreater(tr_dcut["mechanical_audit"]["beam_clearances"][0]["clearance_mm"], 0.0)
+
+        sc_full = {"name": "Full Mirror Clip", "table": {"width_mm": 600.0, "height_mm": 400.0, "grid_mm": 25.0}, "elements": [dict(e) for e in base_elems]}
+        sc_full["elements"][1]["type"] = "flat_mirror"
+        tr_full = pe.trace_scene(sc_full)
+        # Full mirror extends 25.4 mm > 18 mm offset, so it intercepts/blocks the beam directly!
+        self.assertTrue(any(h["element_id"] == "pick" for h in tr_full["hits"]))
+
+        # 2. Hotspot 2.0x + S-on-1 (0.70) scales LIDT ratio by exact 2.0 / 0.70
+        p0 = presets.list_presets()[0]
+        p0["elements"][0]["params"]["energy_mj"] = 50.0
+        r_nom = pe.trace_scene(p0)
+        m1_nom = next(h for h in r_nom["hits"] if h["element_id"] == "m1_fold")
+        self.assertGreater(m1_nom["lidt_pct"], 5.0)
+        p0_s1 = dict(p0)
+        p0_s1["table"] = {**p0["table"], "hotspot_factor": 2.0, "lidt_mode": "S-on-1", "s_on_1_factor": 0.70}
+        r_s1 = pe.trace_scene(p0_s1)
+        m1_s1 = next(h for h in r_s1["hits"] if h["element_id"] == "m1_fold")
+        self.assertAlmostEqual(m1_s1["lidt_pct"] / m1_nom["lidt_pct"], 2.0 / 0.70, delta=0.05)
+
+        # 3. 1st-order AR ghost focus landing right on an upstream mirror triggers GHOST_FOCUS hazard
+        n_fs = pe.material_dispersion_props("fused_silica", 800.0)["n"]
+        f_ghost_200 = ((n_fs - 1.0) / (2.0 * n_fs - 1.0)) * 200.0  # ~47.5 mm
+        sc_ghost = {
+            "name": "Ghost Focus Test",
+            "table": {"width_mm": 800.0, "height_mm": 500.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "energy_mj": 20.0, "pulse_fs": 50.0, "w0_mm": 5.0, "m2": 1.0},
+                },
+                {
+                    "id": "m1", "type": "flat_mirror", "label": "M1", "x": 250.0, "y": 150.0,
+                    "angle_deg": pe.compute_auto_aim_angle(0.0, 250.0, 150.0, 250.0, 350.0),
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5, "lidt_j_cm2": 0.5,
+                    "params": {"reflectivity_pct": 99.8},
+                },
+                {
+                    "id": "m2", "type": "flat_mirror", "label": "M2", "x": 250.0, "y": 350.0,
+                    "angle_deg": pe.compute_auto_aim_angle(90.0, 250.0, 350.0, 500.0, 350.0),
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5, "lidt_j_cm2": 0.5,
+                    "params": {"reflectivity_pct": 99.8},
+                },
+                {
+                    "id": "l1", "type": "lens", "label": "L1", "x": 250.0 + f_ghost_200, "y": 350.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 6.0, "focal_length_mm": 200.0,
+                    "lidt_j_cm2": 2.0, "params": {"material": "fused_silica", "ar_reflectivity_pct": 0.5},
+                },
+                {
+                    "id": "cam", "type": "camera", "label": "Cam", "x": 250.0 + f_ghost_200 + 200.0, "y": 350.0, "angle_deg": 180.0,
+                    "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 20.0, "lidt_j_cm2": 999.0,
+                    "params": {"pixel_um": 20.0},
+                },
+            ],
+        }
+        tr_ghost = pe.trace_scene(sc_ghost)
+        ghosts = tr_ghost["mechanical_audit"]["ghost_hazards"]
+        self.assertGreaterEqual(len(ghosts), 1)
+        self.assertEqual(ghosts[0]["source_id"], "l1")
+        self.assertEqual(ghosts[0]["target_id"], "m2")
+        self.assertEqual(ghosts[0]["kind"], "GHOST_FOCUS")
+
+        # Coarse 20-um pixel at tight focus (f/20, airy ~19.5 um, nyquist ~0.8x) flags undersampling!
+        cam_h = next(h for h in tr_ghost["hits"] if h["element_id"] == "cam")
+        self.assertTrue(cam_h["sampling_audit"]["undersampled"])
+        self.assertLess(cam_h["sampling_audit"]["nyquist_ratio"], 2.0)
+
+        # 4. Near-normal flat window facing laser flags RETRO_TO_SOURCE; tilting 3 deg clears it
+        sc_ret = {
+            "name": "Retro Window Test",
+            "table": {"width_mm": 600.0, "height_mm": 300.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "energy_mj": 5.0, "pulse_fs": 50.0, "w0_mm": 3.0, "m2": 1.0},
+                },
+                {
+                    "id": "win", "type": "filter", "label": "Window", "x": 350.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 5.0, "lidt_j_cm2": 2.0,
+                    "params": {"material": "fused_silica", "ar_reflectivity_pct": 0.5},
+                },
+            ],
+        }
+        tr_ret = pe.trace_scene(sc_ret)
+        self.assertTrue(any(g["kind"] == "RETRO_TO_SOURCE" for g in tr_ret["mechanical_audit"]["ghost_hazards"]))
+        sc_ret["elements"][1]["angle_deg"] = 4.0
+        tr_ret_tilt = pe.trace_scene(sc_ret)
+        self.assertFalse(any(g["kind"] == "RETRO_TO_SOURCE" for g in tr_ret_tilt["mechanical_audit"]["ghost_hazards"]))
+
+    def test_v17_p1_regressions_fresnel_phase_pbs_obb_leak_ghost_aperture_nyquist(self) -> None:
+        # P1 #1: Fresnel r_p sign reversal above Brewster's angle (n=1.5 -> Brewster=56.31 deg)
+        rs_lo, rp_lo, _, _ = pe.fresnel_amplitudes(45.0, 1.5)
+        rs_hi, rp_hi, _, _ = pe.fresnel_amplitudes(70.0, 1.5)
+        self.assertLess(rs_lo, 0.0)
+        self.assertGreater(rp_lo, 0.0)  # below Brewster: r_p > 0, r_s < 0 (opposite signs)
+        self.assertLess(rp_hi, 0.0)     # above Brewster: r_p < 0, r_s < 0 (same sign!)
+        self.assertLess(rs_hi, 0.0)
+
+        # P1 #2: PBS 0.1% default leakage must NOT be dropped (10 mJ in -> 10 uJ leaked branch present!)
+        sc_leak = {
+            "name": "PBS Leak Test",
+            "table": {"width_mm": 600.0, "height_mm": 400.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 200.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "energy_mj": 10.0, "pulse_fs": 500.0, "w0_mm": 3.0, "polarization": "P"},
+                },
+                {
+                    "id": "pbs", "type": "pbs", "label": "PBS", "x": 300.0, "y": 200.0, "angle_deg": -135.0,
+                    "diameter_mm": 25.4, "clear_aperture_mm": 22.0, "thickness_mm": 25.4,
+                    "params": {"T_p_pct": 98.0, "R_s_pct": 99.5, "extinction_ratio": 1000.0},
+                },
+                {
+                    "id": "cam_leak", "type": "camera", "label": "LeakCam", "x": 300.0, "y": 80.0, "angle_deg": 90.0,
+                    "diameter_mm": 36.0, "clear_aperture_mm": 24.0, "thickness_mm": 20.0,
+                },
+            ],
+        }
+        tr_leak = pe.trace_scene(sc_leak)
+        leak_hit = next((h for h in tr_leak["hits"] if h["element_id"] == "cam_leak"), None)
+        self.assertIsNotNone(leak_hit)
+        leak_seg = next(s for s in tr_leak["segments"] if s["to_id"] == "cam_leak")
+        self.assertAlmostEqual(leak_seg["energy_mj"], 0.01, delta=0.002)
+
+        # P1 #3: Two axis-aligned 25.4-mm PBS cubes 22 mm apart MUST report physical COLLISION (overlap ~3.4 mm)
+        sc_pbs_coll = {
+            "name": "PBS OBB Collision",
+            "table": {"width_mm": 500.0, "height_mm": 400.0, "grid_mm": 25.0},
+            "elements": [
+                {"id": "pbs1", "type": "pbs", "label": "PBS1", "x": 200.0, "y": 200.0, "angle_deg": -135.0, "diameter_mm": 25.4, "thickness_mm": 25.4},
+                {"id": "pbs2", "type": "pbs", "label": "PBS2", "x": 222.0, "y": 200.0, "angle_deg": -135.0, "diameter_mm": 25.4, "thickness_mm": 25.4},
+            ],
+        }
+        audit_pbs = pe.audit_mechanical_and_efl(sc_pbs_coll, [])
+        self.assertEqual(len(audit_pbs["mount_collisions"]), 1)
+        self.assertEqual(audit_pbs["mount_collisions"][0]["severity"], "COLLISION")
+        self.assertAlmostEqual(audit_pbs["mount_collisions"][0]["gap_mm"], -3.4, delta=0.2)
+
+        # P1 #4: 6 consecutive open apertures between laser and flat window must NOT hide RETRO_TO_SOURCE ghost hazard
+        sc_ap_ret = {
+            "name": "Aperture Ghost Pass-Through",
+            "table": {"width_mm": 700.0, "height_mm": 300.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "Src", "x": 100.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 800.0, "energy_mj": 5.0, "pulse_fs": 50.0, "w0_mm": 3.0},
+                },
+                *[
+                    {
+                        "id": f"iris_{k}", "type": "aperture", "label": f"Iris{k}", "x": 160.0 + 40.0 * k, "y": 150.0, "angle_deg": 0.0,
+                        "diameter_mm": 40.0, "clear_aperture_mm": 20.0, "thickness_mm": 4.0,
+                    }
+                    for k in range(6)
+                ],
+                {
+                    "id": "win", "type": "filter", "label": "Win", "x": 500.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 5.0, "lidt_j_cm2": 2.0,
+                    "params": {"material": "fused_silica", "ar_reflectivity_pct": 0.5},
+                },
+            ],
+        }
+        tr_ap_ret = pe.trace_scene(sc_ap_ret)
+        self.assertTrue(any(g["kind"] == "RETRO_TO_SOURCE" for g in tr_ap_ret["mechanical_audit"]["ghost_hazards"]))
+
+        # P1 #9: CW return feedback uses canonical fallback power (explicit cw=True without power_mw -> DANGER on 99.5% retro)
+        sc_cw_fb = {
+            "name": "CW Fallback Feedback",
+            "table": {"width_mm": 500.0, "height_mm": 300.0, "grid_mm": 25.0},
+            "elements": [
+                {
+                    "id": "src", "type": "laser_source", "label": "CW", "x": 100.0, "y": 150.0, "angle_deg": 0.0,
+                    "diameter_mm": 30.0, "clear_aperture_mm": 20.0, "thickness_mm": 40.0,
+                    "params": {"wavelength_nm": 635.0, "cw": True, "energy_mj": 0.01, "rep_hz": 10.0, "w0_mm": 2.0},
+                },
+                {
+                    "id": "m_ret", "type": "flat_mirror", "label": "Mret", "x": 300.0, "y": 150.0, "angle_deg": 180.0,
+                    "diameter_mm": 50.8, "clear_aperture_mm": 45.0, "thickness_mm": 9.5,
+                    "params": {"reflectivity_pct": 99.5},
+                },
+            ],
+        }
+        tr_cw_fb = pe.trace_scene(sc_cw_fb)
+        src_hit = next(h for h in tr_cw_fb["hits"] if h["element_id"] == "src")
+        self.assertEqual(src_hit["status"], "DANGER")
+
+        # P1 #7: Nyquist sampling checks f/100 at 400 nm on 25-um pixel -> 40/25 = 1.60x < 2.0 -> undersampled=True!
+        lam_nm = 400.0
+        w0_mm = 0.08 / math.pi  # f/100 waist: theta_div = lam/(pi*w0) = 0.005 rad -> f/# = 1/(2*0.005) = 100
+        z_r = math.pi * (w0_mm ** 2) / (lam_nm * 1e-6)
+        q_f100 = complex(0.0, z_r)
+        sa = pe.analyze_camera_sampling({"pixel_um": 25.0}, lam_nm, q_f100, w0_mm, w0_mm, 1.0, 24.0, q_s=q_f100)
+        self.assertAlmostEqual(sa["f_number_loc"], 100.0, delta=0.5)
+        self.assertAlmostEqual(sa["nyquist_ratio"], 1.60, delta=0.05)
+        self.assertTrue(sa["undersampled"])
 
 
 if __name__ == "__main__":

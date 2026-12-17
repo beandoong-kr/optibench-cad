@@ -39,6 +39,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_SPEC: Dict[str, Dict[str, Any]] = {
     "laser_source":      {"dia": 40.0,  "ca": 25.0,  "thick": 60.0, "f": None,  "lidt": 99.0},
     "flat_mirror":       {"dia": 50.8,  "ca": 45.0,  "thick": 9.5,  "f": None,  "lidt": 1.0},
+    "d_mirror":          {"dia": 50.8,  "ca": 25.4,  "thick": 6.0,  "f": None,  "lidt": 1.0},
     "focusing_mirror":   {"dia": 50.8,  "ca": 45.0,  "thick": 10.0, "f": 500.0, "lidt": 1.0},
     "oap":               {"dia": 76.2,  "ca": 70.0,  "thick": 16.0, "f": 250.0, "lidt": 1.0},
     "deformable_mirror": {"dia": 50.0,  "ca": 44.0,  "thick": 14.0, "f": None,  "lidt": 0.8},
@@ -47,6 +48,8 @@ DEFAULT_SPEC: Dict[str, Dict[str, Any]] = {
     "lens":              {"dia": 50.8,  "ca": 45.0,  "thick": 8.0,  "f": 200.0, "lidt": 1.5},
     "prism":             {"dia": 40.0,  "ca": 34.0,  "thick": 20.0, "f": None,  "lidt": 2.0},
     "beamsplitter":      {"dia": 50.8,  "ca": 45.0,  "thick": 6.0,  "f": None,  "lidt": 0.8},
+    "pbs":               {"dia": 25.4,  "ca": 22.0,  "thick": 25.4, "f": None,  "lidt": 1.0},
+    "waveplate":         {"dia": 25.4,  "ca": 22.0,  "thick": 2.0,  "f": None,  "lidt": 2.0},
     "filter":            {"dia": 50.8,  "ca": 45.0,  "thick": 5.0,  "f": None,  "lidt": 0.6},
     "etalon":            {"dia": 38.1,  "ca": 32.0,  "thick": 4.0,  "f": None,  "lidt": 1.0},
     "aperture":          {"dia": 50.8,  "ca": 25.0,  "thick": 4.0,  "f": None,  "lidt": 5.0},
@@ -62,6 +65,21 @@ TYPE_ALIASES: Dict[str, str] = {
     "mirror": "flat_mirror",
     "flat mirror": "flat_mirror",
     "flat_mirror": "flat_mirror",
+    "d_mirror": "d_mirror",
+    "d-mirror": "d_mirror",
+    "d mirror": "d_mirror",
+    "d-cut": "d_mirror",
+    "dcut": "d_mirror",
+    "pickoff": "d_mirror",
+    "pickoff mirror": "d_mirror",
+    "pbs": "pbs",
+    "polarizing beamsplitter": "pbs",
+    "polarizing beam splitter": "pbs",
+    "waveplate": "waveplate",
+    "wave plate": "waveplate",
+    "qwp": "waveplate",
+    "hwp": "waveplate",
+    "retarder": "waveplate",
     "concave mirror": "focusing_mirror",
     "focusing mirror": "focusing_mirror",
     "spherical mirror": "focusing_mirror",
@@ -241,22 +259,28 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
             notes = "; ".join(h.get("notes") or [])
             issues.append(f"WARN on '{lbl}' ({h.get('element_id')}): {notes}")
 
-    # Detect retro-reflection (ray bouncing back onto an already-visited optic on the same branch)
-    seen_by_branch: Dict[str, List[str]] = {}
+    # Detect retro-reflection (ray bouncing back onto an already-visited optic on the same branch),
+    # exempting intentional polarization-switched double-pass isolator hits (PBS + QWP)
+    seen_by_branch: Dict[str, List[Tuple[str, str, str]]] = {}
     retro_source_mirrors: List[str] = []
     for h in hits:
         br = str(h.get("branch") or "main")
         eid = str(h.get("element_id") or "")
+        etype = str(h.get("type") or "")
+        pol_l = str(h.get("pol_label") or "P")
         seq = seen_by_branch.setdefault(br, [])
-        if eid and eid in seq:
-            prev_id = seq[-1] if seq else ""
+        prev_match = next((item for item in seq if item[0] == eid), None)
+        if eid and prev_match is not None:
+            if etype in ("waveplate", "pbs") and prev_match[2] != pol_l:
+                continue
+            prev_id = seq[-1][0] if seq else ""
             if prev_id and prev_id != eid and prev_id not in retro_source_mirrors:
                 retro_source_mirrors.append(prev_id)
                 issues.append(
                     f"RETRO-REFLECTION detected: beam bounced from '{prev_id}' back onto already-visited '{eid}' — check angle of '{prev_id}' with auto_aim."
                 )
         elif eid:
-            seq.append(eid)
+            seq.append((eid, etype, pol_l))
 
     # Detect unhit detectors (camera / target) and unhit inline optics (missed beam alignment!)
     unhit_detectors: List[str] = []
@@ -272,15 +296,16 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
             if et in ("camera", "target"):
                 unhit_detectors.append(eid)
                 issues.append(f"MISSED detector '{lbl}' ({eid}) received 0 rays — check upstream mirror angles with auto_aim.")
-            elif et in ("lens", "aperture", "beamsplitter", "oap", "focusing_mirror", "flat_mirror", "deformable_mirror", "grating", "prism", "hole_mirror", "etalon", "filter"):
+            elif et in ("lens", "aperture", "beamsplitter", "pbs", "waveplate", "oap", "focusing_mirror", "flat_mirror", "d_mirror", "deformable_mirror", "grating", "prism", "hole_mirror", "etalon", "filter"):
                 unhit_optics.append(eid)
                 issues.append(f"MISSED optic '{lbl}' ({eid}) received 0 rays.")
 
-    # Mechanical mount collisions, passing beam-edge clearances, and non-standard catalog EFLs
+    # Mechanical mount collisions, passing beam-edge clearances, ghost hazards, and non-standard catalog EFLs
     mech = trace.get("mechanical_audit") or {}
     mount_collisions = mech.get("mount_collisions") or []
     beam_clearances = mech.get("beam_clearances") or []
     nonstandard_efl = mech.get("nonstandard_efl") or []
+    ghost_hazards = mech.get("ghost_hazards") or []
 
     mount_coll_cnt = 0
     for c in mount_collisions:
@@ -310,6 +335,12 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
                 f"{float(b['clearance_mm']):.2f} mm edge gap (< 5 mm)."
             )
 
+    ghost_danger_cnt = 0
+    for g in ghost_hazards:
+        issues.append(f"GHOST {g['severity']}: {g['message']}")
+        if g.get("severity") == "DANGER":
+            ghost_danger_cnt += 1
+
     if _f(summary.get("max_b_integral_rad"), 0.0) >= 3.0 and not any("High nonlinear B-integral" in iss for iss in issues):
         optical_dangers += 1
         issues.append(
@@ -320,6 +351,7 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
     passed = (
         int(summary.get("blocked_count", 0)) == 0
         and optical_dangers == 0
+        and ghost_danger_cnt == 0
         and len(unhit_detectors) == 0
         and mount_coll_cnt == 0
         and beam_clip_cnt == 0
@@ -336,9 +368,12 @@ def verify_scene_physics(scene: Dict[str, Any]) -> Dict[str, Any]:
         "tight_mount_count": int(summary.get("tight_mount_count", 0)),
         "beam_clearance_count": len(beam_clearances),
         "nonstandard_efl_count": len(nonstandard_efl),
+        "ghost_hazard_count": len(ghost_hazards),
+        "camera_undersampled_count": int(summary.get("camera_undersampled_count", 0)),
         "mount_collisions": mount_collisions,
         "beam_clearances": beam_clearances,
         "nonstandard_efl": nonstandard_efl,
+        "ghost_hazards": ghost_hazards,
         "total_opl_mm": summary.get("total_opl_mm", 0.0),
         "min_waist_um": summary.get("min_waist_um", 0.0),
         "max_intensity_w_cm2": summary.get("max_intensity_w_cm2", 0.0),
@@ -521,6 +556,8 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                     chosen = all_p[4]
                 elif ("hole" in q or "annular" in q or "etalon" in q or "prism" in q) and len(all_p) > 5:
                     chosen = all_p[5]
+                elif ("pbs" in q or "polar" in q or "isolator" in q or "qwp" in q or "dcut" in q or "d-cut" in q) and len(all_p) > 6:
+                    chosen = all_p[6]
             if chosen is not None:
                 sc = copy.deepcopy(chosen)
                 log.append(f"Loaded preset '{chosen['name']}'")
@@ -535,7 +572,16 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 tbl["height_mm"] = max(200.0, float(act["height_mm"]))
             if "grid_mm" in act:
                 tbl["grid_mm"] = max(5.0, float(act["grid_mm"]))
-            log.append(f"Table set to {tbl['width_mm']:g} x {tbl['height_mm']:g} mm (grid {tbl['grid_mm']:g} mm)")
+            if "hotspot_factor" in act and act["hotspot_factor"] is not None:
+                tbl["hotspot_factor"] = float(min(10.0, max(1.0, float(act["hotspot_factor"]))))
+            if "lidt_mode" in act and act["lidt_mode"] is not None:
+                tbl["lidt_mode"] = pe.normalize_lidt_mode(act["lidt_mode"])
+            if "s_on_1_factor" in act and act["s_on_1_factor"] is not None:
+                tbl["s_on_1_factor"] = float(min(1.0, max(0.1, float(act["s_on_1_factor"]))))
+            log.append(
+                f"Table set to {tbl['width_mm']:g} x {tbl['height_mm']:g} mm "
+                f"(grid {tbl['grid_mm']:g} mm, hotspot {tbl.get('hotspot_factor', 1.0):g}x, {tbl.get('lidt_mode', '1-on-1')})"
+            )
 
         elif op == "set_laser":
             src = next((e for e in elems if e.get("type") == "laser_source"), None)
@@ -577,6 +623,9 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
             if "angle_deg" in act and act["angle_deg"] is not None:
                 src["angle_deg"] = pe.normalize_angle_deg(_f(act["angle_deg"], 0.0))
                 changed.append(f"angle={src['angle_deg']:g} deg")
+            if act.get("polarization"):
+                p["polarization"] = str(act["polarization"]).strip().upper()
+                changed.append(f"pol={p['polarization']}")
             if act.get("label"):
                 src["label"] = str(act["label"])
                 changed.append(f"label='{src['label']}'")
@@ -610,6 +659,21 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
                 r_pct = _f(params.get("R_pct") if params.get("R_pct") is not None else act.get("R_pct"), 50.0)
                 params["R_pct"] = r_pct
                 params["T_pct"] = _f(params.get("T_pct"), max(0.0, 100.0 - r_pct))
+            elif etype == "pbs":
+                params.setdefault("T_p_pct", 98.0)
+                params.setdefault("R_s_pct", 99.5)
+                params.setdefault("extinction_ratio", 1000.0)
+                params.setdefault("material", "bk7")
+            elif etype == "waveplate":
+                ret_default = "hwp" if "hwp" in raw_t else "qwp"
+                params.setdefault("retarder", ret_default)
+                params.setdefault("fast_axis_deg", 22.5 if ret_default == "hwp" else 45.0)
+                params.setdefault("transmission_pct", 99.5)
+                params.setdefault("material", "fused_silica")
+            elif etype == "d_mirror":
+                params.setdefault("reflectivity_pct", 99.5)
+                params.setdefault("cut_fraction", 0.5)
+                params.setdefault("cut_side", 1)
             elif etype == "oap":
                 params.setdefault("efl_mm", fl or 250.0)
                 params.setdefault("oaa_deg", 90.0)
@@ -667,6 +731,9 @@ def apply_actions(scene: Dict[str, Any], actions: List[Dict[str, Any]]) -> Tuple
             if act.get("dy") is not None:
                 el["y"] = round(_f(el.get("y"), 0.0) + _f(act["dy"], 0.0), 4)
                 changed.append(f"y={el['y']:g}")
+            if act.get("polarization"):
+                p["polarization"] = str(act["polarization"]).strip().upper()
+                changed.append(f"pol={p['polarization']}")
             if act.get("label"):
                 el["label"] = str(act["label"])
                 changed.append(f"label='{el['label']}'")
@@ -872,17 +939,18 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
     if not text or low in ("help", "?"):
         return [], (
             "Available offline commands:\n"
-            "• load preset <4f | oap | mach-zehnder | ao | grating | etalon>\n"
-            "• set table <W>x<H> | set wavelength <nm> nm | set cw power <mW> mW | set energy <mJ> mJ | set pulse <fs> fs | set waist <mm> mm\n"
-            "• add <lens|flat_mirror|oap|grating|prism|hole_mirror|etalon|beamsplitter|camera|aperture|filter> at <x>,<y> [f=<mm>]\n"
+            "• load preset <4f | oap | mach-zehnder | ao | grating | etalon | pbs>\n"
+            "• set table <W>x<H> | set hotspot <1.0-2.0> | set lidt mode <1-on-1|s-on-1>\n"
+            "• set wavelength <nm> nm | set polarization <P|S|45|RCP|LCP> | set cw power <mW> mW | set energy <mJ> mJ | set pulse <fs> fs | set waist <mm> mm\n"
+            "• add <lens|flat_mirror|d_mirror|oap|grating|prism|hole_mirror|pbs|qwp|hwp|etalon|beamsplitter|camera|aperture|filter> at <x>,<y> [f=<mm>]\n"
             "• move <id/label> to <x>,<y> | rotate <id/label> to <deg> | flip <id/label>\n"
             "• set <id/label> f=<mm> / material=<fused_silica|bk7|caf2|sapphire> / thickness=<mm> / defocus=<rad>\n"
             "• auto-aim <mirror> to <target> | delete <id/label>\n"
-            "• snap efl [id/all] | check safety | check dispersion | check tolerance | fix safety"
+            "• snap efl [id/all] | check safety | check dispersion | check ghosts | check tolerance | fix safety"
         )
 
     # 1. Preset switching
-    m_pre = re.search(r"\b(?:load|switch|open)\s+(?:preset\s+)?(4f|relay|oap|ultrafast|mach[\s-]*zehnder|mz|interferometer|ao|adaptive|grating|compressor|dispersion|hole|annular|etalon|prism)", low)
+    m_pre = re.search(r"\b(?:load|switch|open)\s+(?:preset\s+)?(4f|relay|oap|ultrafast|mach[\s-]*zehnder|mz|interferometer|ao|adaptive|grating|compressor|dispersion|hole|annular|etalon|prism|pbs|polar\w*|isolator|qwp|d[\s-]*cut)", low)
     if m_pre:
         actions.append({"op": "load_preset", "preset": m_pre.group(1)})
         return actions, f"Switching to preset matching '{m_pre.group(1)}'."
@@ -911,14 +979,22 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
             f"Hit={mc['hit_rate_pct']:.1f}%, Safe={mc['safe_rate_pct']:.1f}%, "
             f"RMS wander={mc['wander_rms_mm']:.2f} mm (P95={mc['wander_p95_mm']:.2f} mm).{top_str}"
         )
-    if re.search(r"\b(?:check|audit|inspect)\s+(?:safety|lidt|beam|scene|clearance|collision|efl|dispersion|gdd|b[\s-]*integral|etalon)\b", low):
+    if re.search(r"\b(?:check|audit|inspect)\s+(?:safety|lidt|beam|scene|clearance|collision|efl|dispersion|gdd|b[\s-]*integral|etalon|ghosts?|nyquist|sampling|polarization)\b", low):
         ver_now = verify_scene_physics(scene)
-        return [], f"Live optical audit complete. {_format_telemetry_line(ver_now)}"
+        gh = ver_now.get("ghost_hazards") or []
+        gh_msg = f" | Ghosts: {len(gh)} hazard(s)" if gh else " | Ghosts: 0 hazards"
+        return [], f"Live optical audit complete. {_format_telemetry_line(ver_now)}{gh_msg}"
 
-    # 2b. Table resize: "set table 800x400" or "set table 800, 400"
+    # 2b. Table resize & LIDT safety margin controls: hotspot factor / S-on-1 mode
     m_tbl = re.search(r"\b(?:set\s+)?table\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:x|by|,)\s*([0-9]+(?:\.[0-9]+)?)", low)
     if m_tbl:
         actions.append({"op": "set_table", "width_mm": float(m_tbl.group(1)), "height_mm": float(m_tbl.group(2))})
+    m_hs = re.search(r"\b(?:set\s+)?hotspot(?:\s+factor)?\s*(?:to|=|:)?\s*([0-9]+(?:\.[0-9]+)?)x?\b", low)
+    if m_hs:
+        actions.append({"op": "set_table", "hotspot_factor": float(m_hs.group(1))})
+    m_lm = re.search(r"\b(?:set\s+)?lidt(?:\s+mode)?\s*(?:to|=|:)?\s*(1[\s_-]*on[\s_-]*1|s[\s_-]*on[\s_-]*1|multi[\s_-]*shot|fatigue)\b", low)
+    if m_lm:
+        actions.append({"op": "set_table", "lidt_mode": "S-on-1" if ("s" in m_lm.group(1) or "multi" in m_lm.group(1) or "fatigue" in m_lm.group(1)) else "1-on-1"})
 
     # 3. Laser source parameters (can combine multiple in one prompt!)
     laser_act: Dict[str, Any] = {"op": "set_laser"}
@@ -933,6 +1009,9 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
         m = re.search(pat, low)
         if m:
             laser_act[key] = float(m.group(1))
+    m_pol = re.search(r"\b(?:polarization|pol)\s*(?:to|=|:)?\s*(rcp|lcp|circular|diag|\+45|-45|45|p|s)\b", low)
+    if m_pol:
+        laser_act["polarization"] = m_pol.group(1).upper()
     if len(laser_act) > 1:
         actions.append(laser_act)
 
@@ -953,7 +1032,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
 
     # 7. Add element
     m_add = re.search(
-        r"\b(?:add|insert|place)\s+(?:a\s+|an\s+)?(flat[\s_]*mirror|focusing[\s_]*mirror|concave[\s_]*mirror|deformable[\s_]*mirror|hole[\s_]*mirror|annular[\s_]*mirror|diffraction[\s_]*grating|dispersing[\s_]*prism|beam[\s_]*splitter|beamsplitter|grating|prism|etalon|oap|lens|mirror|dm|bs|filter|window|aperture|iris|pinhole|camera|cmos|target|chamber)\b",
+        r"\b(?:add|insert|place)\s+(?:a\s+|an\s+)?(flat[\s_]*mirror|d[\s_-]*mirror|pickoff[\s_]*mirror|focusing[\s_]*mirror|concave[\s_]*mirror|deformable[\s_]*mirror|hole[\s_]*mirror|annular[\s_]*mirror|diffraction[\s_]*grating|dispersing[\s_]*prism|polarizing[\s_]*beam[\s_]*splitter|beam[\s_]*splitter|beamsplitter|wave[\s_]*plate|waveplate|pbs|qwp|hwp|grating|prism|etalon|oap|lens|mirror|dm|bs|filter|window|aperture|iris|pinhole|camera|cmos|target|chamber)\b",
         low,
     )
     if m_add:
@@ -984,7 +1063,7 @@ def parse_offline_command(prompt: str, scene: Dict[str, Any]) -> Tuple[List[Dict
 
     # 9. Update element parameters (f, defocus, astig, coma, spherical, dia, ca, lidt)
     m_set_el = re.search(r"\bset\s+([a-z0-9_\-]+)\s+(.+)$", low)
-    if m_set_el and m_set_el.group(1) not in ("wavelength", "lambda", "energy", "pulse", "waist", "w0", "m2", "table", "power", "cw"):
+    if m_set_el and m_set_el.group(1) not in ("wavelength", "lambda", "energy", "pulse", "waist", "w0", "m2", "table", "power", "cw", "polarization", "pol", "hotspot", "lidt"):
         tgt = m_set_el.group(1)
         rest = m_set_el.group(2)
         upd: Dict[str, Any] = {"op": "update_element", "target": tgt}
@@ -1297,6 +1376,28 @@ def _audit_llm_scene_invariants(
                 violations.append(
                     f"Invariant violation: newly added '{eid}' ({et}) CW limit {cur_cw_lim:g} W/cm^2 exceeds allowed {cap_cw:g} W/cm^2."
                 )
+
+    # 3. Safety-margin non-relaxation invariant: never lower hotspot_factor or relax S-on-1 to 1-on-1
+    orig_tbl = orig_scene.get("table") or {}
+    cur_tbl = cur_scene.get("table") or {}
+    orig_hs = float(min(10.0, max(1.0, _f(orig_tbl.get("hotspot_factor"), 1.0))))
+    cur_hs = float(min(10.0, max(1.0, _f(cur_tbl.get("hotspot_factor"), 1.0))))
+    if cur_hs < orig_hs - 1e-6:
+        violations.append(
+            f"Invariant violation: table hotspot_factor lowered from {orig_hs:g}x to {cur_hs:g}x."
+        )
+    orig_lm = pe.normalize_lidt_mode(orig_tbl.get("lidt_mode"))
+    cur_lm = pe.normalize_lidt_mode(cur_tbl.get("lidt_mode"))
+    if orig_lm == "S-on-1" and cur_lm != "S-on-1":
+        violations.append(
+            "Invariant violation: table lidt_mode relaxed from S-on-1 multi-shot fatigue back to 1-on-1."
+        )
+    orig_s1 = float(min(1.0, max(0.1, _f(orig_tbl.get("s_on_1_factor"), 0.70))))
+    cur_s1 = float(min(1.0, max(0.1, _f(cur_tbl.get("s_on_1_factor"), 0.70))))
+    if orig_lm == "S-on-1" and cur_s1 > orig_s1 + 1e-6:
+        violations.append(
+            f"Invariant violation: table s_on_1_factor inflated from {orig_s1:g} to {cur_s1:g}."
+        )
 
     return violations
 

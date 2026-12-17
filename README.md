@@ -15,7 +15,7 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![4f Spatial Filter & 2x Relay Telescope (Dark Theme)](docs/preview_4f_dark.png) | ![90-deg OAP Ultrafast Focusing Beamline (Paper Theme)](docs/preview_oap_paper.png) |
 
-### Interactive CAD UI, Ultrafast Dispersion, Monte Carlo Tolerance & Raw Beam Compare (v1.3–v1.6)
+### Interactive CAD UI, Ultrafast Dispersion, Polarization Circuits, Monte Carlo Tolerance & Raw Beam Compare (v1.3–v1.7)
 
 | High-Contrast 1:1 Beam Envelope & Standard EFL Snap | 3× Vis Toggle & Collimation-Preserving AI Copilot Snap |
 |---|---|
@@ -29,9 +29,9 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
 |---|---|
 | ![Annular Hole Mirror, Tilted Etalon, Dispersing Prism and Copilot Audit](docs/ui_v14_etalon_prism.png) | ![Alignment Sensitivity Tornado and Monte Carlo Tolerance Scatter](docs/ui_v16_tolerance_mc.png) |
 
-| Raw-Data Measured Beam Profile Upload vs. Simulated ABCD Gaussian (`Tab 6`) |
-|---|
-| ![Raw-Data Measured Beam Profile Upload vs Simulated ABCD Gaussian](docs/ui_v16_beam_compare.png) |
+| Raw-Data Measured Beam Profile Upload vs. Simulated ABCD Gaussian (`Tab 6`) | Polarization Isolator (`PBS` + `QWP`), `D-Cut` Pickoff & Camera Nyquist (`v1.7`) |
+|---|---|
+| ![Raw-Data Measured Beam Profile Upload vs Simulated ABCD Gaussian](docs/ui_v16_beam_compare.png) | ![PBS + QWP Polarization Isolator, D-Cut Pickoff and Camera Nyquist Audit](docs/ui_v17_pbs_isolator_dcut.png) |
 
 ---
 
@@ -42,6 +42,8 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
   - $M^2$-embedded complex Gaussian $q$-parameter ABCD propagation across free space, lenses, beamsplitters, off-axis spherical mirrors ($f_t = f\cos\theta$, $f_s = f/\cos\theta$), off-axis parabolic mirrors (OAP), anamorphic diffraction gratings ($M_t = \cos\beta/\cos\alpha$), Sellmeier dispersing prisms, and central-hole annular mirrors.
   - **Ultrafast Sellmeier Material Dispersion (GDD/TOD), Pulse Broadening & Nonlinear B-Integral**: Real-time tracking across `Fused Silica`, `N-BK7`, `CaF₂`, `Sapphire`, `Air` (exact ray-box vacuum-chamber clipping + Gouy-angle focal quadrature), and `Vacuum`, exact single-pass Treacy parallel grating-pair negative GDD/positive TOD compression, initial CPA chirp propagation, and tiered `B ≥ 1 rad` (`WARN`) / `B ≥ 3 rad` (`DANGER`) self-focusing alerts.
   - **Narrowband Interference Filter & Fabry-Pérot Etalon Audit**: Angle-tilt resonance blueshift $\lambda(\theta)$, converging-beam ($f/\#$) cone broadening, effective passband $\mathrm{FWHM}_{\text{eff}}$, FSR/finesse, and peak transmission degradation alerts.
+  - **Jones Polarization Circuits (`pbs`, `waveplate`, Fresnel Brewster)**: Exact 2×2 complex Jones calculus (`P`/`S`/`±45°`/`RCP`/`LCP`), zero-order `QWP`/`HWP` retarders (with reciprocal vs. non-reciprocal forward/return pass geometry), polarizing beamsplitter cubes (`T_p`/`R_s` + extinction ratio leakage tracking), and signed air-dielectric Fresnel amplitudes (`r_s`, `r_p` with exact Brewster-angle phase reversal).
+  - **D-Cut Pickoff Clearance, 1st-Order AR Ghost Focus, Camera Nyquist & Multi-Shot `S-on-1` / Hotspot LIDT**: Sharp-edge `d_mirror` pickoff geometry & custom mount footprints, upstream AR ghost-focus & laser-feedback hazard auditing (passing through open apertures), dual-axis camera diffraction/speckle Nyquist sampling (`λ·f/# / p`), and near-field `hotspot_factor` + `S-on-1` multi-shot fatigue LIDT margin controls (protected by LLM anti-cheating invariants).
   - Real-time clear-aperture clipping (including decentered ray offset & sagittal width, `WARN > 75%`, `DANGER ≥ 125%`), native CW irradiance ($I = 2P/(\pi w_t w_s)$) vs. pulsed surface fluence ($\mathrm{J/cm^2}$) and LIDT percentage, peak focal intensity ($\mathrm{W/cm^2}$), normalized vector potential $a_0$, and 2D OBB mechanical mount-collision / passing beam-edge clearance auditing.
 - **Live 2D-FFT Focal-Plane PSF & Strehl Analyzer**
   - Side-by-side 128×128 2D-FFT comparison of diffraction-limited Airy PSF vs. Zernike-aberrated focal PSF (Defocus, Astigmatism, Coma, Spherical) with Strehl ratio, RMS wavefront error, Airy radius ($1.22\lambda f/D$), and encircled energy radii ($EE_{50}$, $EE_{80}$).
@@ -62,13 +64,14 @@ Design metric optical-bench layouts on a 25 mm M6 breadboard grid, trace exact v
   - **300-DPI PNG** (publication-ready Matplotlib figure)
   - **AutoCAD R12 DXF** (real-mm coordinates with layered geometry: `TABLE`, `GRID`, `OPTICS_BODY`, `OPTICS_COATING`, `MAIN_BEAM`, `SPLIT_BEAMS`, `CHAMBER`, `LABELS`)
   - **BOM CSV** (UTF-8-SIG spreadsheet-ready bill of materials with M6 hole coordinates, beam diameter, fluence, LIDT %, and safety status)
-- **Six Built-in Textbook Optical Bench Presets (`presets.py`)**
+- **Seven Built-in Textbook Optical Bench Presets (`presets.py`)**
   1. 4f Spatial Filter & 2× Relay Telescope (800 nm, 150 µm pinhole)
   2. 90° OAP Ultrafast Focusing Beamline (800 nm, 100 mJ, 30 fs, vacuum beamline + 50 µm pellicle sampler)
   3. Mach-Zehnder Interferometer (632.8 nm, 5 mW CW He-Ne)
   4. Adaptive Optics Closed-Loop Focusing Bench (635 nm, 1.2 mW CW diode)
   5. Grating Compressor & Dispersion Audit Bench (800 nm, 30 fs TL, 1200 l/mm Treacy Pair in vacuum)
   6. Annular Hole-Mirror, Prism & Etalon Diagnostic Bench (800 nm)
+  7. Polarization Isolator (`PBS` + `QWP`) & `D-Cut` Pickoff Bench (800 nm)
 
 ---
 
